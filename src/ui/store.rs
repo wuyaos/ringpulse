@@ -1,0 +1,903 @@
+//! 全局唯一响应式状态中心 `Entity<AppStore>`：
+//! - 统一持有配置、实时配额、高亮定位账号、双窗状态、悬浮卡片状态与后台通道泵；
+//! - 所有设置项支持 Win11 原生 Instant Apply：即时驱动 `EdgeDockWindow` / `PanelWindow` / `EdgeTooltipPopup` 并 300ms 防抖异步落盘。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::*;
+
+use crate::data::cache::build_tier_badge;
+use crate::data::config::{resolve_account_accent, save_config};
+use crate::data::model::{
+    AccountQuota, AppConfig, AppearanceConfig, DockSide, MotionMode, ProviderKind, ViewMode,
+    WindowMode,
+};
+use crate::platform::system_integration::{dispatch_quota_toasts, sync_launch_at_login};
+use crate::platform::win32::{self, PlatformEvent};
+use crate::tray::{TrayAction, update_tray_indicator};
+use crate::ui::format::{format_tray_tooltip, now_unix_secs};
+use crate::ui::theme;
+use crate::ui::views::context_menu::{
+    ContextMenuSnapshot, is_context_menu_open, open_context_menu_window,
+};
+use crate::ui::views::edge_dock::filter_edge_dock_accounts;
+use crate::{AppChannels, QuotaUpdatePayload, RefreshCommand};
+
+const SINGLE_REFRESH_COOLDOWN_MS: u64 = 5_000;
+
+/// 单账号刷新原地合并与失败无损保底（纯逻辑，供 AppStore 与单元测试共用）
+pub fn merge_single_account_quota_update(
+    quotas: &mut Vec<AccountQuota>,
+    transient_retry_ids: &mut HashSet<String>,
+    account_id: &str,
+    incoming: Option<AccountQuota>,
+    error: Option<String>,
+) -> bool {
+    if let Some(new_quota) = incoming
+        && !new_quota.pools.is_empty()
+        && error.is_none()
+    {
+        transient_retry_ids.remove(account_id);
+        if let Some(existing) = quotas.iter_mut().find(|item| item.account_id == account_id) {
+            *existing = new_quota;
+        } else {
+            quotas.push(new_quota);
+        }
+        return true;
+    }
+
+    transient_retry_ids.insert(account_id.to_string());
+    if let Some(existing) = quotas.iter_mut().find(|item| item.account_id == account_id) {
+        // 既有有效配额快照严禁清空或覆盖；仅在尚无任何有效池数据时记录报错提示
+        if existing.pools.is_empty()
+            && let Some(err_msg) = error
+        {
+            existing.error = Some(err_msg);
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelMode {
+    Hidden,
+    Main,
+    Settings,
+    TrayFlyout,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EdgeTooltipState {
+    pub visible: bool,
+    pub account_id: Option<String>,
+    pub slot_center_x: i32,
+    pub slot_center_y: i32,
+}
+
+pub struct AppStore {
+    pub config: AppConfig,
+    pub quotas: Arc<Vec<AccountQuota>>,
+    pub refreshing: bool,
+    pub refreshing_account_ids: HashSet<String>,
+    pub transient_retry_account_ids: HashSet<String>,
+    single_refresh_cooldown_ms: HashMap<String, u64>,
+    pub active_provider_filter: Option<ProviderKind>,
+    pub clock_now_secs: i64,
+    pub last_refresh_secs: Option<i64>,
+    pub entrance_generation: u64,
+    pub highlighted_account_id: Option<String>,
+    pub focused_edge_account_id: Option<String>,
+    pub highlight_until_ms: u64,
+    pub panel_mode: PanelMode,
+    pub panel_opened_from_edge: bool,
+    pub edge_user_hidden: bool,
+    pub is_edge_retracted: bool,
+    pub fullscreen_hidden: bool,
+    pub edge_tooltip: EdgeTooltipState,
+    pub detected_kettu_proxy: Option<String>,
+    pub channels: AppChannels,
+    pub edge_sync_gen: u64,
+    pub panel_sync_gen: u64,
+    pub panel_focus_gen: u64,
+    pub material_gen: u64,
+    pub context_menu_window: Option<AnyWindowHandle>,
+    config_dirty: bool,
+    save_debounce_task: Option<Task<()>>,
+    highlight_clear_task: Option<Task<()>>,
+    ticker_task: Option<Task<()>>,
+    ticker_interval_secs: u64,
+    has_initial_quota_snapshot: bool,
+    notified_keys: HashSet<String>,
+}
+
+impl AppStore {
+    pub fn new(
+        initial_config: AppConfig,
+        detected_kettu_proxy: Option<String>,
+        channels: AppChannels,
+        start_minimized: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_panel_mode = match initial_config.appearance.window_mode {
+            WindowMode::EdgeDock => PanelMode::Hidden,
+            WindowMode::FloatingPanel | WindowMode::TrayFlyout => {
+                if start_minimized {
+                    PanelMode::Hidden
+                } else {
+                    PanelMode::Main
+                }
+            }
+        };
+
+        spawn_store_pump(channels.quota_rx.clone(), cx, Self::on_quotas_updated);
+        spawn_store_pump(channels.tray_rx.clone(), cx, Self::handle_tray_action);
+        spawn_store_pump(
+            channels.platform_rx.clone(),
+            cx,
+            Self::handle_platform_event,
+        );
+
+        let initial_retracted = start_minimized
+            && initial_config.appearance.window_mode == WindowMode::EdgeDock
+            && initial_config.appearance.edge_auto_hide;
+        let mut store = Self {
+            config: initial_config,
+            quotas: Arc::new(Vec::new()),
+            refreshing: true,
+            refreshing_account_ids: HashSet::new(),
+            transient_retry_account_ids: HashSet::new(),
+            single_refresh_cooldown_ms: HashMap::new(),
+            active_provider_filter: None,
+            clock_now_secs: now_unix_secs(),
+            last_refresh_secs: None,
+            entrance_generation: 1,
+            highlighted_account_id: None,
+            focused_edge_account_id: None,
+            highlight_until_ms: 0,
+            panel_mode: initial_panel_mode,
+            panel_opened_from_edge: false,
+            edge_user_hidden: false,
+            is_edge_retracted: initial_retracted,
+            fullscreen_hidden: false,
+            edge_tooltip: EdgeTooltipState::default(),
+            detected_kettu_proxy,
+            channels,
+            edge_sync_gen: 1,
+            panel_sync_gen: 1,
+            panel_focus_gen: 1,
+            material_gen: 1,
+            context_menu_window: None,
+            config_dirty: false,
+            save_debounce_task: None,
+            highlight_clear_task: None,
+            ticker_task: None,
+            ticker_interval_secs: 0,
+            has_initial_quota_snapshot: false,
+            notified_keys: HashSet::new(),
+        };
+        store.sync_clock_ticker(cx);
+        store.request_refresh(false);
+        store
+    }
+
+    /// 当前是否应显示独立常驻的贴边微签栏（打开主面板、设置页或托盘浮层时均保持为 true！）
+    pub fn edge_should_be_visible(&self) -> bool {
+        self.config.appearance.window_mode == WindowMode::EdgeDock && !self.edge_user_hidden
+    }
+
+    pub fn is_account_highlighted(&self, account_id: &str) -> bool {
+        self.highlighted_account_id.as_deref() == Some(account_id)
+            && win32::now_epoch_ms() < self.highlight_until_ms
+    }
+
+    pub fn resolve_next_refresh_in_secs(&self) -> u64 {
+        let poll_secs = self.config.appearance.auto_poll_secs.max(15);
+        let Some(last_secs) = self.last_refresh_secs else {
+            return poll_secs;
+        };
+        let elapsed = (self.clock_now_secs - last_secs).max(0) as u64;
+        poll_secs.saturating_sub(elapsed)
+    }
+
+    fn compute_edge_geometry_signature(&self) -> (usize, usize, bool) {
+        let app = &self.config.appearance;
+        let (visible, idle_count) =
+            filter_edge_dock_accounts(&self.quotas, app.collapse_idle_in_dock);
+        let dual_cnt = visible
+            .iter()
+            .filter(|quota| {
+                let (short_w, long_w) =
+                    quota.resolve_concentric_windows_for_edge(app.agy_pool_view);
+                short_w.is_some() && long_w.is_some()
+            })
+            .count();
+        (visible.len(), dual_cnt, idle_count > 0)
+    }
+
+    pub fn request_refresh(&self, force_direct: bool) {
+        let _ = self.channels.cmd_tx.try_send(RefreshCommand {
+            force_direct,
+            target_account_id: None,
+            config: self.config.clone(),
+        });
+    }
+
+    pub fn trigger_force_refresh(&mut self, cx: &mut Context<Self>) {
+        self.refreshing = true;
+        self.request_refresh(true);
+        cx.notify();
+    }
+
+    /// 独立触发单个订阅账号刷新（含 5s 防连点冷却，仅拉取该单个账号）
+    pub fn trigger_single_account_refresh(&mut self, account_id: String, cx: &mut Context<Self>) {
+        if self.refreshing_account_ids.contains(&account_id) {
+            return;
+        }
+        let now_ms = win32::now_epoch_ms();
+        if let Some(&last_ms) = self.single_refresh_cooldown_ms.get(&account_id)
+            && now_ms.saturating_sub(last_ms) < SINGLE_REFRESH_COOLDOWN_MS
+        {
+            return;
+        }
+        self.single_refresh_cooldown_ms
+            .insert(account_id.clone(), now_ms);
+        self.refreshing_account_ids.insert(account_id.clone());
+        self.transient_retry_account_ids.remove(&account_id);
+        let _ = self.channels.cmd_tx.try_send(RefreshCommand {
+            force_direct: true,
+            target_account_id: Some(account_id),
+            config: self.config.clone(),
+        });
+        cx.notify();
+    }
+
+    /// Win11 原生 Instant Apply —— 任何外观/停靠/通知开关点击立即生效并 300ms 防抖异步落盘
+    pub fn mutate_appearance(
+        &mut self,
+        cx: &mut Context<Self>,
+        mutator: impl FnOnce(&mut AppearanceConfig),
+    ) {
+        let prev = self.config.appearance.clone();
+        mutator(&mut self.config.appearance);
+        self.config.appearance.backdrop_opacity_pct =
+            self.config.appearance.backdrop_opacity_pct.min(100);
+        self.config.appearance.animations = self.config.appearance.motion_mode != MotionMode::Off;
+        let next = self.config.appearance.clone();
+
+        if next.material != prev.material || next.backdrop_opacity_pct != prev.backdrop_opacity_pct
+        {
+            theme::sync_theme_background(next.material, next.backdrop_opacity_pct, cx);
+            self.material_gen = self.material_gen.wrapping_add(1);
+        }
+        if next.motion_mode != prev.motion_mode {
+            cx.set_reduce_motion(next.motion_mode == MotionMode::Off);
+        }
+        if next.global_hotkey != prev.global_hotkey
+            && let Some(hwnd) = win32::panel_hwnd()
+        {
+            win32::set_global_hotkey(hwnd, next.global_hotkey);
+        }
+        if next.launch_at_login != prev.launch_at_login {
+            let enabled = next.launch_at_login;
+            std::thread::spawn(move || {
+                let _ = sync_launch_at_login(enabled);
+            });
+        }
+        if next.window_mode != prev.window_mode {
+            if next.window_mode == WindowMode::EdgeDock {
+                self.edge_user_hidden = false;
+                self.is_edge_retracted = false;
+            } else {
+                self.edge_tooltip.visible = false;
+            }
+        }
+        if !next.edge_auto_hide && self.is_edge_retracted {
+            self.is_edge_retracted = false;
+        }
+        if next.view_mode != prev.view_mode {
+            update_tray_indicator(
+                &self.quotas,
+                &format_tray_tooltip(&self.quotas, next.view_mode),
+            );
+        }
+        if next.auto_poll_secs != prev.auto_poll_secs {
+            self.request_refresh(false);
+        }
+
+        self.edge_sync_gen = self.edge_sync_gen.wrapping_add(1);
+        self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
+        self.schedule_debounced_save(cx);
+        self.sync_clock_ticker(cx);
+        cx.notify();
+    }
+
+    /// 将账号显示元数据、启停与顺序变更 0 延迟原地同步到内存 `quotas`（微签栏、主面板与托盘提示实时生效，无需等待网络请求）
+    pub fn sync_quotas_metadata_from_config(
+        &mut self,
+        cleared_tier_account_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_len = self.quotas.len();
+        let enabled_order: HashMap<String, usize> = self
+            .config
+            .accounts
+            .iter()
+            .filter(|item| item.enabled)
+            .enumerate()
+            .map(|(order_idx, item)| (item.id.clone(), order_idx))
+            .collect();
+
+        // 停用或删除的账号 0ms 移出界面，并按设置页最新顺序原地重排
+        let quotas_mut = Arc::make_mut(&mut self.quotas);
+        quotas_mut.retain(|quota| enabled_order.contains_key(&quota.account_id));
+        quotas_mut.sort_by_key(|quota| {
+            enabled_order
+                .get(&quota.account_id)
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+
+        for quota in quotas_mut.iter_mut() {
+            if let Some(account) = self
+                .config
+                .accounts
+                .iter()
+                .find(|item| item.id == quota.account_id)
+            {
+                let accent = resolve_account_accent(&self.config, account);
+                let detected_tier = build_tier_badge(quota.plan_label.as_deref(), None);
+                if cleared_tier_account_id == Some(account.id.as_str()) {
+                    quota.tier_badge = detected_tier.clone();
+                }
+                quota.apply_account_metadata(account, accent, detected_tier);
+            }
+        }
+        if let Some(filter_kind) = self.active_provider_filter
+            && !self.quotas.iter().any(|q| q.provider == filter_kind)
+        {
+            self.active_provider_filter = None;
+        }
+        update_tray_indicator(
+            &self.quotas,
+            &format_tray_tooltip(&self.quotas, self.config.appearance.view_mode),
+        );
+        self.edge_sync_gen = self.edge_sync_gen.wrapping_add(1);
+        if prev_len != self.quotas.len() && self.panel_mode == PanelMode::TrayFlyout {
+            self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
+        }
+        self.schedule_debounced_save(cx);
+        cx.notify();
+    }
+
+    pub fn trigger_account_refresh(&mut self, cx: &mut Context<Self>) {
+        self.refreshing = true;
+        self.request_refresh(false);
+        cx.notify();
+    }
+
+    /// 账号增删改/排序或网络策略更新：即时写回配置、原地元数据同步、防抖落盘并触发重刷
+    pub fn mutate_config_and_refresh(
+        &mut self,
+        cx: &mut Context<Self>,
+        mutator: impl FnOnce(&mut AppConfig),
+    ) {
+        mutator(&mut self.config);
+        self.sync_quotas_metadata_from_config(None, cx);
+        self.refreshing = true;
+        self.request_refresh(false);
+        cx.notify();
+    }
+
+    pub fn schedule_debounced_save(&mut self, cx: &mut Context<Self>) {
+        self.config_dirty = true;
+        self.save_debounce_task = Some(cx.spawn(async move |weak_store, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let config_to_save = weak_store
+                .update(cx, |this, _| {
+                    this.config_dirty = false;
+                    this.config.clone()
+                })
+                .ok();
+            if let Some(config) = config_to_save {
+                std::thread::spawn(move || {
+                    let _ = save_config(&config);
+                });
+            }
+        }));
+    }
+
+    /// 退出前同步落盘尚未触发 300ms 防抖的配置修改，防止热重启或立即退出时丢配置
+    pub fn flush_config_save_now(&mut self) {
+        self.save_debounce_task = None;
+        if self.config_dirty {
+            self.config_dirty = false;
+            let _ = save_config(&self.config);
+        }
+    }
+
+    /// 左键单击贴边微签栏圆环：明确负责切换整个主面板的展开/收起（不受 1.8s 视觉高亮过期影响！）
+    pub fn on_edge_slot_clicked(&mut self, account_id: Option<String>, cx: &mut Context<Self>) {
+        self.hide_edge_tooltip(cx);
+        if self.panel_mode == PanelMode::Main {
+            if let Some(next_id) = account_id.as_deref()
+                && let Some(prev_id) = self.focused_edge_account_id.as_deref()
+                && prev_id != next_id
+            {
+                self.active_provider_filter = None;
+                self.focused_edge_account_id = Some(next_id.to_string());
+                self.set_highlighted_account(Some(next_id.to_string()), cx);
+                self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
+                self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
+                cx.notify();
+                return;
+            }
+            self.hide_panel(cx);
+            return;
+        }
+        self.active_provider_filter = None;
+        self.panel_mode = PanelMode::Main;
+        self.panel_opened_from_edge = true;
+        self.entrance_generation = self.entrance_generation.wrapping_add(1);
+        self.focused_edge_account_id = account_id.clone();
+        self.set_highlighted_account(account_id, cx);
+        self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
+        self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
+        self.sync_clock_ticker(cx);
+        cx.notify();
+    }
+
+    fn set_highlighted_account(&mut self, account_id: Option<String>, cx: &mut Context<Self>) {
+        self.highlighted_account_id = account_id;
+        if self.highlighted_account_id.is_some() {
+            self.highlight_until_ms = win32::now_epoch_ms().saturating_add(1_800);
+            self.highlight_clear_task = Some(cx.spawn(async move |weak_store, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1_850))
+                    .await;
+                let _ = weak_store.update(cx, |this, cx| {
+                    if win32::now_epoch_ms() >= this.highlight_until_ms {
+                        this.highlighted_account_id = None;
+                        cx.notify();
+                    }
+                });
+            }));
+        } else {
+            self.highlight_until_ms = 0;
+            self.highlight_clear_task = None;
+        }
+    }
+
+    /// 悬停圆环仅在完整主面板/设置未展开时显示独立单卡小弹窗，杜绝双窗叠弹混乱
+    pub fn show_edge_tooltip(
+        &mut self,
+        account_id: String,
+        slot_center_x: i32,
+        slot_center_y: i32,
+        cx: &mut Context<Self>,
+    ) {
+        if is_context_menu_open()
+            || self.is_edge_retracted
+            || self.fullscreen_hidden
+            || matches!(self.panel_mode, PanelMode::Main | PanelMode::Settings)
+        {
+            return;
+        }
+        let unchanged = self.edge_tooltip.visible
+            && self.edge_tooltip.account_id.as_deref() == Some(account_id.as_str())
+            && (self.edge_tooltip.slot_center_x - slot_center_x).abs() <= 2
+            && (self.edge_tooltip.slot_center_y - slot_center_y).abs() <= 2;
+        if unchanged {
+            return;
+        }
+        self.edge_tooltip = EdgeTooltipState {
+            visible: true,
+            account_id: Some(account_id),
+            slot_center_x,
+            slot_center_y,
+        };
+        self.sync_clock_ticker(cx);
+        cx.notify();
+    }
+
+    pub fn hide_edge_tooltip(&mut self, cx: &mut Context<Self>) {
+        if self.edge_tooltip.visible {
+            self.edge_tooltip.visible = false;
+            self.sync_clock_ticker(cx);
+            cx.notify();
+        }
+    }
+
+    /// 关闭独立 PanelWindow（仅隐藏自身，绝不影响屏幕边常驻的 EdgeDockWindow！）
+    pub fn hide_panel(&mut self, cx: &mut Context<Self>) {
+        self.panel_mode = PanelMode::Hidden;
+        self.panel_opened_from_edge = false;
+        self.highlighted_account_id = None;
+        self.focused_edge_account_id = None;
+        self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
+        self.sync_clock_ticker(cx);
+        cx.notify();
+    }
+
+    pub fn open_main_panel(&mut self, from_edge: bool, cx: &mut Context<Self>) {
+        self.hide_edge_tooltip(cx);
+        self.panel_mode = PanelMode::Main;
+        self.panel_opened_from_edge = from_edge;
+        self.focused_edge_account_id = None;
+        self.set_highlighted_account(None, cx);
+        self.entrance_generation = self.entrance_generation.wrapping_add(1);
+        self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
+        self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
+        self.sync_clock_ticker(cx);
+        cx.notify();
+    }
+
+    pub fn open_settings_panel(&mut self, cx: &mut Context<Self>) {
+        self.hide_edge_tooltip(cx);
+        self.panel_mode = PanelMode::Settings;
+        self.panel_opened_from_edge = false;
+        self.focused_edge_account_id = None;
+        self.set_highlighted_account(None, cx);
+        self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
+        self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
+        self.sync_clock_ticker(cx);
+        cx.notify();
+    }
+
+    /// 右键快捷菜单支持在已打开态于新位置立即重定位，并可选绑定贴边右键命中的单账号
+    pub fn open_context_menu_at(
+        &mut self,
+        x: i32,
+        y: i32,
+        target_account: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.hide_edge_tooltip(cx);
+        if let Some(old_handle) = self.context_menu_window.take() {
+            let _ = old_handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+        let snapshot = ContextMenuSnapshot {
+            material: self.config.appearance.material,
+            backdrop_opacity_pct: self.config.appearance.backdrop_opacity_pct,
+            agy_pool_view: self.config.appearance.agy_pool_view,
+            is_main_panel_visible: self.panel_mode == PanelMode::Main,
+            is_edge_dock_mode: self.config.appearance.window_mode == WindowMode::EdgeDock
+                && !self.edge_user_hidden,
+            edge_auto_hide: self.config.appearance.edge_auto_hide,
+            view_mode: self.config.appearance.view_mode,
+            target_account,
+        };
+        let weak_store = cx.entity().downgrade();
+        open_context_menu_window(
+            x,
+            y,
+            snapshot,
+            self.channels.tray_tx.clone(),
+            weak_store,
+            cx,
+        );
+    }
+
+    pub fn open_context_menu_at_cursor(
+        &mut self,
+        target_account: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((x, y)) = win32::get_cursor_screen_pos() {
+            self.open_context_menu_at(x, y, target_account, cx);
+        }
+    }
+
+    pub fn set_provider_filter(&mut self, provider: Option<ProviderKind>, cx: &mut Context<Self>) {
+        if self.active_provider_filter != provider {
+            self.active_provider_filter = provider;
+            self.entrance_generation = self.entrance_generation.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    pub fn set_dock_position(
+        &mut self,
+        side: DockSide,
+        dock_x: Option<i32>,
+        dock_y: Option<i32>,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.appearance.dock_side = side;
+        if side.is_horizontal() {
+            if let Some(x) = dock_x {
+                self.config.appearance.dock_x = Some(x);
+            }
+        } else if let Some(y) = dock_y {
+            self.config.appearance.dock_y = Some(y);
+        }
+        self.edge_sync_gen = self.edge_sync_gen.wrapping_add(1);
+        self.schedule_debounced_save(cx);
+        cx.notify();
+    }
+
+    pub fn set_edge_retracted(&mut self, retracted: bool, cx: &mut Context<Self>) {
+        if self.is_edge_retracted != retracted {
+            self.is_edge_retracted = retracted;
+            if retracted {
+                self.edge_tooltip.visible = false;
+            }
+            self.sync_clock_ticker(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn set_fullscreen_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.fullscreen_hidden != hidden {
+            self.fullscreen_hidden = hidden;
+            if hidden {
+                self.edge_tooltip.visible = false;
+            }
+            self.sync_clock_ticker(cx);
+            cx.notify();
+        }
+    }
+
+    /// 自适应多级时钟节流：
+    /// - 隐藏态 / 全屏避让态 / 4px 缩进态：彻底停表（0 唤醒）；
+    /// - 仅微签栏静置（只显示分钟级倒计时、不含秒数）：降频至 15s/次，降低 93% 后台空闲 D3D11 重绘；
+    /// - 主面板 / 托盘浮层 / 悬停单卡激活态：保持 1s/次 实时秒表跳动。
+    pub fn sync_clock_ticker(&mut self, cx: &mut Context<Self>) {
+        let edge_active =
+            self.edge_should_be_visible() && !self.is_edge_retracted && !self.fullscreen_hidden;
+        let panel_active = matches!(self.panel_mode, PanelMode::Main | PanelMode::TrayFlyout);
+        let desired_secs = if panel_active || (edge_active && self.edge_tooltip.visible) {
+            1
+        } else if edge_active {
+            15
+        } else {
+            0
+        };
+        if desired_secs == 0 {
+            self.ticker_task = None;
+            self.ticker_interval_secs = 0;
+            return;
+        }
+        if self.ticker_task.is_some() && self.ticker_interval_secs == desired_secs {
+            return;
+        }
+        if desired_secs == 1 {
+            self.clock_now_secs = now_unix_secs();
+        }
+        self.ticker_interval_secs = desired_secs;
+        self.ticker_task = Some(cx.spawn(async move |weak_store, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(desired_secs))
+                    .await;
+                let alive = weak_store
+                    .update(cx, |this, cx| {
+                        this.clock_now_secs = now_unix_secs();
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn on_quotas_updated(&mut self, payload: QuotaUpdatePayload, cx: &mut Context<Self>) {
+        let prev_len = self.quotas.len();
+        let prev_edge_sig = self.compute_edge_geometry_signature();
+        match payload {
+            QuotaUpdatePayload::Full(list) => {
+                if self.has_initial_quota_snapshot && self.config.appearance.quota_notifications {
+                    dispatch_quota_toasts(&self.quotas, &list, &mut self.notified_keys);
+                }
+                self.has_initial_quota_snapshot = true;
+                for quota in &list {
+                    if !quota.pools.is_empty() {
+                        self.transient_retry_account_ids.remove(&quota.account_id);
+                    }
+                }
+                update_tray_indicator(
+                    &list,
+                    &format_tray_tooltip(&list, self.config.appearance.view_mode),
+                );
+                self.quotas = Arc::new(list);
+                self.refreshing = false;
+                self.clock_now_secs = now_unix_secs();
+                self.last_refresh_secs = Some(self.clock_now_secs);
+            }
+            QuotaUpdatePayload::Single {
+                account_id,
+                quota,
+                error,
+            } => {
+                self.refreshing_account_ids.remove(&account_id);
+                let prev_snapshot = Arc::clone(&self.quotas);
+                let updated = merge_single_account_quota_update(
+                    Arc::make_mut(&mut self.quotas),
+                    &mut self.transient_retry_account_ids,
+                    &account_id,
+                    quota.map(|boxed| *boxed),
+                    error,
+                );
+                self.clock_now_secs = now_unix_secs();
+                if updated {
+                    if self.has_initial_quota_snapshot && self.config.appearance.quota_notifications
+                    {
+                        dispatch_quota_toasts(
+                            &prev_snapshot,
+                            &self.quotas,
+                            &mut self.notified_keys,
+                        );
+                    }
+                    update_tray_indicator(
+                        &self.quotas,
+                        &format_tray_tooltip(&self.quotas, self.config.appearance.view_mode),
+                    );
+                }
+            }
+        }
+        let next_edge_sig = self.compute_edge_geometry_signature();
+        if prev_len != self.quotas.len() || next_edge_sig != prev_edge_sig {
+            self.edge_sync_gen = self.edge_sync_gen.wrapping_add(1);
+            if prev_len != self.quotas.len() && self.panel_mode == PanelMode::TrayFlyout {
+                self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_tray_action(&mut self, action: TrayAction, cx: &mut Context<Self>) {
+        match action {
+            // 铁律：全程序仅左键托盘图标允许进入 TrayFlyout，且绝不隐藏常驻贴边栏
+            TrayAction::ToggleFlyout => {
+                if win32::was_flyout_deactivated_recently(320) {
+                    return;
+                }
+                if self.panel_mode == PanelMode::TrayFlyout {
+                    self.hide_panel(cx);
+                } else {
+                    self.hide_edge_tooltip(cx);
+                    self.panel_mode = PanelMode::TrayFlyout;
+                    self.panel_opened_from_edge = false;
+                    self.focused_edge_account_id = None;
+                    self.set_highlighted_account(None, cx);
+                    self.entrance_generation = self.entrance_generation.wrapping_add(1);
+                    self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
+                    self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
+                    self.sync_clock_ticker(cx);
+                    cx.notify();
+                }
+            }
+            TrayAction::OpenContextMenu { x, y } => self.open_context_menu_at(x, y, None, cx),
+            TrayAction::RefreshSingleAccount(account_id) => {
+                self.trigger_single_account_refresh(account_id, cx);
+            }
+            TrayAction::ToggleAgyPoolView => {
+                self.mutate_appearance(cx, |app| {
+                    app.agy_pool_view = app.agy_pool_view.toggle();
+                });
+            }
+            TrayAction::ShowMainPanel => self.open_main_panel(false, cx),
+            TrayAction::ToggleEdgeDock => {
+                let next_is_edge = !(self.config.appearance.window_mode == WindowMode::EdgeDock
+                    && !self.edge_user_hidden);
+                if next_is_edge {
+                    self.edge_user_hidden = false;
+                    self.mutate_appearance(cx, |app| {
+                        app.window_mode = WindowMode::EdgeDock;
+                    });
+                } else {
+                    self.mutate_appearance(cx, |app| {
+                        app.window_mode = WindowMode::FloatingPanel;
+                    });
+                    self.open_main_panel(false, cx);
+                }
+            }
+            TrayAction::ToggleEdgeAutoHide => {
+                self.mutate_appearance(cx, |app| {
+                    app.edge_auto_hide = !app.edge_auto_hide;
+                });
+            }
+            TrayAction::ToggleViewMode => {
+                self.mutate_appearance(cx, |app| {
+                    app.view_mode = if app.view_mode == ViewMode::Remaining {
+                        ViewMode::Used
+                    } else {
+                        ViewMode::Remaining
+                    };
+                });
+            }
+            TrayAction::ForceRefresh => self.trigger_force_refresh(cx),
+            TrayAction::OpenSettings => self.open_settings_panel(cx),
+            TrayAction::HideToTray => {
+                self.edge_user_hidden = true;
+                self.edge_sync_gen = self.edge_sync_gen.wrapping_add(1);
+                self.hide_edge_tooltip(cx);
+                self.hide_panel(cx);
+            }
+            TrayAction::QuitApp => {
+                crate::set_app_quitting(true);
+                self.flush_config_save_now();
+                cx.quit();
+            }
+        }
+    }
+
+    fn handle_platform_event(&mut self, event: PlatformEvent, cx: &mut Context<Self>) {
+        match event {
+            PlatformEvent::FlyoutDeactivated if self.panel_mode == PanelMode::TrayFlyout => {
+                self.hide_panel(cx);
+            }
+            PlatformEvent::PanelMainDeactivated
+                if self.panel_mode == PanelMode::Main
+                    && self.panel_opened_from_edge
+                    && self.config.appearance.panel_auto_collapse_on_blur
+                    && !is_context_menu_open() =>
+            {
+                self.hide_panel(cx);
+            }
+            PlatformEvent::PanelDragEnded if self.panel_mode == PanelMode::Main => {
+                if let Some(hwnd) = win32::panel_hwnd()
+                    && let Some(side) = win32::detect_near_edge(hwnd, 18.0)
+                {
+                    let rect = win32::get_client_screen_rect(hwnd);
+                    self.edge_user_hidden = false;
+                    self.mutate_appearance(cx, |app| {
+                        app.window_mode = WindowMode::EdgeDock;
+                        app.dock_side = side;
+                        if side.is_horizontal() {
+                            app.dock_x = rect.map(|r| r.x);
+                        } else {
+                            app.dock_y = rect.map(|r| r.y);
+                        }
+                    });
+                    self.hide_panel(cx);
+                }
+            }
+            // Alt+Q 切换独立主面板显隐（绝不弹托盘浮层）
+            PlatformEvent::GlobalHotkeyPressed => {
+                if self.panel_mode == PanelMode::Main {
+                    self.hide_panel(cx);
+                } else {
+                    self.open_main_panel(self.edge_should_be_visible(), cx);
+                }
+            }
+            // 单实例重复打开唤醒主面板或恢复贴边栏（绝不弹托盘浮层）
+            PlatformEvent::WakeExistingInstance => {
+                if self.config.appearance.window_mode == WindowMode::EdgeDock {
+                    self.edge_user_hidden = false;
+                    self.is_edge_retracted = false;
+                    self.edge_sync_gen = self.edge_sync_gen.wrapping_add(1);
+                    self.open_main_panel(true, cx);
+                } else {
+                    self.open_main_panel(false, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn spawn_store_pump<T: Send + 'static>(
+    receiver: async_channel::Receiver<T>,
+    cx: &mut Context<AppStore>,
+    handler: fn(&mut AppStore, T, &mut Context<AppStore>),
+) {
+    cx.spawn(async move |weak_store, cx| {
+        while let Ok(payload) = receiver.recv().await {
+            if weak_store
+                .update(cx, |this, cx| handler(this, payload, cx))
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
+}

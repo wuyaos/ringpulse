@@ -1,0 +1,390 @@
+//! Windows 11 原生系统集成：单实例互斥锁、HKCU 开机静默自启注册表读写 + WinRT 原生 Toast 桌面通知。
+
+#[cfg(target_os = "windows")]
+mod native {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::Win32::Foundation::{
+        ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, LPARAM, WPARAM,
+    };
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
+    };
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+    use windows::core::{HSTRING, PCWSTR};
+
+    use crate::platform::win32::WM_RINGPULSE_WAKE_MSG;
+
+    const SINGLE_INSTANCE_MUTEX: &str = "Local\\RingPulseSingleInstance_v1";
+    const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const STARTUP_APPROVED_RUN_SUBKEY: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+    const APP_VALUE_NAME: &str = "ringpulse";
+    const FALLBACK_AUMID: &str =
+        "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe";
+
+    static INSTANCE_MUTEX_HANDLE: AtomicIsize = AtomicIsize::new(0);
+
+    fn to_wide_null(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 进程单实例互斥保护：防止多开产生重叠贴边栏、双托盘图标与热键争用；若已运行则唤醒现有实例浮层。
+    pub fn acquire_single_instance_lock() -> bool {
+        let wide_name = to_wide_null(SINGLE_INSTANCE_MUTEX);
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide_name.as_ptr())) };
+        let Ok(mutex) = handle else {
+            return true;
+        };
+        let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if already_running {
+            for title_str in ["ringpulse-panel", "ringpulse"] {
+                let title = to_wide_null(title_str);
+                if let Ok(existing_hwnd) =
+                    unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) }
+                    && !existing_hwnd.0.is_null()
+                {
+                    unsafe {
+                        let _ = PostMessageW(
+                            existing_hwnd,
+                            WM_RINGPULSE_WAKE_MSG,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    break;
+                }
+            }
+            return false;
+        }
+        INSTANCE_MUTEX_HANDLE.store(mutex.0 as isize, Ordering::SeqCst);
+        true
+    }
+
+    fn escape_xml(input: &str) -> String {
+        input
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    /// 读取当前 HKCU\...\Run\ringpulse 注册表自启命令行（未注册返回 None）
+    pub fn read_launch_at_login_command() -> Option<String> {
+        let subkey = to_wide_null(RUN_SUBKEY);
+        let value_name = to_wide_null(APP_VALUE_NAME);
+        let mut hkey = HKEY::default();
+        let open_res = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if open_res != ERROR_SUCCESS {
+            return None;
+        }
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let mut byte_len: u32 = 0;
+        let query_len = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                None,
+                Some(&mut byte_len),
+            )
+        };
+        if query_len != ERROR_SUCCESS || byte_len < 2 {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let query_val = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                Some(buf.as_mut_ptr().cast::<u8>()),
+                Some(&mut byte_len),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if query_val != ERROR_SUCCESS {
+            return None;
+        }
+        let u16_len = (byte_len as usize / 2).min(buf.len());
+        let trimmed = &buf[..u16_len];
+        let end = trimmed
+            .iter()
+            .position(|&ch| ch == 0)
+            .unwrap_or(trimmed.len());
+        Some(String::from_utf16_lossy(&trimmed[..end]))
+    }
+
+    fn clear_startup_approved_override() {
+        let subkey = to_wide_null(STARTUP_APPROVED_RUN_SUBKEY);
+        let value_name = to_wide_null(APP_VALUE_NAME);
+        let mut hkey = HKEY::default();
+        let open_res = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if open_res == ERROR_SUCCESS {
+            let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr())) };
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+
+    /// 同步写入或移除 HKCU\Software\Microsoft\Windows\CurrentVersion\Run 自启项
+    pub fn sync_launch_at_login(enabled: bool) -> Result<(), String> {
+        let subkey = to_wide_null(RUN_SUBKEY);
+        let value_name = to_wide_null(APP_VALUE_NAME);
+        let mut hkey = HKEY::default();
+        let open_res = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        if open_res != ERROR_SUCCESS {
+            return Err(format!("打开自启注册表失败: {:?}", open_res));
+        }
+
+        let result = if enabled {
+            match std::env::current_exe() {
+                Ok(exe_path) => {
+                    let command = super::format_launch_at_login_command(&exe_path);
+                    let wide_cmd = to_wide_null(&command);
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            wide_cmd.as_ptr().cast::<u8>(),
+                            wide_cmd.len() * 2,
+                        )
+                    };
+                    let set_res = unsafe {
+                        RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), 0, REG_SZ, Some(bytes))
+                    };
+                    if set_res == ERROR_SUCCESS {
+                        clear_startup_approved_override();
+                        Ok(())
+                    } else {
+                        Err(format!("写入自启注册表失败: {:?}", set_res))
+                    }
+                }
+                Err(err) => Err(format!("获取程序路径失败: {err}")),
+            }
+        } else {
+            let del_res = unsafe { RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr())) };
+            if del_res == ERROR_SUCCESS || del_res == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!("移除自启注册表失败: {:?}", del_res))
+            }
+        };
+
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        result
+    }
+
+    /// 启动时自动核验并自愈注册表自启项（处理 Debug->Release 路径迁移或手动修改 config.toml 后的不一致）
+    pub fn reconcile_launch_at_login_on_startup(enabled: bool) {
+        let current_reg = read_launch_at_login_command();
+        if enabled {
+            let expected = std::env::current_exe()
+                .ok()
+                .map(|path| super::format_launch_at_login_command(&path));
+            if current_reg != expected {
+                let _ = sync_launch_at_login(true);
+            }
+        } else if current_reg.is_some() {
+            let _ = sync_launch_at_login(false);
+        }
+    }
+
+    /// 异步推送 Win11 原生 Toast 通知，失败静默忽略，零阻塞 UI 渲染（E2）
+    pub fn send_windows_toast(title: String, body: String) {
+        std::thread::spawn(move || {
+            let xml = format!(
+                "<toast duration=\"short\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+                escape_xml(&title),
+                escape_xml(&body)
+            );
+            let Ok(doc) = XmlDocument::new() else {
+                return;
+            };
+            if doc.LoadXml(&HSTRING::from(xml)).is_err() {
+                return;
+            }
+            let Ok(notification) = ToastNotification::CreateToastNotification(&doc) else {
+                return;
+            };
+            if let Ok(notifier) =
+                ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(FALLBACK_AUMID))
+            {
+                let _ = notifier.Show(&notification);
+            }
+        });
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod native {
+    pub fn acquire_single_instance_lock() -> bool {
+        true
+    }
+
+    pub fn sync_launch_at_login(_enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn reconcile_launch_at_login_on_startup(_enabled: bool) {}
+
+    pub fn send_windows_toast(_title: String, _body: String) {}
+}
+
+pub use native::*;
+
+/// 构造 Windows Run 自启命令行（自动剥离 `\\?\` 扩展路径前缀并包裹双引号）
+pub fn format_launch_at_login_command(exe_path: &std::path::Path) -> String {
+    let raw = exe_path.display().to_string();
+    let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    format!("\"{normalized}\" --minimized")
+}
+
+use std::collections::HashSet;
+
+use crate::data::model::{AccountQuota, QuotaWindow};
+use crate::ui::format::format_account_heading;
+
+/// 比对前后两次配额快照，触发低额度预警（<=15%）与满血重置提醒（E2）
+pub fn dispatch_quota_toasts(
+    prev_list: &[AccountQuota],
+    next_list: &[AccountQuota],
+    notified_keys: &mut HashSet<String>,
+) {
+    // 防止长期常驻运行后已过期周期去重键无限累积
+    if notified_keys.len() > 256 {
+        let active_resets: HashSet<String> = next_list
+            .iter()
+            .flat_map(|q| q.pools.iter())
+            .flat_map(|p| [&p.short_window, &p.long_window].into_iter().flatten())
+            .map(|w| format!("{:?}", w.reset_at))
+            .collect();
+        notified_keys.retain(|key| active_resets.iter().any(|suffix| key.ends_with(suffix)));
+    }
+    for next_quota in next_list {
+        let Some(prev_quota) = prev_list
+            .iter()
+            .find(|item| item.account_id == next_quota.account_id)
+        else {
+            continue;
+        };
+        let heading = format_account_heading(next_quota);
+        for next_pool in &next_quota.pools {
+            let Some(prev_pool) = prev_quota
+                .pools
+                .iter()
+                .find(|pool| pool.pool_name == next_pool.pool_name)
+            else {
+                continue;
+            };
+            for (prev_opt, next_opt) in [
+                (&prev_pool.short_window, &next_pool.short_window),
+                (&prev_pool.long_window, &next_pool.long_window),
+            ] {
+                if let (Some(prev_win), Some(next_win)) = (prev_opt, next_opt) {
+                    check_window_toast(
+                        notified_keys,
+                        &next_quota.account_id,
+                        &heading,
+                        next_pool.pool_name.as_deref(),
+                        prev_win,
+                        next_win,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 四阶额度桌面通知：与 5 级健康色阶对齐（25% 注意 / 10% 告急 / 0% 耗尽 / 满血重置恢复）
+fn check_window_toast(
+    notified_keys: &mut HashSet<String>,
+    account_id: &str,
+    heading: &str,
+    pool_name: Option<&str>,
+    prev_win: &QuotaWindow,
+    next_win: &QuotaWindow,
+) {
+    let scope = match pool_name {
+        Some(pool) => format!("{pool} {}", next_win.label),
+        None => next_win.label.clone(),
+    };
+    let prev_rem = prev_win.remaining_pct();
+    let next_rem = next_win.remaining_pct();
+
+    if prev_rem > 0.1 && next_rem <= 0.1 {
+        let key = format!("exhausted:{account_id}:{scope}:{:?}", next_win.reset_at);
+        if notified_keys.insert(key) {
+            send_windows_toast(
+                format!("{heading} 额度已耗尽"),
+                format!("{scope} 剩余 0%，请切换其他订阅继续使用"),
+            );
+        }
+    } else if prev_rem > 10.0 && next_rem <= 10.0 {
+        let key = format!("critical:{account_id}:{scope}:{:?}", next_win.reset_at);
+        if notified_keys.insert(key) {
+            send_windows_toast(
+                format!("{heading} 额度告急"),
+                format!("{scope} 仅剩 {next_rem:.0}%，即将耗尽"),
+            );
+        }
+    } else if prev_rem > 25.0 && next_rem <= 25.0 {
+        let key = format!("warn25:{account_id}:{scope}:{:?}", next_win.reset_at);
+        if notified_keys.insert(key) {
+            send_windows_toast(
+                format!("{heading} 额度注意"),
+                format!("{scope} 剩余 {next_rem:.0}%，请注意控制消耗节奏"),
+            );
+        }
+    } else if prev_rem <= 30.0 && next_rem >= 90.0 {
+        let key = format!("reset:{account_id}:{scope}:{:?}", next_win.reset_at);
+        if notified_keys.insert(key) {
+            send_windows_toast(
+                format!("{heading} 额度已满血重置"),
+                format!("{scope} 当前已恢复至 {next_rem:.0}%"),
+            );
+        }
+    }
+}

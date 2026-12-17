@@ -1,0 +1,689 @@
+//! Win11 双栏设置页主壳（680×520，所有选项即时生效）：
+//! - 所有外观、材质、磨砂不透明度滑块、四边停靠、微签尺寸/双倒计时、动效与网络开关均点击/拖动即刻生效；
+//! - 所有账号显示类字段（别名、卡片标题、套餐档位、副标题备注）订阅 `InputEvent` 0ms 原地同步微签栏与主面板，
+//!   凭据与刷新周期字段按字防抖落盘并于回车/失焦自动重刷，后台 60s 轮询绝不打断光标与输入法。
+
+use gpui_kit::base::motion::spring;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
+use gpui_kit::component::{Icon, IconName, Sizable};
+use gpui_kit::*;
+
+use crate::data::model::ProviderKind;
+use crate::ui::store::AppStore;
+use crate::ui::theme;
+use crate::ui::widgets::provider_logo::render_app_brand_icon;
+
+use super::settings_accounts::render_accounts_section;
+use super::settings_appearance::render_appearance_section;
+use super::settings_panels::render_network_section;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    Accounts,
+    Appearance,
+    Network,
+}
+
+pub struct SettingsView {
+    pub store: Entity<AppStore>,
+    pub(super) section: SettingsSection,
+    pub(super) account_filter: Option<ProviderKind>,
+    pub(super) selected_account_idx: Option<usize>,
+    pub(super) selected_account_id: Option<String>,
+    pub(super) last_expanded_idx: Option<usize>,
+    pub(super) loading_inputs_guard: bool,
+    pub(super) connection_inputs_dirty: bool,
+    pub(super) network_inputs_dirty: bool,
+    pub(super) toast: Option<String>,
+    pub(super) opacity_slider: Entity<SliderState>,
+    // 显示与身份信息（0ms 原地同步 quotas 元数据）
+    pub(super) alias_input: Entity<InputState>,
+    pub(super) custom_title_input: Entity<InputState>,
+    pub(super) tier_override_input: Entity<InputState>,
+    pub(super) subtitle_override_input: Entity<InputState>,
+    // 数据源凭据与单账号刷新参数
+    pub(super) account_refresh_mins_input: Entity<InputState>,
+    pub(super) instance_key_input: Entity<InputState>,
+    pub(super) api_key_input: Entity<InputState>,
+    pub(super) endpoint_input: Entity<InputState>,
+    pub(super) proxy_url_input: Entity<InputState>,
+    // 分类默认刷新间隔
+    pub(super) sub_mins_input: Entity<InputState>,
+    pub(super) cn_mins_input: Entity<InputState>,
+    pub(super) global_mins_input: Entity<InputState>,
+}
+
+impl SettingsView {
+    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // 仅通知重绘配额摘要，绝不重新调用 load_account_inputs 打断正在编辑的输入框焦点与光标
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        let (sub_secs, cn_secs, global_secs, initial_opacity) = {
+            let s = store.read(cx);
+            let defaults = &s.config.defaults;
+            (
+                defaults.overseas_subscription.cache_ttl_secs,
+                defaults.cn_api_plan.refresh_interval_secs,
+                defaults.global_api_plan.refresh_interval_secs,
+                s.config.appearance.backdrop_opacity_pct,
+            )
+        };
+
+        let opacity_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(initial_opacity as f32)
+        });
+        cx.subscribe(&opacity_slider, |this, _, event: &SliderEvent, cx| {
+            let pct = match event {
+                SliderEvent::Change(val) | SliderEvent::Release(val) => {
+                    val.end().round().clamp(0.0, 100.0) as u8
+                }
+            };
+            this.store.update(cx, |s, cx| {
+                if s.config.appearance.backdrop_opacity_pct != pct {
+                    s.mutate_appearance(cx, |app| app.backdrop_opacity_pct = pct);
+                }
+            });
+        })
+        .detach();
+
+        let input = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+        };
+        let mins = |secs: u64, window: &mut Window, cx: &mut Context<Self>| {
+            let val = (secs / 60).max(1).to_string();
+            cx.new(|cx| InputState::new(window, cx).default_value(val))
+        };
+
+        let alias_input = input("如 主力 / Work / 2077", window, cx);
+        let custom_title_input = input("留空用默认品牌名，如 Codex 主力", window, cx);
+        let tier_override_input = input("留空自动识别，如 Pro / Plus / Ultra", window, cx);
+        let subtitle_override_input = input("留空显示脱敏邮箱，可填自定义备注", window, cx);
+        let account_refresh_mins_input = input("继承默认", window, cx);
+        let instance_key_input = input("如 antigravity~2077 或 codex", window, cx);
+        let api_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("API Key / Token")
+        });
+        let endpoint_input = input("留空使用官方默认端点", window, cx);
+        let proxy_url_input = input("http://127.0.0.1:7890", window, cx);
+        let sub_mins_input = mins(sub_secs, window, cx);
+        let cn_mins_input = mins(cn_secs, window, cx);
+        let global_mins_input = mins(global_secs, window, cx);
+
+        for display_input in [
+            &alias_input,
+            &custom_title_input,
+            &tier_override_input,
+            &subtitle_override_input,
+        ] {
+            cx.subscribe(display_input, |this, _, event: &InputEvent, cx| {
+                if this.loading_inputs_guard {
+                    return;
+                }
+                if matches!(
+                    event,
+                    InputEvent::Change | InputEvent::PressEnter { .. } | InputEvent::Blur
+                ) {
+                    this.sync_display_inputs_live(cx);
+                }
+            })
+            .detach();
+        }
+
+        for conn_input in [
+            &account_refresh_mins_input,
+            &instance_key_input,
+            &api_key_input,
+            &endpoint_input,
+            &proxy_url_input,
+        ] {
+            cx.subscribe(conn_input, |this, _, event: &InputEvent, cx| {
+                if this.loading_inputs_guard {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => this.sync_connection_inputs(false, false, cx),
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        this.sync_connection_inputs(true, false, cx)
+                    }
+                    InputEvent::Focus => {}
+                }
+            })
+            .detach();
+        }
+
+        for net_input in [&sub_mins_input, &cn_mins_input, &global_mins_input] {
+            cx.subscribe(net_input, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => this.apply_network_interval_inputs(false, false, cx),
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    this.apply_network_interval_inputs(true, false, cx)
+                }
+                InputEvent::Focus => {}
+            })
+            .detach();
+        }
+
+        Self {
+            store,
+            section: SettingsSection::Accounts,
+            account_filter: None,
+            selected_account_idx: None,
+            selected_account_id: None,
+            last_expanded_idx: None,
+            loading_inputs_guard: false,
+            connection_inputs_dirty: false,
+            network_inputs_dirty: false,
+            toast: None,
+            opacity_slider,
+            alias_input,
+            custom_title_input,
+            tier_override_input,
+            subtitle_override_input,
+            account_refresh_mins_input,
+            instance_key_input,
+            api_key_input,
+            endpoint_input,
+            proxy_url_input,
+            sub_mins_input,
+            cn_mins_input,
+            global_mins_input,
+        }
+    }
+
+    fn resolve_selected_account_index(&self, cx: &App) -> Option<usize> {
+        let accounts = &self.store.read(cx).config.accounts;
+        if let Some(id) = self.selected_account_id.as_deref()
+            && let Some(pos) = accounts.iter().position(|acc| acc.id == id)
+        {
+            return Some(pos);
+        }
+        self.selected_account_idx
+            .filter(|&idx| idx < accounts.len())
+    }
+
+    pub(super) fn toggle_account_expand(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_selected_account_inputs(false, cx);
+        if self.selected_account_idx == Some(idx) {
+            self.selected_account_idx = None;
+            self.selected_account_id = None;
+        } else {
+            self.load_account_inputs(idx, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn load_account_inputs(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let account = self.store.read(cx).config.accounts.get(idx).cloned();
+        let Some(account) = account else {
+            self.selected_account_idx = None;
+            self.selected_account_id = None;
+            return;
+        };
+        self.selected_account_idx = Some(idx);
+        self.selected_account_id = Some(account.id.clone());
+        self.last_expanded_idx = Some(idx);
+        self.connection_inputs_dirty = false;
+        self.loading_inputs_guard = true;
+
+        let refresh_mins = account
+            .refresh_interval_secs
+            .map(|secs| (secs / 60).max(1).to_string());
+
+        for (input, value) in [
+            (&self.alias_input, account.alias),
+            (&self.custom_title_input, account.custom_title),
+            (&self.tier_override_input, account.tier_override),
+            (&self.subtitle_override_input, account.subtitle_override),
+            (&self.account_refresh_mins_input, refresh_mins),
+            (&self.instance_key_input, account.instance_key),
+            (&self.api_key_input, account.api_key),
+            (&self.endpoint_input, account.custom_endpoint),
+            (&self.proxy_url_input, account.proxy_url),
+        ] {
+            let text = value.unwrap_or_default();
+            input.update(cx, |state, cx| state.set_value(text, window, cx));
+        }
+
+        self.loading_inputs_guard = false;
+    }
+
+    /// 显示类字段打字 0ms 原地同步微签栏与主面板（零网络请求、永不丢字）
+    pub(super) fn sync_display_inputs_live(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.resolve_selected_account_index(cx) else {
+            return;
+        };
+        let read_opt = |input: &Entity<InputState>| {
+            let val = input.read(cx).value().to_string();
+            let trimmed = val.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let alias = read_opt(&self.alias_input);
+        let custom_title = read_opt(&self.custom_title_input);
+        let tier_override = read_opt(&self.tier_override_input);
+        let subtitle_override = read_opt(&self.subtitle_override_input);
+
+        self.store.update(cx, |s, cx| {
+            let Some(account) = s.config.accounts.get_mut(idx) else {
+                return;
+            };
+            let diff = account.alias != alias
+                || account.custom_title != custom_title
+                || account.tier_override != tier_override
+                || account.subtitle_override != subtitle_override;
+            if !diff {
+                return;
+            }
+            let cleared_tier_id = if account.tier_override.is_some() && tier_override.is_none() {
+                Some(account.id.clone())
+            } else {
+                None
+            };
+            account.alias = alias;
+            account.custom_title = custom_title;
+            account.tier_override = tier_override;
+            account.subtitle_override = subtitle_override;
+            s.sync_quotas_metadata_from_config(cleared_tier_id.as_deref(), cx);
+        });
+    }
+
+    /// 连接与刷新参数字段按字即时落盘，失焦/回车/点保存时在实质变化后触发重刷
+    pub(super) fn sync_connection_inputs(
+        &mut self,
+        trigger_refresh_if_dirty: bool,
+        show_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.resolve_selected_account_index(cx) else {
+            return;
+        };
+        let read_opt = |input: &Entity<InputState>| {
+            let val = input.read(cx).value().to_string();
+            let trimmed = val.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let instance_key = read_opt(&self.instance_key_input);
+        let api_key = read_opt(&self.api_key_input);
+        let endpoint = read_opt(&self.endpoint_input);
+        let proxy_url = read_opt(&self.proxy_url_input);
+        let refresh_secs = self
+            .account_refresh_mins_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&mins| mins > 0)
+            .map(|mins| mins.clamp(1, 10_080).saturating_mul(60));
+
+        let mut field_changed = false;
+        self.store.update(cx, |s, cx| {
+            let Some(account) = s.config.accounts.get_mut(idx) else {
+                return;
+            };
+            let diff = account.instance_key != instance_key
+                || account.api_key != api_key
+                || account.custom_endpoint != endpoint
+                || account.proxy_url != proxy_url
+                || account.refresh_interval_secs != refresh_secs;
+            if diff {
+                account.instance_key = instance_key;
+                account.api_key = api_key;
+                account.custom_endpoint = endpoint;
+                account.proxy_url = proxy_url;
+                account.refresh_interval_secs = refresh_secs;
+                account.cache_ttl_secs = refresh_secs;
+                field_changed = true;
+                s.sync_quotas_metadata_from_config(None, cx);
+            }
+        });
+
+        if field_changed {
+            self.connection_inputs_dirty = true;
+        }
+        let should_refresh =
+            trigger_refresh_if_dirty && (self.connection_inputs_dirty || show_toast);
+        if should_refresh {
+            self.connection_inputs_dirty = false;
+            self.store.update(cx, |s, cx| s.trigger_account_refresh(cx));
+        }
+        if show_toast {
+            self.toast = Some("✓ 账号配置已保存并同步配额".to_string());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn flush_selected_account_inputs(
+        &mut self,
+        show_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_display_inputs_live(cx);
+        self.sync_connection_inputs(true, show_toast, cx);
+    }
+
+    pub(super) fn apply_network_interval_inputs(
+        &mut self,
+        trigger_refresh_if_dirty: bool,
+        show_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let parse_secs = |input: &Entity<InputState>| {
+            input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(|mins| mins.clamp(1, 10_080).saturating_mul(60))
+        };
+        let sub = parse_secs(&self.sub_mins_input);
+        let cn = parse_secs(&self.cn_mins_input);
+        let global = parse_secs(&self.global_mins_input);
+
+        let mut changed = false;
+        self.store.update(cx, |s, cx| {
+            if let Some(secs) = sub
+                && s.config.defaults.overseas_subscription.cache_ttl_secs != secs
+            {
+                s.config
+                    .defaults
+                    .overseas_subscription
+                    .refresh_interval_secs = secs;
+                s.config.defaults.overseas_subscription.cache_ttl_secs = secs;
+                changed = true;
+            }
+            if let Some(secs) = cn
+                && s.config.defaults.cn_api_plan.refresh_interval_secs != secs
+            {
+                s.config.defaults.cn_api_plan.refresh_interval_secs = secs;
+                s.config.defaults.cn_api_plan.cache_ttl_secs = secs;
+                changed = true;
+            }
+            if let Some(secs) = global
+                && s.config.defaults.global_api_plan.refresh_interval_secs != secs
+            {
+                s.config.defaults.global_api_plan.refresh_interval_secs = secs;
+                s.config.defaults.global_api_plan.cache_ttl_secs = secs;
+                changed = true;
+            }
+            if changed {
+                s.schedule_debounced_save(cx);
+                cx.notify();
+            }
+        });
+        if changed {
+            self.network_inputs_dirty = true;
+        }
+        if trigger_refresh_if_dirty && (self.network_inputs_dirty || show_toast) {
+            self.network_inputs_dirty = false;
+            self.store.update(cx, |s, _| s.request_refresh(false));
+        }
+        if show_toast {
+            self.toast = Some("✓ 刷新间隔已即时生效".to_string());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn flush_pending_text_inputs(&mut self, cx: &mut Context<Self>) {
+        self.flush_selected_account_inputs(false, cx);
+        self.apply_network_interval_inputs(true, false, cx);
+    }
+
+    fn render_nav_rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (material, opacity_pct, motion_mode) = {
+            let app = &self.store.read(cx).config.appearance;
+            (app.material, app.backdrop_opacity_pct, app.motion_mode)
+        };
+        let active_idx = match self.section {
+            SettingsSection::Accounts => 0usize,
+            SettingsSection::Appearance => 1,
+            SettingsSection::Network => 2,
+        };
+        let indicator_top_px = spring(
+            ("settings-nav-indicator", "top"),
+            (active_idx as f32) * 38.0 + 9.0,
+            theme::slider_spring(motion_mode),
+            window,
+            cx,
+        );
+        let nav_items = [
+            (SettingsSection::Accounts, IconName::CircleUser, "账户"),
+            (SettingsSection::Appearance, IconName::Palette, "外观"),
+            (SettingsSection::Network, IconName::Globe, "网络"),
+        ];
+
+        div()
+            .w(px(theme::SETTINGS_NAV_WIDTH_PX))
+            .h_full()
+            .flex_shrink_0()
+            .bg(theme::sidebar_surface(material, opacity_pct))
+            .border_r_1()
+            .border_color(theme::border_stroke())
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .h(px(30.0))
+                            .px(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(render_app_brand_icon(16.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child("设置"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.0))
+                                    .top(px(indicator_top_px))
+                                    .w(px(3.0))
+                                    .h(px(16.0))
+                                    .rounded_full()
+                                    .bg(theme::accent_blue()),
+                            )
+                            .children(nav_items.into_iter().enumerate().map(
+                                |(idx, (section, icon, title))| {
+                                    let selected = self.section == section;
+                                    let (row_bg, icon_color, label_color) = if selected {
+                                        (
+                                            theme::nav_item_selected_bg(),
+                                            theme::accent_blue(),
+                                            theme::text_primary(),
+                                        )
+                                    } else {
+                                        (
+                                            theme::transparent_surface(),
+                                            theme::text_secondary(),
+                                            theme::text_secondary(),
+                                        )
+                                    };
+                                    div()
+                                        .id(("settings-nav-item", idx))
+                                        .h(px(34.0))
+                                        .pl(px(12.0))
+                                        .pr(px(8.0))
+                                        .rounded(px(theme::CONTROL_RADIUS_PX))
+                                        .cursor_pointer()
+                                        .bg(row_bg)
+                                        .hover(|style| style.bg(theme::subtle_control_bg()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.flush_pending_text_inputs(cx);
+                                            this.section = section;
+                                            this.toast = None;
+                                            cx.notify();
+                                        }))
+                                        .child(Icon::new(icon).xsmall().text_color(icon_color))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(if selected {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(label_color)
+                                                .child(title),
+                                        )
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(theme::border_stroke())
+                    .child(
+                        Button::new("settings-back-main")
+                            .ghost()
+                            .w_full()
+                            .icon(IconName::ArrowLeft)
+                            .label("返回主面板")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.flush_pending_text_inputs(cx);
+                                this.store.update(cx, |s, cx| s.open_main_panel(false, cx));
+                            })),
+                    ),
+            )
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (material, opacity_pct) = {
+            let app = &self.store.read(cx).config.appearance;
+            (app.material, app.backdrop_opacity_pct)
+        };
+        let heading = match self.section {
+            SettingsSection::Accounts => "账户",
+            SettingsSection::Appearance => "外观",
+            SettingsSection::Network => "网络",
+        };
+        let body = match self.section {
+            SettingsSection::Accounts => render_accounts_section(self, window, cx),
+            SettingsSection::Appearance => render_appearance_section(self, cx),
+            SettingsSection::Network => render_network_section(self, cx),
+        };
+        let status_label = self
+            .toast
+            .clone()
+            .unwrap_or_else(|| "✓ 已自动保存".to_string());
+
+        let header = div()
+            .h(px(44.0))
+            .px(px(16.0))
+            .bg(theme::toolbar_surface(material, opacity_pct))
+            .border_b_1()
+            .border_color(theme::border_stroke())
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child(heading),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme::status_healthy_text())
+                            .child(status_label),
+                    )
+                    .child(
+                        Button::new("settings-close-x")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("关闭设置 (Esc)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.flush_pending_text_inputs(cx);
+                                this.store.update(cx, |s, cx| s.hide_panel(cx));
+                            })),
+                    ),
+            );
+
+        div()
+            .id("settings-view-root")
+            .relative()
+            .size_full()
+            .rounded(px(theme::WINDOW_CORNER_RADIUS_PX))
+            .bg(theme::window_root_surface(material, opacity_pct))
+            .border_1()
+            .border_color(theme::edge_dock_border(material, opacity_pct))
+            .flex()
+            .overflow_hidden()
+            .child(self.render_nav_rail(window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(
+                        div()
+                            .id("settings-content-scroll")
+                            .flex_1()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .p(px(14.0))
+                            .child(body),
+                    ),
+            )
+    }
+}

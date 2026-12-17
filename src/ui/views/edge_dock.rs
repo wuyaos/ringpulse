@@ -1,0 +1,826 @@
+//! 02 无内框高通透圆角四边贴边微签栏视图：
+//! - 彻底移除 `edge-account-item` 内部矩形底色、警示描边框、悬停方框与槽间实体横线，仅留外层圆角磨砂胶囊一块纯净底板；
+//! - 支持左/右竖排与上/下紧凑横排自动变形；
+//! - 重构 `DualStacked`（默认无前缀上下双行 `3h 02m` / `3d 04h`）与 `DualInline`（超短单单位 `3h · 3d`），56/68/82px 零截断。
+
+use gpui_kit::base::motion::spring;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use crate::data::model::{
+    AccountQuota, AgyPoolView, CenterPctMode, DockSide, EdgeCountdownMode, EdgeDockSize,
+    MotionMode, ProviderKind,
+};
+use crate::platform::EDGE_RETRACTED_THICKNESS_PX;
+use crate::ui::color_ladder::{resolve_countdown_color, resolve_slot_ambient_strip_color};
+use crate::ui::edge_window::EdgeDockWindow;
+use crate::ui::format::{format_compact_dual_line, format_edge_alias, format_ultra_short_unit};
+use crate::ui::theme;
+use crate::ui::widgets::concentric_ring::{
+    RingPoolScope, RingRenderOptions, render_concentric_ring,
+};
+
+const STACKED_EXTRA_HEIGHT_PX: f32 = 10.0;
+const ROOT_BORDER_PX: f32 = 1.0;
+const VERTICAL_SLOT_GAP_PX: f32 = 4.0;
+const VERTICAL_PAD_Y_PX: f32 = 6.0;
+const HORIZONTAL_SLOT_GAP_PX: f32 = 4.0;
+const HORIZONTAL_PAD_X_PX: f32 = 8.0;
+
+#[derive(Debug, Clone, Copy)]
+struct HorizontalDockMetrics {
+    bar_height_px: f32,
+    ring_size_px: f32,
+    ring_box_px: f32,
+    center_font_px: f32,
+    badge_size_px: f32,
+    text_col_width_px: f32,
+    slot_width_px: f32,
+}
+
+/// 横向微签栏（顶/底贴边）自适应度量：左圆环 + 右文字（别名与倒计时），高度与槽宽随尺寸及倒计时模式自适应，锁定圆环占位框绝不挤字
+fn horizontal_metrics(
+    dock_size: EdgeDockSize,
+    countdown_mode: EdgeCountdownMode,
+) -> HorizontalDockMetrics {
+    let stacked_extra_h = if countdown_mode == EdgeCountdownMode::DualStacked {
+        6.0
+    } else {
+        0.0
+    };
+    let single_trim = if countdown_mode == EdgeCountdownMode::SingleFocus {
+        4.0
+    } else {
+        0.0
+    };
+    match dock_size {
+        EdgeDockSize::Compact => HorizontalDockMetrics {
+            bar_height_px: 46.0 + stacked_extra_h,
+            ring_size_px: 34.0,
+            ring_box_px: 38.0,
+            center_font_px: 9.5,
+            badge_size_px: 12.5,
+            text_col_width_px: 48.0 - single_trim,
+            slot_width_px: 98.0 - single_trim,
+        },
+        EdgeDockSize::Standard => HorizontalDockMetrics {
+            bar_height_px: 54.0 + stacked_extra_h,
+            ring_size_px: 40.0,
+            ring_box_px: 44.0,
+            center_font_px: 11.0,
+            badge_size_px: 14.5,
+            text_col_width_px: 54.0 - single_trim,
+            slot_width_px: 110.0 - single_trim,
+        },
+        EdgeDockSize::Large => HorizontalDockMetrics {
+            bar_height_px: 62.0 + stacked_extra_h,
+            ring_size_px: 46.0,
+            ring_box_px: 50.0,
+            center_font_px: 12.0,
+            badge_size_px: 16.5,
+            text_col_width_px: 60.0 - single_trim,
+            slot_width_px: 122.0 - single_trim,
+        },
+    }
+}
+
+pub fn filter_edge_dock_accounts(
+    quotas: &[AccountQuota],
+    collapse_idle: bool,
+) -> (Vec<&AccountQuota>, usize) {
+    if !collapse_idle || quotas.len() < 2 {
+        return (quotas.iter().collect(), 0);
+    }
+    let mut visible: Vec<&AccountQuota> = quotas
+        .iter()
+        .filter(|quota| quota.has_active_usage())
+        .collect();
+    if visible.is_empty()
+        && let Some(first) = quotas.first()
+    {
+        visible.push(first);
+    }
+    let collapsed_count = quotas.len().saturating_sub(visible.len());
+    (visible, collapsed_count)
+}
+
+pub fn slot_height_for_quota(
+    quota: &AccountQuota,
+    dock_size: EdgeDockSize,
+    countdown_mode: EdgeCountdownMode,
+    agy_pool_view: AgyPoolView,
+) -> f32 {
+    let base = dock_size.metrics().slot_height_px;
+    let (short_w, long_w) = quota.resolve_concentric_windows_for_edge(agy_pool_view);
+    if countdown_mode == EdgeCountdownMode::DualStacked && short_w.is_some() && long_w.is_some() {
+        base + STACKED_EXTRA_HEIGHT_PX
+    } else {
+        base
+    }
+}
+
+/// 精确计算四边贴边微签栏总逻辑宽高（横向「左环右字」低矮长条自适应，纵向「上环下字」竖排胶囊）
+pub fn compute_edge_dock_logical_size_px(
+    visible_count: usize,
+    dual_slot_count: usize,
+    has_idle_pill: bool,
+    side: DockSide,
+    dock_size: EdgeDockSize,
+    countdown_mode: EdgeCountdownMode,
+) -> (f32, f32) {
+    if side.is_horizontal() {
+        let h_metrics = horizontal_metrics(dock_size, countdown_mode);
+        let slots = visible_count.clamp(1, 10) as f32;
+        let gaps = (slots - 1.0).max(0.0) * HORIZONTAL_SLOT_GAP_PX;
+        let idle_extra = if has_idle_pill { 56.0 } else { 0.0 };
+        let width_px = ROOT_BORDER_PX * 2.0
+            + HORIZONTAL_PAD_X_PX * 2.0
+            + slots * h_metrics.slot_width_px
+            + gaps
+            + idle_extra;
+        (width_px, h_metrics.bar_height_px)
+    } else {
+        let metrics = dock_size.metrics();
+        let slots = visible_count.clamp(1, 7) as f32;
+        let gaps = (slots - 1.0).max(0.0) * VERTICAL_SLOT_GAP_PX;
+        let stacked_extra = if countdown_mode == EdgeCountdownMode::DualStacked {
+            (dual_slot_count.min(7) as f32) * STACKED_EXTRA_HEIGHT_PX
+        } else {
+            0.0
+        };
+        let idle_extra = if has_idle_pill { 26.0 } else { 0.0 };
+        let height_px = ROOT_BORDER_PX * 2.0
+            + VERTICAL_PAD_Y_PX * 2.0
+            + slots * metrics.slot_height_px
+            + stacked_extra
+            + gaps
+            + idle_extra;
+        (metrics.width_px, height_px)
+    }
+}
+
+/// 计算第 target_idx 槽位在微签栏内的 `(center_x, center_y)` 逻辑中心坐标（供四边单卡悬浮窗精确对齐）
+pub fn compute_slot_center_point_logical_px(
+    visible_quotas: &[&AccountQuota],
+    target_idx: usize,
+    side: DockSide,
+    dock_size: EdgeDockSize,
+    countdown_mode: EdgeCountdownMode,
+    agy_pool_view: AgyPoolView,
+) -> (f32, f32) {
+    if side.is_horizontal() {
+        let h_metrics = horizontal_metrics(dock_size, countdown_mode);
+        let x = ROOT_BORDER_PX
+            + HORIZONTAL_PAD_X_PX
+            + (target_idx as f32) * (h_metrics.slot_width_px + HORIZONTAL_SLOT_GAP_PX)
+            + h_metrics.slot_width_px * 0.5;
+        (x, h_metrics.bar_height_px * 0.5)
+    } else {
+        let metrics = dock_size.metrics();
+        let mut y = ROOT_BORDER_PX + VERTICAL_PAD_Y_PX;
+        for (idx, quota) in visible_quotas.iter().enumerate() {
+            if idx > 0 {
+                y += VERTICAL_SLOT_GAP_PX;
+            }
+            let h = slot_height_for_quota(quota, dock_size, countdown_mode, agy_pool_view);
+            if idx == target_idx {
+                return (metrics.width_px * 0.5, y + h * 0.5);
+            }
+            y += h;
+        }
+        (metrics.width_px * 0.5, y)
+    }
+}
+
+/// 根据微签栏客户区内的逻辑坐标 `(lx, ly)` 精确命中第 `idx` 个订阅圆环槽位（供 Win32 实时光标兜底悬停弹窗，彻底解决唤醒后不晃鼠标无弹窗问题）
+pub fn hit_test_slot_at_logical_point(
+    visible_quotas: &[&AccountQuota],
+    lx: f32,
+    ly: f32,
+    side: DockSide,
+    dock_size: EdgeDockSize,
+    countdown_mode: EdgeCountdownMode,
+    agy_pool_view: AgyPoolView,
+) -> Option<usize> {
+    if visible_quotas.is_empty() || lx < 0.0 || ly < 0.0 {
+        return None;
+    }
+    if side.is_horizontal() {
+        let h_metrics = horizontal_metrics(dock_size, countdown_mode);
+        if ly > h_metrics.bar_height_px {
+            return None;
+        }
+        let mut x = ROOT_BORDER_PX + HORIZONTAL_PAD_X_PX;
+        for idx in 0..visible_quotas.len() {
+            if idx > 0 {
+                x += HORIZONTAL_SLOT_GAP_PX;
+            }
+            if lx >= x && lx <= x + h_metrics.slot_width_px {
+                return Some(idx);
+            }
+            x += h_metrics.slot_width_px;
+        }
+        None
+    } else {
+        let metrics = dock_size.metrics();
+        if lx > metrics.width_px {
+            return None;
+        }
+        let mut y = ROOT_BORDER_PX + VERTICAL_PAD_Y_PX;
+        for (idx, quota) in visible_quotas.iter().enumerate() {
+            if idx > 0 {
+                y += VERTICAL_SLOT_GAP_PX;
+            }
+            let h = slot_height_for_quota(quota, dock_size, countdown_mode, agy_pool_view);
+            if ly >= y && ly <= y + h {
+                return Some(idx);
+            }
+            y += h;
+        }
+        None
+    }
+}
+
+pub fn render_edge_dock(
+    edge_win: &EdgeDockWindow,
+    window: &mut Window,
+    cx: &mut Context<EdgeDockWindow>,
+) -> impl IntoElement {
+    let (
+        is_retracted,
+        quotas,
+        view_mode,
+        material,
+        opacity_pct,
+        motion_mode,
+        dock_side,
+        dock_size,
+        countdown_mode,
+        agy_pool_view,
+        center_pct_mode,
+        collapse_idle,
+        now_secs,
+    ) = {
+        let s = edge_win.store.read(cx);
+        let app = &s.config.appearance;
+        (
+            s.is_edge_retracted,
+            s.quotas.clone(),
+            app.view_mode,
+            app.material,
+            app.backdrop_opacity_pct,
+            app.motion_mode,
+            edge_win.effective_dock_side(app.dock_side),
+            app.dock_size,
+            app.edge_countdown_mode,
+            app.agy_pool_view,
+            app.center_pct_mode,
+            app.collapse_idle_in_dock,
+            s.clock_now_secs,
+        )
+    };
+
+    let is_horizontal = dock_side.is_horizontal();
+    let (visible_quotas, collapsed_idle_count) = filter_edge_dock_accounts(&quotas, collapse_idle);
+
+    if is_retracted {
+        // 5px 精致微光胶囊短条（深底细描边外框 + 1px 内缩圆润柔和微光色段，四边统一纤细克制）
+        let align_far_edge = matches!(dock_side, DockSide::Right | DockSide::Bottom);
+        let segments: Vec<AnyElement> = if visible_quotas.is_empty() {
+            vec![
+                div()
+                    .flex_1()
+                    .when(is_horizontal, |seg| seg.h_full())
+                    .when(!is_horizontal, |seg| seg.w_full())
+                    .rounded_full()
+                    .bg(theme::ambient_strip_idle())
+                    .into_any_element(),
+            ]
+        } else {
+            visible_quotas
+                .iter()
+                .map(|quota| {
+                    let color = resolve_slot_ambient_strip_color(quota, agy_pool_view, now_secs);
+                    div()
+                        .flex_1()
+                        .when(is_horizontal, |seg| seg.h_full())
+                        .when(!is_horizontal, |seg| seg.w_full())
+                        .rounded_full()
+                        .bg(color)
+                        .into_any_element()
+                })
+                .collect()
+        };
+        let strip_bar = div()
+            .when(is_horizontal, |bar| {
+                bar.w_full()
+                    .h(px(EDGE_RETRACTED_THICKNESS_PX))
+                    .flex()
+                    .flex_row()
+            })
+            .when(!is_horizontal, |bar| {
+                bar.w(px(EDGE_RETRACTED_THICKNESS_PX))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+            })
+            .p(px(1.0))
+            .rounded_full()
+            .overflow_hidden()
+            .bg(theme::ambient_strip_track_bg())
+            .border_1()
+            .border_color(theme::ambient_strip_track_border())
+            .gap(px(2.0))
+            .children(segments);
+
+        return div()
+            .id("edge-dock-retracted-strip")
+            .size_full()
+            .overflow_hidden()
+            .bg(theme::ambient_strip_track_bg())
+            .flex()
+            .when(is_horizontal, |wrap| {
+                wrap.flex_col()
+                    .when(align_far_edge, |el| el.justify_end())
+                    .when(!align_far_edge, |el| el.justify_start())
+            })
+            .when(!is_horizontal, |wrap| {
+                wrap.flex_row()
+                    .when(align_far_edge, |el| el.justify_end())
+                    .when(!align_far_edge, |el| el.justify_start())
+            })
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.wake_retracted(window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| this.on_right_click(cx)),
+            )
+            .child(strip_bar);
+    }
+
+    let metrics = dock_size.metrics();
+    let h_metrics = horizontal_metrics(dock_size, countdown_mode);
+    let hovered_idx = edge_win.hovered_slot_idx();
+
+    let mut items: Vec<AnyElement> = Vec::with_capacity(visible_quotas.len() + 1);
+    for (idx, quota) in visible_quotas.iter().enumerate() {
+        let same_provider_count = quotas
+            .iter()
+            .filter(|item| item.provider == quota.provider)
+            .count();
+        let base_alias = format_edge_alias(quota, same_provider_count);
+        let alias_for_ctx = base_alias.clone();
+        let alias_text = if quota.provider == ProviderKind::Antigravity && !quota.pools.is_empty() {
+            let max_base_chars = if dock_size == EdgeDockSize::Compact {
+                4
+            } else {
+                5
+            };
+            let trimmed: String = base_alias.chars().take(max_base_chars).collect();
+            format!("{trimmed}{}", agy_pool_view.short_suffix())
+        } else {
+            base_alias
+        };
+        let is_hovered = hovered_idx == Some(idx);
+        let is_pressed = edge_win.is_slot_pressed(&quota.account_id);
+        let (hover_delta, press_delta, hover_lift, press_lift) = match motion_mode {
+            MotionMode::Spring => (3.0_f32, -2.2_f32, -1.2_f32, 0.8_f32),
+            MotionMode::Fluent => (1.2_f32, -1.2_f32, -0.4_f32, 0.4_f32),
+            MotionMode::Crisp => (1.0_f32, -1.0_f32, 0.0_f32, 0.0_f32),
+            MotionMode::Off => (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32),
+        };
+        let target_delta_px = if is_pressed {
+            press_delta
+        } else if is_hovered {
+            hover_delta
+        } else {
+            0.0_f32
+        };
+        let ring_delta_px = spring(
+            (ElementId::from(("edge-ring-tactile", idx)), "scale"),
+            target_delta_px,
+            theme::tactile_spring(motion_mode),
+            window,
+            cx,
+        );
+        let lift_y_px = spring(
+            (ElementId::from(("edge-ring-tactile", idx)), "lift"),
+            if is_pressed {
+                press_lift
+            } else if is_hovered {
+                hover_lift
+            } else {
+                0.0_f32
+            },
+            theme::tactile_spring(motion_mode),
+            window,
+            cx,
+        );
+        let alias_color = if is_hovered {
+            theme::accent_blue_text()
+        } else {
+            theme::text_primary()
+        };
+        let account_id_for_press = quota.account_id.clone();
+        let account_id_for_hover = quota.account_id.clone();
+        let account_id_for_ctx = quota.account_id.clone();
+
+        // 横向（顶/底）：左圆环 + 右文字（低矮纤细）；纵向（左/右）：上圆环 + 下居中文字；均锁定圆环占位框防悬停挤字
+        if is_horizontal {
+            let ring = div()
+                .w(px(h_metrics.ring_box_px))
+                .h(px(h_metrics.ring_box_px))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .relative()
+                        .top(px(lift_y_px))
+                        .child(render_concentric_ring(
+                            "edge-ring",
+                            idx,
+                            quota,
+                            view_mode,
+                            RingRenderOptions {
+                                diameter_px: (h_metrics.ring_size_px + ring_delta_px).max(26.0),
+                                show_center_pct: true,
+                                center_pct_mode,
+                                pool_scope: RingPoolScope::AgyPool(agy_pool_view),
+                                material,
+                                motion_mode,
+                                center_font_override_px: Some(h_metrics.center_font_px),
+                                corner_badge_provider: Some(quota.provider),
+                                corner_badge_size_px: h_metrics.badge_size_px,
+                                show_error_dot: true,
+                            },
+                            window,
+                            cx,
+                        )),
+                );
+            let countdown_node = render_edge_countdown_block(
+                quota,
+                countdown_mode,
+                center_pct_mode,
+                agy_pool_view,
+                metrics.countdown_font_px,
+                h_metrics.text_col_width_px,
+                false,
+                now_secs,
+            );
+            items.push(
+                div()
+                    .id(("edge-account-item", idx))
+                    .w(px(h_metrics.slot_width_px))
+                    .h_full()
+                    .flex_shrink_0()
+                    .px(px(4.0))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.on_slot_mouse_down(Some(account_id_for_press.clone()), cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, _cx| {
+                            this.on_slot_right_click(
+                                account_id_for_ctx.clone(),
+                                alias_for_ctx.clone(),
+                            );
+                        }),
+                    )
+                    .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                        this.on_slot_hover(idx, account_id_for_hover.clone(), *hovered, window, cx);
+                    }))
+                    .child(ring)
+                    .child(
+                        div()
+                            .w(px(h_metrics.text_col_width_px))
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .justify_center()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .line_height(px(metrics.alias_font_px + 1.5))
+                                    .text_size(px(metrics.alias_font_px))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(alias_color)
+                                    .child(alias_text),
+                            )
+                            .child(countdown_node),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            let label_max_w = (metrics.width_px - 6.0).max(48.0);
+            let slot_h = slot_height_for_quota(quota, dock_size, countdown_mode, agy_pool_view);
+            let ring_box = metrics.ring_size_px + 3.0;
+            let ring = div()
+                .w(px(ring_box))
+                .h(px(ring_box))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .relative()
+                        .top(px(lift_y_px))
+                        .child(render_concentric_ring(
+                            "edge-ring",
+                            idx,
+                            quota,
+                            view_mode,
+                            RingRenderOptions {
+                                diameter_px: (metrics.ring_size_px + ring_delta_px).max(28.0),
+                                show_center_pct: true,
+                                center_pct_mode,
+                                pool_scope: RingPoolScope::AgyPool(agy_pool_view),
+                                material,
+                                motion_mode,
+                                center_font_override_px: Some(metrics.center_font_px),
+                                corner_badge_provider: Some(quota.provider),
+                                corner_badge_size_px: metrics.badge_size_px,
+                                show_error_dot: true,
+                            },
+                            window,
+                            cx,
+                        )),
+                );
+            let countdown_node = render_edge_countdown_block(
+                quota,
+                countdown_mode,
+                center_pct_mode,
+                agy_pool_view,
+                metrics.countdown_font_px,
+                label_max_w,
+                true,
+                now_secs,
+            );
+            items.push(
+                div()
+                    .id(("edge-account-item", idx))
+                    .w_full()
+                    .h(px(slot_h))
+                    .px(px(2.0))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(1.5))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.on_slot_mouse_down(Some(account_id_for_press.clone()), cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, _cx| {
+                            this.on_slot_right_click(
+                                account_id_for_ctx.clone(),
+                                alias_for_ctx.clone(),
+                            );
+                        }),
+                    )
+                    .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                        this.on_slot_hover(idx, account_id_for_hover.clone(), *hovered, window, cx);
+                    }))
+                    .child(ring)
+                    .child(
+                        div()
+                            .max_w(px(label_max_w))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .line_height(px(metrics.alias_font_px + 1.5))
+                            .text_size(px(metrics.alias_font_px))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(alias_color)
+                            .child(alias_text),
+                    )
+                    .child(countdown_node)
+                    .into_any_element(),
+            );
+        }
+    }
+
+    if collapsed_idle_count > 0 {
+        items.push(
+            div()
+                .id("edge-collapsed-idle-pill")
+                .flex_shrink_0()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded_full()
+                .bg(theme::subtle_control_bg())
+                .border_1()
+                .border_color(theme::border_stroke())
+                .hover(|style| style.bg(theme::subtle_control_hover()))
+                .cursor_pointer()
+                .text_size(px(9.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_secondary())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.on_slot_mouse_down(None, cx)),
+                )
+                .child(format!("+{collapsed_idle_count} 满额"))
+                .into_any_element(),
+        );
+    }
+
+    let needs_scroll = if is_horizontal {
+        visible_quotas.len() > 10
+    } else {
+        visible_quotas.len() > 7
+    };
+    let scroll_container = if is_horizontal {
+        div()
+            .id("edge-items-scroll")
+            .flex_1()
+            .h_full()
+            .when(needs_scroll, |el| el.overflow_x_scroll())
+            .when(!needs_scroll, |el| el.overflow_hidden())
+            .px(px(HORIZONTAL_PAD_X_PX))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(HORIZONTAL_SLOT_GAP_PX))
+            .when(items.is_empty(), |list| {
+                list.child(
+                    div()
+                        .px(px(12.0))
+                        .text_size(px(10.0))
+                        .text_color(theme::text_muted())
+                        .child("--"),
+                )
+            })
+            .children(items)
+    } else {
+        div()
+            .id("edge-items-scroll")
+            .flex_1()
+            .w_full()
+            .when(needs_scroll, |el| el.overflow_y_scroll())
+            .when(!needs_scroll, |el| el.overflow_hidden())
+            .px(px(2.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(VERTICAL_SLOT_GAP_PX))
+            .when(items.is_empty(), |list| {
+                list.child(
+                    div()
+                        .py(px(12.0))
+                        .text_size(px(10.0))
+                        .text_color(theme::text_muted())
+                        .child("--"),
+                )
+            })
+            .children(items)
+    };
+
+    div()
+        .id("edge-dock-root")
+        .relative()
+        .size_full()
+        .rounded(px(theme::WINDOW_CORNER_RADIUS_PX))
+        .overflow_hidden()
+        .bg(theme::edge_dock_surface(material, opacity_pct))
+        .border_1()
+        .border_color(theme::edge_dock_border(material, opacity_pct))
+        .cursor_grab()
+        .flex()
+        .when(is_horizontal, |root| root.flex_row().items_center())
+        .when(!is_horizontal, |root| {
+            root.flex_col().items_center().py(px(VERTICAL_PAD_Y_PX))
+        })
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            this.on_root_hover(*hovered, cx);
+        }))
+        // 整条微签栏任意位置（含槽间缝隙与边缘留白）按下左键均可顺畅拖动
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.on_slot_mouse_down(None, cx)),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.on_drag_release(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.on_right_click(cx)),
+        )
+        .child(scroll_container)
+}
+
+/// 微签栏零截断倒计时区块（`agy` 严格按当前选定模型池展示，不混排双池）
+#[allow(clippy::too_many_arguments)]
+fn render_edge_countdown_block(
+    quota: &AccountQuota,
+    mode: EdgeCountdownMode,
+    center_pct_mode: CenterPctMode,
+    agy_pool_view: AgyPoolView,
+    font_px: f32,
+    max_w: f32,
+    centered: bool,
+    now_secs: i64,
+) -> AnyElement {
+    let (short_opt, long_opt) = quota.resolve_concentric_windows_for_edge(agy_pool_view);
+
+    match mode {
+        EdgeCountdownMode::DualStacked => {
+            if let (Some(short_w), Some(long_w)) = (short_opt, long_opt) {
+                let stacked_font = (font_px - 0.5).max(8.0);
+                let line_h = stacked_font + 1.5;
+                let render_line = |win: &crate::data::model::QuotaWindow| {
+                    div()
+                        .max_w(px(max_w))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .line_height(px(line_h))
+                        .text_size(px(stacked_font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(resolve_countdown_color(win, now_secs))
+                        .child(format_compact_dual_line(win, now_secs))
+                };
+                return div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .when(centered, |col| col.items_center())
+                    .when(!centered, |col| col.items_start())
+                    .gap(px(0.5))
+                    .child(render_line(short_w))
+                    .child(render_line(long_w))
+                    .into_any_element();
+            }
+        }
+        EdgeCountdownMode::DualInline => {
+            if let (Some(short_w), Some(long_w)) = (short_opt, long_opt) {
+                let left_text = format_ultra_short_unit(short_w, now_secs);
+                let right_text = format_ultra_short_unit(long_w, now_secs);
+                let left_color = resolve_countdown_color(short_w, now_secs);
+                let right_color = resolve_countdown_color(long_w, now_secs);
+                let inline_font = (font_px - 0.4).max(8.0);
+
+                return div()
+                    .max_w(px(max_w))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .flex()
+                    .items_center()
+                    .when(centered, |row| row.justify_center())
+                    .when(!centered, |row| row.justify_start())
+                    .gap(px(1.5))
+                    .line_height(px(inline_font + 1.5))
+                    .text_size(px(inline_font))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(div().text_color(left_color).child(left_text))
+                    .child(div().text_color(theme::text_muted()).child("·"))
+                    .child(div().text_color(right_color).child(right_text))
+                    .into_any_element();
+            }
+        }
+        EdgeCountdownMode::SingleFocus => {}
+    }
+
+    let focus_win = quota
+        .resolve_display_focus_window_for_edge(center_pct_mode, agy_pool_view, now_secs)
+        .map(|(_, win)| win);
+    let text = focus_win
+        .map(|win| format_compact_dual_line(win, now_secs))
+        .unwrap_or_else(|| "--".to_string());
+    let color = focus_win
+        .map(|win| resolve_countdown_color(win, now_secs))
+        .unwrap_or_else(theme::text_muted);
+
+    div()
+        .max_w(px(max_w))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .line_height(px(font_px + 1.5))
+        .text_size(px(font_px))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .child(text)
+        .into_any_element()
+}

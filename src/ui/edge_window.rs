@@ -1,0 +1,1465 @@
+//! 独立常驻贴边微签栏窗口 `EdgeDockWindow`：
+//! - 只要处于贴边模式就始终常驻在屏幕边缘，打开主面板、设置页或托盘浮层时绝不隐藏或变形消失；
+//! - 内聚处理 5px 物理位移拖拽死区、单击具体圆环聚焦定位、内侧 `EdgeTooltipPopup` 坐标计算、4px 自动隐藏与全屏避让。
+
+use std::time::{Duration, Instant};
+
+use gpui_kit::*;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::data::model::{DockSide, MotionMode, PanelMaterial};
+use crate::platform::win32::{
+    self, EdgeSurfaceRequest, EdgeTransitionParams, PhysicalRect, WindowShowAction,
+};
+use crate::ui::store::{AppStore, PanelMode};
+use crate::ui::theme;
+use crate::ui::views::context_menu::is_context_menu_open;
+use crate::ui::views::edge_dock::{
+    compute_edge_dock_logical_size_px, compute_slot_center_point_logical_px,
+    filter_edge_dock_accounts, hit_test_slot_at_logical_point, render_edge_dock,
+};
+
+const EDGE_DRAG_DEADZONE_PX: f32 = 5.0;
+const EDGE_WAKE_DWELL_MS: u64 = 45;
+const AUTOHIDE_POLL_MS: u64 = 30;
+const AUTOHIDE_FAR_RETRACTED_POLL_MS: u64 = 120;
+const AUTOHIDE_APPROACH_RETRACTED_POLL_MS: u64 = 24;
+const AUTOHIDE_WAKE_DWELL_POLL_MS: u64 = 16;
+const AUTOHIDE_FULLSCREEN_POLL_MS: u64 = 600;
+const FULLSCREEN_CHECK_INTERVAL_MS: u64 = 1500;
+const HOVER_SYNC_FAST_POLL_MS: u64 = 45;
+const HOVER_SYNC_IDLE_POLL_MS: u64 = 200;
+
+#[derive(Debug, Clone, Copy)]
+struct EdgeDragState {
+    press_screen_x: i32,
+    press_screen_y: i32,
+    last_cursor_x: i32,
+    last_cursor_y: i32,
+    initial_dock_x: i32,
+    initial_dock_y: i32,
+    current_side: DockSide,
+    dragging: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DragWin32Op {
+    None,
+    MovePos {
+        hwnd: isize,
+        x: i32,
+        y: i32,
+        enter_drag_backdrop: Option<(PanelMaterial, u8)>,
+    },
+    ResizeRect {
+        hwnd: isize,
+        rect: PhysicalRect,
+        enter_drag_backdrop: Option<(PanelMaterial, u8)>,
+    },
+}
+
+fn compute_offscreen_tucked_rect(
+    work: PhysicalRect,
+    dock_rect: PhysicalRect,
+    side: DockSide,
+    peek_px: i32,
+) -> PhysicalRect {
+    match side {
+        DockSide::Right => PhysicalRect {
+            x: work.right() - peek_px,
+            y: dock_rect.y,
+            width: dock_rect.width,
+            height: dock_rect.height,
+        },
+        DockSide::Left => PhysicalRect {
+            x: work.x - dock_rect.width + peek_px,
+            y: dock_rect.y,
+            width: dock_rect.width,
+            height: dock_rect.height,
+        },
+        DockSide::Bottom => PhysicalRect {
+            x: dock_rect.x,
+            y: work.bottom() - peek_px,
+            width: dock_rect.width,
+            height: dock_rect.height,
+        },
+        DockSide::Top => PhysicalRect {
+            x: dock_rect.x,
+            y: work.y - dock_rect.height + peek_px,
+            width: dock_rect.width,
+            height: dock_rect.height,
+        },
+    }
+}
+
+pub struct EdgeDockWindow {
+    pub store: Entity<AppStore>,
+    drag: Option<EdgeDragState>,
+    pressed_account_id: Option<String>,
+    pending_right_click_account: Option<(String, String)>,
+    hovered_slot_idx: Option<usize>,
+    last_sync_gen: u64,
+    last_material_gen: u64,
+    last_visible: bool,
+    last_retracted: bool,
+    last_side: DockSide,
+    visual_side_override: Option<DockSide>,
+    last_expanded_rect: Option<PhysicalRect>,
+    edge_wake_dwell_since: Option<Instant>,
+    retract_animating: bool,
+    autohide_task: Option<Task<()>>,
+    hover_sync_task: Option<Task<()>>,
+    drag_poll_task: Option<Task<()>>,
+    fullscreen_task: Option<Task<()>>,
+}
+
+impl EdgeDockWindow {
+    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let weak_store = store.downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            if crate::is_app_quitting() {
+                return true;
+            }
+            let _ = weak_store.update(cx, |s, cx| {
+                s.edge_user_hidden = true;
+                s.edge_sync_gen = s.edge_sync_gen.wrapping_add(1);
+                s.hide_edge_tooltip(cx);
+                cx.notify();
+            });
+            false
+        });
+
+        cx.observe_in(&store, window, |this, store, window, cx| {
+            let was_visible = this.last_visible;
+            this.sync_native_window(window, cx);
+            let s = store.read(cx);
+            if (this.last_visible && !s.fullscreen_hidden) || was_visible != this.last_visible {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let initial_side = store.read(cx).config.appearance.dock_side;
+        let mut view = Self {
+            store,
+            drag: None,
+            pressed_account_id: None,
+            pending_right_click_account: None,
+            hovered_slot_idx: None,
+            last_sync_gen: 0,
+            last_material_gen: 0,
+            last_visible: false,
+            last_retracted: false,
+            last_side: initial_side,
+            visual_side_override: None,
+            last_expanded_rect: None,
+            edge_wake_dwell_since: None,
+            retract_animating: false,
+            autohide_task: None,
+            hover_sync_task: None,
+            drag_poll_task: None,
+            fullscreen_task: None,
+        };
+        view.sync_native_window(window, cx);
+        view
+    }
+
+    pub fn hovered_slot_idx(&self) -> Option<usize> {
+        self.hovered_slot_idx
+    }
+
+    pub fn effective_dock_side(&self, configured_side: DockSide) -> DockSide {
+        self.visual_side_override.unwrap_or(configured_side)
+    }
+
+    pub fn is_slot_pressed(&self, account_id: &str) -> bool {
+        self.pressed_account_id.as_deref() == Some(account_id)
+    }
+
+    fn compute_geometry_for_side(&self, side: DockSide, cx: &App) -> (f32, f32) {
+        let store = self.store.read(cx);
+        let appearance = &store.config.appearance;
+        let enabled_fallback = store
+            .config
+            .accounts
+            .iter()
+            .filter(|account| account.enabled)
+            .count()
+            .max(1);
+        let (visible_count, dual_slot_count, has_idle_pill) = if store.quotas.is_empty() {
+            (enabled_fallback, enabled_fallback, false)
+        } else {
+            let (visible, idle_count) =
+                filter_edge_dock_accounts(&store.quotas, appearance.collapse_idle_in_dock);
+            let dual_cnt = visible
+                .iter()
+                .filter(|quota| {
+                    let (short_w, long_w) =
+                        quota.resolve_concentric_windows_for_edge(appearance.agy_pool_view);
+                    short_w.is_some() && long_w.is_some()
+                })
+                .count();
+            (visible.len().max(1), dual_cnt, idle_count > 0)
+        };
+        compute_edge_dock_logical_size_px(
+            visible_count,
+            dual_slot_count,
+            has_idle_pill,
+            side,
+            appearance.dock_size,
+            appearance.edge_countdown_mode,
+        )
+    }
+
+    fn compute_current_geometry(&self, cx: &App) -> (f32, f32) {
+        let side = self.store.read(cx).config.appearance.dock_side;
+        self.compute_geometry_for_side(side, cx)
+    }
+
+    fn sync_native_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hwnd) = win32::edge_hwnd() else {
+            return;
+        };
+        let (
+            should_show,
+            sync_gen,
+            material_gen,
+            material,
+            opacity_pct,
+            side,
+            dock_x,
+            dock_y,
+            always_on_top,
+            is_retracted,
+            fullscreen_hidden,
+        ) = {
+            let s = self.store.read(cx);
+            (
+                s.edge_should_be_visible(),
+                s.edge_sync_gen,
+                s.material_gen,
+                s.config.appearance.material,
+                s.config.appearance.backdrop_opacity_pct,
+                s.config.appearance.dock_side,
+                s.config.appearance.dock_x,
+                s.config.appearance.dock_y,
+                s.config.appearance.always_on_top,
+                s.is_edge_retracted,
+                s.fullscreen_hidden,
+            )
+        };
+
+        if material_gen != self.last_material_gen {
+            self.last_material_gen = material_gen;
+            let bg_mat = if is_retracted {
+                PanelMaterial::Solid
+            } else {
+                material
+            };
+            window.set_background_appearance(theme::to_tool_window_bg_appearance(bg_mat));
+        }
+
+        if !should_show {
+            if self.last_visible || sync_gen != self.last_sync_gen {
+                self.last_visible = false;
+                self.last_sync_gen = sync_gen;
+                self.autohide_task = None;
+                self.hover_sync_task = None;
+                self.drag_poll_task = None;
+                self.drag = None;
+                self.retract_animating = false;
+                self.visual_side_override = None;
+                self.fullscreen_task = None;
+                let _ = win32::next_edge_geometry_seq();
+                cx.foreground_executor()
+                    .spawn(async move {
+                        win32::hide_window(hwnd);
+                    })
+                    .detach();
+            }
+            return;
+        }
+
+        // 抽屉动画或拖拽期间延后应用几何更新，但绝不吞掉 last_sync_gen，待结束瞬间自动补齐最新设置与账号变化
+        if self.retract_animating || self.drag.as_ref().is_some_and(|d| d.dragging) {
+            self.sync_watchers(window, cx);
+            return;
+        }
+
+        let need_apply = !self.last_visible || sync_gen != self.last_sync_gen;
+        let was_retracted = self.last_retracted;
+        let prev_side = self.last_side;
+        self.last_retracted = is_retracted;
+        self.last_side = side;
+        if need_apply {
+            let was_visible = self.last_visible;
+            self.last_visible = true;
+            self.last_sync_gen = sync_gen;
+            if was_visible && was_retracted && !is_retracted && !fullscreen_hidden {
+                self.animate_retract_transition(false, window, cx);
+                self.sync_watchers(window, cx);
+                return;
+            }
+            let motion_mode = self.store.read(cx).config.appearance.motion_mode;
+            if was_visible
+                && !was_retracted
+                && !is_retracted
+                && !fullscreen_hidden
+                && side != prev_side
+                && motion_mode != MotionMode::Off
+            {
+                self.animate_side_switch_transition(prev_side, side, window, cx);
+                self.sync_watchers(window, cx);
+                return;
+            }
+            let (width_px, height_px) = self.compute_current_geometry(cx);
+            let computed_dock =
+                win32::compute_edge_dock_rect(hwnd, side, width_px, height_px, dock_x, dock_y);
+            if computed_dock.is_some() {
+                self.last_expanded_rect = computed_dock;
+            }
+            let expanded_hint = computed_dock.or(self.last_expanded_rect);
+            let request = if is_retracted {
+                EdgeSurfaceRequest::Retracted {
+                    side,
+                    expanded_hint,
+                    dock_x,
+                    dock_y,
+                }
+            } else {
+                EdgeSurfaceRequest::Dock {
+                    side,
+                    width_px,
+                    height_px,
+                    dock_x,
+                    dock_y,
+                }
+            };
+            let show_action = if fullscreen_hidden {
+                WindowShowAction::Hide
+            } else {
+                WindowShowAction::ShowNoActivate
+            };
+            let params = EdgeTransitionParams {
+                seq: win32::next_edge_geometry_seq(),
+                hwnd,
+                is_retracted,
+                always_on_top,
+                material,
+                opacity_pct,
+                request,
+                show_action,
+            };
+            cx.foreground_executor()
+                .spawn(async move {
+                    win32::apply_edge_surface_transition(params);
+                })
+                .detach();
+            window.refresh();
+        }
+        self.sync_watchers(window, cx);
+    }
+
+    /// 左键按下记录起点物理坐标，并启动唯一 DWM 硬件 VSync 光标拖拽泵
+    /// （严格在 `weak_view.update` 借用期外执行 `SetWindowPos`，杜绝重入 `WM_MOVE/WM_SIZE` 丢帧与跨边变形裁剪！）
+    pub fn on_slot_mouse_down(&mut self, account_id: Option<String>, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+        if self.store.read(cx).is_edge_retracted || self.retract_animating || self.drag.is_some() {
+            return;
+        }
+        self.pressed_account_id = account_id;
+        cx.notify();
+        let current_side = self.store.read(cx).config.appearance.dock_side;
+        if let (Some(hwnd), Some((press_x, press_y))) =
+            (win32::edge_hwnd(), win32::get_cursor_screen_pos())
+            && let Some(rect) = win32::get_client_screen_rect(hwnd)
+        {
+            self.drag = Some(EdgeDragState {
+                press_screen_x: press_x,
+                press_screen_y: press_y,
+                last_cursor_x: press_x,
+                last_cursor_y: press_y,
+                initial_dock_x: rect.x,
+                initial_dock_y: rect.y,
+                current_side,
+                dragging: false,
+            });
+            self.drag_poll_task = Some(cx.spawn(async move |weak_view, cx| {
+                let bg_exec = cx.background_executor().clone();
+                loop {
+                    bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+                    let lmb_down = win32::is_left_mouse_button_down();
+                    let cursor_pos = win32::get_cursor_screen_pos();
+                    let mut keep_polling = false;
+                    let mut win32_op = DragWin32Op::None;
+                    let alive = weak_view
+                        .update(cx, |this, cx| {
+                            if this.drag.is_none() {
+                                return;
+                            }
+                            if lmb_down {
+                                if let Some((cur_x, cur_y)) = cursor_pos {
+                                    win32_op = this.step_drag_frame(cur_x, cur_y, cx);
+                                }
+                                keep_polling = this.drag.is_some();
+                            } else {
+                                this.on_drag_release(cx);
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                    // 在完全退出 App/Window 借用后再执行 Win32 移位/变形，GPUI 可同步无损处理 WM_SIZE/WM_MOVE
+                    match win32_op {
+                        DragWin32Op::None => {}
+                        DragWin32Op::MovePos {
+                            hwnd,
+                            x,
+                            y,
+                            enter_drag_backdrop,
+                        } => {
+                            if let Some((mat, op)) = enter_drag_backdrop {
+                                win32::apply_dwm_backdrop(hwnd, mat, op, false, true);
+                            }
+                            win32::move_client_screen_pos(hwnd, x, y);
+                        }
+                        DragWin32Op::ResizeRect {
+                            hwnd,
+                            rect,
+                            enter_drag_backdrop,
+                        } => {
+                            if let Some((mat, op)) = enter_drag_backdrop {
+                                win32::apply_dwm_backdrop(hwnd, mat, op, false, true);
+                            }
+                            win32::set_client_screen_rect(hwnd, rect);
+                        }
+                    }
+                    if !keep_polling {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    /// 纯计算单帧四边拖拽几何（带 72px 边缘滞回防误切边，不直接调用 SetWindowPos，交由 VSync 泵在借用期外执行）
+    fn step_drag_frame(&mut self, cur_x: i32, cur_y: i32, cx: &mut Context<Self>) -> DragWin32Op {
+        let Some(mut drag) = self.drag else {
+            return DragWin32Op::None;
+        };
+        let Some(hwnd) = win32::edge_hwnd() else {
+            return DragWin32Op::None;
+        };
+        if drag.dragging && cur_x == drag.last_cursor_x && cur_y == drag.last_cursor_y {
+            return DragWin32Op::None;
+        }
+        let scale = win32::dpi_scale_at_point(cur_x, cur_y, hwnd);
+        let deadzone = (EDGE_DRAG_DEADZONE_PX * scale).round() as i32;
+        let dx = cur_x - drag.press_screen_x;
+        let dy = cur_y - drag.press_screen_y;
+        let mut enter_drag_backdrop = None;
+        if !drag.dragging && (dx.abs() + dy.abs()) >= deadzone {
+            drag.dragging = true;
+            let (material, opacity_pct) = {
+                let s = self.store.read(cx);
+                (
+                    s.config.appearance.material,
+                    s.config.appearance.backdrop_opacity_pct,
+                )
+            };
+            enter_drag_backdrop = Some((material, opacity_pct));
+            self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+        }
+        if !drag.dragging {
+            self.drag = Some(drag);
+            return DragWin32Op::None;
+        }
+        drag.last_cursor_x = cur_x;
+        drag.last_cursor_y = cur_y;
+
+        let mut op = DragWin32Op::None;
+        if let Some(work) =
+            win32::get_work_area_at_point(cur_x, cur_y).or_else(|| win32::get_work_area(hwnd))
+        {
+            let nearest_side = win32::detect_dock_side_with_hysteresis(
+                work,
+                cur_x,
+                cur_y,
+                drag.current_side,
+                scale,
+            );
+            let side_changed = nearest_side != drag.current_side;
+            if side_changed {
+                drag.current_side = nearest_side;
+                self.last_side = nearest_side;
+                self.store.update(cx, |s, cx| {
+                    s.config.appearance.dock_side = nearest_side;
+                    cx.notify();
+                });
+            }
+            let (logical_w, logical_h) = self.compute_geometry_for_side(nearest_side, cx);
+            let (width, height) = if nearest_side.is_horizontal() {
+                let max_w = ((work.width as f32) * 0.88).round().max(120.0 * scale) as i32;
+                let w = ((logical_w * scale).round() as i32)
+                    .clamp((96.0 * scale).round() as i32, max_w);
+                let h = (logical_h * scale).round().max(40.0 * scale) as i32;
+                (w, h)
+            } else {
+                let w = (logical_w * scale).round() as i32;
+                let max_h = ((work.height as f32) * 0.84).round() as i32;
+                let min_h = (64.0 * scale).round() as i32;
+                let h = ((logical_h * scale).round() as i32).clamp(min_h, max_h.max(min_h));
+                (w, h)
+            };
+            let (raw_x, raw_y) = if side_changed {
+                (cur_x - width / 2, cur_y - height / 2)
+            } else {
+                (drag.initial_dock_x + dx, drag.initial_dock_y + dy)
+            };
+            let target_rect = PhysicalRect {
+                x: raw_x.clamp(work.x, (work.right() - width).max(work.x)),
+                y: raw_y.clamp(work.y, (work.bottom() - height).max(work.y)),
+                width,
+                height,
+            };
+            let _ = win32::next_edge_geometry_seq();
+            if side_changed {
+                drag.initial_dock_x = target_rect.x;
+                drag.initial_dock_y = target_rect.y;
+                drag.press_screen_x = cur_x;
+                drag.press_screen_y = cur_y;
+                op = DragWin32Op::ResizeRect {
+                    hwnd,
+                    rect: target_rect,
+                    enter_drag_backdrop,
+                };
+            } else {
+                op = DragWin32Op::MovePos {
+                    hwnd,
+                    x: target_rect.x,
+                    y: target_rect.y,
+                    enter_drag_backdrop,
+                };
+            }
+        }
+        self.drag = Some(drag);
+        op
+    }
+
+    /// 左键松开时位移 <5px 视为纯单击圆环；否则触发 DWM VSync 磁吸滑归目标边并恢复磨砂
+    pub fn on_drag_release(&mut self, cx: &mut Context<Self>) {
+        self.drag_poll_task = None;
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        let pressed_id = self.pressed_account_id.take();
+        cx.notify();
+        if !drag.dragging {
+            self.store
+                .update(cx, |s, cx| s.on_edge_slot_clicked(pressed_id, cx));
+            return;
+        }
+        if let Some(hwnd) = win32::edge_hwnd() {
+            let (mut side, material, opacity_pct, motion_mode) = {
+                let s = self.store.read(cx);
+                (
+                    s.config.appearance.dock_side,
+                    s.config.appearance.material,
+                    s.config.appearance.backdrop_opacity_pct,
+                    s.config.appearance.motion_mode,
+                )
+            };
+            let prev_side = side;
+            let current_rect = win32::get_client_screen_rect(hwnd);
+            // 松手时按光标最终所在的归一化四象限重新判定目标贴边，即使快速甩拖尚未触发横竖变形也能精准吸附到对应边
+            let release_cursor = win32::get_cursor_screen_pos();
+            if let Some((cur_x, cur_y)) = release_cursor
+                && let Some(work) = win32::get_work_area_at_point(cur_x, cur_y)
+                    .or_else(|| win32::get_work_area(hwnd))
+            {
+                side = crate::platform::detect_nearest_side_in_work_area(work, cur_x, cur_y);
+            }
+            let flipped_on_release = side != prev_side;
+            self.last_side = side;
+            let (edge_w, edge_h) = self.compute_geometry_for_side(side, cx);
+            let scale = release_cursor
+                .map(|(x, y)| win32::dpi_scale_at_point(x, y, hwnd))
+                .unwrap_or_else(|| win32::dpi_scale(hwnd));
+            let (dock_x, dock_y) = if side.is_horizontal() {
+                let x = if flipped_on_release {
+                    let est_w = (edge_w * scale).round() as i32;
+                    release_cursor
+                        .map(|(cx_pos, _)| cx_pos - est_w / 2)
+                        .or_else(|| current_rect.map(|r| r.x))
+                } else {
+                    current_rect.map(|r| r.x)
+                };
+                (x, None)
+            } else {
+                let y = if flipped_on_release {
+                    let est_h = (edge_h * scale).round() as i32;
+                    release_cursor
+                        .map(|(_, cy_pos)| cy_pos - est_h / 2)
+                        .or_else(|| current_rect.map(|r| r.y))
+                } else {
+                    current_rect.map(|r| r.y)
+                };
+                (None, y)
+            };
+            self.store.update(cx, |s, cx| {
+                s.set_dock_position(side, dock_x, dock_y, cx);
+                self.last_sync_gen = s.edge_sync_gen;
+            });
+
+            if let Some(target) =
+                win32::compute_edge_dock_rect(hwnd, side, edge_w, edge_h, dock_x, dock_y)
+            {
+                self.last_expanded_rect = Some(target);
+                self.retract_animating = true;
+                let work_bounds = win32::get_work_area(hwnd);
+                let start = current_rect.unwrap_or(target);
+                let seq = win32::next_edge_geometry_seq();
+                let snap_ms = win32::motion_window_duration_ms(motion_mode, false);
+                cx.spawn(async move |weak_view, cx| {
+                    let bg_exec = cx.background_executor().clone();
+                    if start.width != target.width || start.height != target.height {
+                        win32::set_client_screen_rect(
+                            hwnd,
+                            PhysicalRect {
+                                x: start.x,
+                                y: start.y,
+                                width: target.width,
+                                height: target.height,
+                            },
+                        );
+                    }
+                    if snap_ms > 0 && (start.x != target.x || start.y != target.y) {
+                        let started = Instant::now();
+                        let total_ms = snap_ms as f32;
+                        let mut last_pos = (start.x, start.y);
+                        loop {
+                            if win32::current_edge_geometry_seq() != seq {
+                                let _ = weak_view.update(cx, |this, _| {
+                                    this.retract_animating = false;
+                                });
+                                return;
+                            }
+                            let progress =
+                                (started.elapsed().as_secs_f32() * 1000.0 / total_ms).min(1.0);
+                            let frame = win32::interpolate_rect_by_motion(
+                                start,
+                                target,
+                                progress,
+                                motion_mode,
+                                false,
+                            );
+                            // 磁吸回弹钳制在显示器工作区内，防止 Spring 过冲越出屏幕物理边缘
+                            let (fx, fy) = if let Some(work) = work_bounds {
+                                (
+                                    frame
+                                        .x
+                                        .clamp(work.x, (work.right() - target.width).max(work.x)),
+                                    frame
+                                        .y
+                                        .clamp(work.y, (work.bottom() - target.height).max(work.y)),
+                                )
+                            } else {
+                                (frame.x, frame.y)
+                            };
+                            if (fx, fy) != last_pos {
+                                win32::move_client_screen_pos(hwnd, fx, fy);
+                                last_pos = (fx, fy);
+                            }
+                            if progress >= 1.0 {
+                                break;
+                            }
+                            bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+                        }
+                    } else {
+                        win32::move_client_screen_pos(hwnd, target.x, target.y);
+                    }
+                    if win32::current_edge_geometry_seq() == seq {
+                        win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+                    }
+                    let _ = weak_view.update(cx, |this, cx| {
+                        this.retract_animating = false;
+                        if this.store.read(cx).edge_sync_gen != this.last_sync_gen {
+                            this.store.update(cx, |_, cx| cx.notify());
+                        } else {
+                            this.sync_hover_from_win32_cursor(cx);
+                        }
+                    });
+                })
+                .detach();
+            } else {
+                win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+            }
+        }
+    }
+
+    /// 悬停第 idx 个账号圆环时，仅唤起单卡预览悬浮窗（主面板打开时自动抑制，绝不混弹整个主面板）
+    pub fn on_slot_hover(
+        &mut self,
+        idx: usize,
+        account_id: String,
+        hovered: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !hovered {
+            if self.hovered_slot_idx == Some(idx) {
+                self.hovered_slot_idx = None;
+                self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+                cx.notify();
+            }
+            return;
+        }
+        if self.drag.is_some() || self.retract_animating || is_context_menu_open() {
+            return;
+        }
+        let panel_blocking = matches!(
+            self.store.read(cx).panel_mode,
+            PanelMode::Main | PanelMode::Settings
+        );
+        if panel_blocking {
+            self.hovered_slot_idx = None;
+            self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+            return;
+        }
+        self.apply_hovered_slot(idx, account_id, cx);
+    }
+
+    fn apply_hovered_slot(&mut self, idx: usize, account_id: String, cx: &mut Context<Self>) {
+        if self.hovered_slot_idx != Some(idx) {
+            self.hovered_slot_idx = Some(idx);
+            cx.notify();
+        }
+        let Some(hwnd) = win32::edge_hwnd() else {
+            return;
+        };
+        let Some(edge_rect) = win32::get_client_screen_rect(hwnd) else {
+            return;
+        };
+        let scale = win32::dpi_scale(hwnd);
+        let (offset_x, offset_y) = {
+            let s = self.store.read(cx);
+            let (visible, _) =
+                filter_edge_dock_accounts(&s.quotas, s.config.appearance.collapse_idle_in_dock);
+            compute_slot_center_point_logical_px(
+                &visible,
+                idx,
+                s.config.appearance.dock_side,
+                s.config.appearance.dock_size,
+                s.config.appearance.edge_countdown_mode,
+                s.config.appearance.agy_pool_view,
+            )
+        };
+        let slot_center_x = edge_rect.x + (offset_x * scale).round() as i32;
+        let slot_center_y = edge_rect.y + (offset_y * scale).round() as i32;
+        self.store.update(cx, |s, cx| {
+            s.show_edge_tooltip(account_id, slot_center_x, slot_center_y, cx)
+        });
+    }
+
+    /// Win32 物理光标实时兜底同步（返回 `true` 表示光标位于微签附近/悬停态，需保持 45ms 高频轮询；远离时自动降频至 200ms）：
+    /// 1. 自动收起滑出到静止光标下、或关闭主面板/菜单后无需晃动鼠标即刻弹出对应单卡小窗；
+    /// 2. 校验 `WindowFromPoint` 未被其他应用遮挡（非置顶模式下绝不隔窗误弹幽灵悬浮卡）；
+    /// 3. 光标一旦移出贴边栏立即关闭单卡小窗，彻底根除无焦点工具窗漏发 `on_hover(false)` 导致小窗卡住与自动收起死锁！
+    fn sync_hover_from_win32_cursor(&mut self, cx: &mut Context<Self>) -> bool {
+        let clear_hover = |this: &mut Self, cx: &mut Context<Self>| {
+            if this.hovered_slot_idx.is_some() || this.store.read(cx).edge_tooltip.visible {
+                this.hovered_slot_idx = None;
+                this.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+                cx.notify();
+            }
+        };
+
+        if self.drag.is_some() || self.retract_animating || is_context_menu_open() {
+            clear_hover(self, cx);
+            return false;
+        }
+        let (should_track, side, dock_size, cd_mode, agy_pool, collapse_idle) = {
+            let s = self.store.read(cx);
+            let active = s.edge_should_be_visible()
+                && !s.is_edge_retracted
+                && !s.fullscreen_hidden
+                && !matches!(s.panel_mode, PanelMode::Main | PanelMode::Settings);
+            (
+                active,
+                s.config.appearance.dock_side,
+                s.config.appearance.dock_size,
+                s.config.appearance.edge_countdown_mode,
+                s.config.appearance.agy_pool_view,
+                s.config.appearance.collapse_idle_in_dock,
+            )
+        };
+        if !should_track {
+            clear_hover(self, cx);
+            return false;
+        }
+        let (Some(hwnd), Some((cur_x, cur_y))) =
+            (win32::edge_hwnd(), win32::get_cursor_screen_pos())
+        else {
+            return false;
+        };
+        let Some(rect) = win32::get_client_screen_rect(hwnd) else {
+            return false;
+        };
+        let inside =
+            cur_x >= rect.x && cur_x <= rect.right() && cur_y >= rect.y && cur_y <= rect.bottom();
+        if !inside || !win32::is_window_at_point_unobstructed(hwnd, cur_x, cur_y) {
+            clear_hover(self, cx);
+            let near_pad = (48.0 * win32::dpi_scale(hwnd)).round() as i32;
+            let near_dock = cur_x >= rect.x - near_pad
+                && cur_x <= rect.right() + near_pad
+                && cur_y >= rect.y - near_pad
+                && cur_y <= rect.bottom() + near_pad;
+            return near_dock;
+        }
+        let scale = win32::dpi_scale(hwnd).max(0.5);
+        let lx = (cur_x - rect.x) as f32 / scale;
+        let ly = (cur_y - rect.y) as f32 / scale;
+        let (needs_scroll, hit) = {
+            let s = self.store.read(cx);
+            let (visible, _) = filter_edge_dock_accounts(&s.quotas, collapse_idle);
+            let scrollable = if side.is_horizontal() {
+                visible.len() > 10
+            } else {
+                visible.len() > 7
+            };
+            let found = if scrollable {
+                None
+            } else {
+                hit_test_slot_at_logical_point(&visible, lx, ly, side, dock_size, cd_mode, agy_pool)
+                    .and_then(|idx| visible.get(idx).map(|q| (idx, q.account_id.clone())))
+            };
+            (scrollable, found)
+        };
+        if !needs_scroll {
+            match hit {
+                Some((idx, acc_id)) => self.apply_hovered_slot(idx, acc_id, cx),
+                None => clear_hover(self, cx),
+            }
+        }
+        true
+    }
+
+    pub fn on_root_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if !hovered {
+            self.hovered_slot_idx = None;
+            self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+            cx.notify();
+        }
+    }
+
+    pub fn on_slot_right_click(&mut self, account_id: String, alias: String) {
+        self.pending_right_click_account = Some((account_id, alias));
+    }
+
+    pub fn on_right_click(&mut self, cx: &mut Context<Self>) {
+        self.hovered_slot_idx = None;
+        let target_account = self.pending_right_click_account.take();
+        self.store.update(cx, |s, cx| {
+            s.open_context_menu_at_cursor(target_account, cx)
+        });
+    }
+
+    pub fn wake_retracted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.store.read(cx).is_edge_retracted || self.retract_animating {
+            return;
+        }
+        self.edge_wake_dwell_since = None;
+        self.animate_retract_transition(false, window, cx);
+    }
+
+    fn retract_to_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let can_retract = {
+            let s = self.store.read(cx);
+            let panel_locked = s.panel_mode == PanelMode::Main && s.panel_opened_from_edge;
+            !s.is_edge_retracted
+                && !self.retract_animating
+                && s.edge_should_be_visible()
+                && s.config.appearance.edge_auto_hide
+                && !panel_locked
+                && self.drag.is_none()
+                && !is_context_menu_open()
+        };
+        if !can_retract {
+            return;
+        }
+        if let Some(hwnd) = win32::edge_hwnd()
+            && let Some(rect) = win32::get_client_screen_rect(hwnd)
+        {
+            self.last_expanded_rect = Some(rect);
+        }
+        self.hovered_slot_idx = None;
+        self.edge_wake_dwell_since = None;
+        self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+        self.animate_retract_transition(true, window, cx);
+    }
+
+    /// 固定尺寸硬件 VSync 抽屉滑移（Drawer Slide）：
+    /// - 全程使用 `DwmFlush()` 锁帧 + `BlurBehind` 消除 Win11 Acrylic 移动 15fps 顿挫，保持完整胶囊尺寸仅做 `SWP_NOSIZE` 平移；
+    /// - 收起到位后**严格在退出 `update_in` 借用期之后**再执行 `set_client_screen_rect(strip_rect)`，确保 GPUI 完整收到 `WM_SIZE` 并将 `viewport_size` 切为精确 `4px` 长条！
+    fn animate_retract_transition(
+        &mut self,
+        to_retracted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hwnd) = win32::edge_hwnd() else {
+            return;
+        };
+        let (side, dock_x, dock_y, material, opacity_pct, motion_mode) = {
+            let s = self.store.read(cx);
+            (
+                s.config.appearance.dock_side,
+                s.config.appearance.dock_x,
+                s.config.appearance.dock_y,
+                s.config.appearance.material,
+                s.config.appearance.backdrop_opacity_pct,
+                s.config.appearance.motion_mode,
+            )
+        };
+        let (edge_w, edge_h) = self.compute_current_geometry(cx);
+        let Some(dock_rect) =
+            win32::compute_edge_dock_rect(hwnd, side, edge_w, edge_h, dock_x, dock_y)
+        else {
+            return;
+        };
+        self.last_expanded_rect = Some(dock_rect);
+        let Some(work) = win32::get_work_area(hwnd) else {
+            return;
+        };
+        // 收起与呼出均先在屏外 (0px) 完成换尺与 1 帧渲染就绪，再顺滑切入，彻底消除旧 SwapChain 残影
+        let tucked_pos = compute_offscreen_tucked_rect(work, dock_rect, side, 0);
+        let strip_rect =
+            win32::compute_edge_retracted_rect(hwnd, side, Some(dock_rect), dock_x, dock_y)
+                .unwrap_or(tucked_pos);
+        let offscreen_strip = compute_offscreen_tucked_rect(work, strip_rect, side, 0);
+
+        self.retract_animating = true;
+        if !to_retracted {
+            self.last_retracted = false;
+            window.set_background_appearance(theme::to_tool_window_bg_appearance(material));
+            self.store
+                .update(cx, |s, cx| s.set_edge_retracted(false, cx));
+            window.refresh();
+        }
+
+        let seq = win32::next_edge_geometry_seq();
+        let duration_ms = win32::motion_window_duration_ms(motion_mode, to_retracted);
+        let (slide_from, slide_to) = if to_retracted {
+            let cur = win32::get_client_screen_rect(hwnd).unwrap_or(dock_rect);
+            let start = if cur.width == dock_rect.width && cur.height == dock_rect.height {
+                cur
+            } else {
+                dock_rect
+            };
+            (start, tucked_pos)
+        } else {
+            (tucked_pos, dock_rect)
+        };
+
+        cx.spawn_in(window, async move |weak_view, cx| {
+            let bg_exec = cx.background_executor().clone();
+            if win32::current_edge_geometry_seq() != seq {
+                let _ = weak_view.update(cx, |this, _| {
+                    this.retract_animating = false;
+                });
+                return;
+            }
+            let animate = duration_ms > 0 && motion_mode != MotionMode::Off;
+            if !to_retracted {
+                win32::set_retracted_strip_style(hwnd, false);
+            }
+            if animate {
+                // 滑移期临时切 BlurBehind (3) 消除 Win11 Acrylic 移动 15fps 卡顿
+                win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, true);
+            } else if !to_retracted {
+                win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+            }
+            if !to_retracted {
+                win32::set_client_screen_rect(hwnd, if animate { slide_from } else { dock_rect });
+                if animate {
+                    // 等待 1 个硬件 VSync 让 GPUI 屏外完整绘制展开态胶囊，再无闪烁滑入
+                    bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+                }
+            }
+            if animate {
+                let started = Instant::now();
+                let total_ms = duration_ms as f32;
+                let mut last_pos = (slide_from.x, slide_from.y);
+                loop {
+                    if win32::current_edge_geometry_seq() != seq {
+                        let _ = weak_view.update(cx, |this, _| {
+                            this.retract_animating = false;
+                        });
+                        return;
+                    }
+                    let progress = (started.elapsed().as_secs_f32() * 1000.0 / total_ms).min(1.0);
+                    let frame = win32::interpolate_rect_by_motion(
+                        slide_from,
+                        slide_to,
+                        progress,
+                        motion_mode,
+                        to_retracted,
+                    );
+                    if (frame.x, frame.y) != last_pos {
+                        win32::move_client_screen_pos(hwnd, frame.x, frame.y);
+                        last_pos = (frame.x, frame.y);
+                    }
+                    if progress >= 1.0 {
+                        break;
+                    }
+                    bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+                }
+            } else if to_retracted {
+                win32::move_client_screen_pos(hwnd, slide_to.x, slide_to.y);
+            }
+
+            // 第一步：仅在 update_in 内更新 GPUI 状态，绝不在借用期内调 SetWindowPos
+            let mut commit_strip = false;
+            let mut commit_expanded = false;
+            let mut needs_resync = false;
+            let _ = weak_view.update_in(cx, |this, window, cx| {
+                this.retract_animating = false;
+                if win32::current_edge_geometry_seq() != seq {
+                    needs_resync = this.store.read(cx).edge_sync_gen != this.last_sync_gen;
+                    return;
+                }
+                let still_autohide = {
+                    let s = this.store.read(cx);
+                    s.config.appearance.edge_auto_hide && s.edge_should_be_visible()
+                };
+                if to_retracted && still_autohide {
+                    this.last_retracted = true;
+                    window.set_background_appearance(theme::to_tool_window_bg_appearance(
+                        PanelMaterial::Solid,
+                    ));
+                    this.store
+                        .update(cx, |s, cx| s.set_edge_retracted(true, cx));
+                    this.sync_watchers(window, cx);
+                    window.refresh();
+                    commit_strip = true;
+                } else {
+                    commit_expanded = true;
+                    this.sync_watchers(window, cx);
+                    this.sync_hover_from_win32_cursor(cx);
+                }
+                needs_resync = this.store.read(cx).edge_sync_gen != this.last_sync_gen;
+            });
+
+            // 第二步：退出 update_in 释放 Window/App 借用后再执行 SetWindowPos，确保 GPUI 完整处理 WM_SIZE 更新 viewport_size！
+            if win32::current_edge_geometry_seq() == seq {
+                if commit_strip {
+                    win32::set_retracted_strip_style(hwnd, true);
+                    win32::apply_dwm_backdrop(hwnd, PanelMaterial::Solid, 100, true, false);
+                    // 先在屏外切为 4px 尺寸并等 1 个 VSync 让 GPUI 绘完分段长条，再切入屏幕边缘零闪帧
+                    win32::set_client_screen_rect(hwnd, offscreen_strip);
+                    bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+                    if win32::current_edge_geometry_seq() == seq {
+                        win32::move_client_screen_pos(hwnd, strip_rect.x, strip_rect.y);
+                        bg_exec
+                            .spawn(async { win32::trim_process_working_set() })
+                            .detach();
+                    }
+                } else if commit_expanded {
+                    win32::move_client_screen_pos(hwnd, dock_rect.x, dock_rect.y);
+                    win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+                }
+            }
+            if needs_resync {
+                let _ = weak_view.update_in(cx, |this, window, cx| {
+                    this.sync_native_window(window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 两段式硬件 VSync 换边抽屉动效（点击设置页「左/右/上/下贴边」时触发）：
+    /// 1. 阶段一（~90ms）：以原尺寸平滑滑出旧边缘（BlurBehind + SWP_NOSIZE 零缩放抖动）；
+    /// 2. 屏外无感换尺：在新边缘外侧一次性完成横/竖换尺并等待 1 帧渲染就绪（零错位闪帧）；
+    /// 3. 阶段二（~170ms）：新姿态胶囊沿新边缘丝滑滑入并恢复完整 Acrylic 磨砂！
+    fn animate_side_switch_transition(
+        &mut self,
+        from_side: DockSide,
+        to_side: DockSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hwnd) = win32::edge_hwnd() else {
+            return;
+        };
+        let (dock_x, dock_y, material, opacity_pct, motion_mode, always_on_top) = {
+            let s = self.store.read(cx);
+            (
+                s.config.appearance.dock_x,
+                s.config.appearance.dock_y,
+                s.config.appearance.material,
+                s.config.appearance.backdrop_opacity_pct,
+                s.config.appearance.motion_mode,
+                s.config.appearance.always_on_top,
+            )
+        };
+        let (to_w, to_h) = self.compute_geometry_for_side(to_side, cx);
+        let Some(target_dock) =
+            win32::compute_edge_dock_rect(hwnd, to_side, to_w, to_h, dock_x, dock_y)
+        else {
+            return;
+        };
+        let Some(work) = win32::get_work_area(hwnd) else {
+            return;
+        };
+        let cur_rect = win32::get_client_screen_rect(hwnd).unwrap_or(target_dock);
+        let exit_rect = compute_offscreen_tucked_rect(work, cur_rect, from_side, 0);
+        let enter_rect = compute_offscreen_tucked_rect(work, target_dock, to_side, 0);
+
+        self.last_expanded_rect = Some(target_dock);
+        self.retract_animating = true;
+        // 阶段一退出滑移期间锁定旧方向排版，避免在旧窗口尺寸内提前翻转为新方向导致挤压闪帧
+        self.visual_side_override = Some(from_side);
+        window.refresh();
+        let seq = win32::next_edge_geometry_seq();
+        let exit_ms = (win32::motion_window_duration_ms(motion_mode, true) * 3 / 5).max(75);
+        let enter_ms = win32::motion_window_duration_ms(motion_mode, false).max(120);
+
+        cx.spawn_in(window, async move |weak_view, cx| {
+            let bg_exec = cx.background_executor().clone();
+            if win32::current_edge_geometry_seq() != seq {
+                let _ = weak_view.update(cx, |this, _| {
+                    this.retract_animating = false;
+                    this.visual_side_override = None;
+                });
+                return;
+            }
+            win32::set_tool_window_style(hwnd, true);
+            win32::set_retracted_strip_style(hwnd, false);
+            win32::set_always_on_top(hwnd, always_on_top);
+            win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, true);
+
+            // 阶段一：旧边丝滑收出
+            let started_exit = Instant::now();
+            let mut last_pos = (cur_rect.x, cur_rect.y);
+            loop {
+                if win32::current_edge_geometry_seq() != seq {
+                    let _ = weak_view.update(cx, |this, _| {
+                        this.retract_animating = false;
+                        this.visual_side_override = None;
+                    });
+                    return;
+                }
+                let p = (started_exit.elapsed().as_secs_f32() * 1000.0 / exit_ms as f32).min(1.0);
+                let frame =
+                    win32::interpolate_rect_by_motion(cur_rect, exit_rect, p, motion_mode, true);
+                if (frame.x, frame.y) != last_pos {
+                    win32::move_client_screen_pos(hwnd, frame.x, frame.y);
+                    last_pos = (frame.x, frame.y);
+                }
+                if p >= 1.0 {
+                    break;
+                }
+                bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+            }
+
+            if win32::current_edge_geometry_seq() != seq {
+                let _ = weak_view.update(cx, |this, _| {
+                    this.retract_animating = false;
+                    this.visual_side_override = None;
+                });
+                return;
+            }
+
+            // 解除方向锁定并通知 GPUI 重排，随后在借用期外屏外一次性完成新方向换尺并等待 1 个 VSync
+            let _ = weak_view.update_in(cx, |this, window, cx| {
+                this.visual_side_override = None;
+                window.refresh();
+                cx.notify();
+            });
+            win32::set_client_screen_rect(hwnd, enter_rect);
+            bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+
+            // 阶段二：新边丝滑滑入（保留屏外起始坐标与 Spring 轻微回弹，绝不被工作区提前截断为瞬移）
+            let started_enter = Instant::now();
+            last_pos = (enter_rect.x, enter_rect.y);
+            loop {
+                if win32::current_edge_geometry_seq() != seq {
+                    let _ = weak_view.update(cx, |this, _| {
+                        this.retract_animating = false;
+                        this.visual_side_override = None;
+                    });
+                    return;
+                }
+                let p = (started_enter.elapsed().as_secs_f32() * 1000.0 / enter_ms as f32).min(1.0);
+                let frame = win32::interpolate_rect_by_motion(
+                    enter_rect,
+                    target_dock,
+                    p,
+                    motion_mode,
+                    false,
+                );
+                if (frame.x, frame.y) != last_pos {
+                    win32::move_client_screen_pos(hwnd, frame.x, frame.y);
+                    last_pos = (frame.x, frame.y);
+                }
+                if p >= 1.0 {
+                    break;
+                }
+                bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+            }
+
+            if win32::current_edge_geometry_seq() == seq {
+                win32::move_client_screen_pos(hwnd, target_dock.x, target_dock.y);
+                win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+            }
+
+            let _ = weak_view.update_in(cx, |this, window, cx| {
+                this.retract_animating = false;
+                this.visual_side_override = None;
+                if this.store.read(cx).edge_sync_gen != this.last_sync_gen {
+                    this.sync_native_window(window, cx);
+                } else {
+                    this.sync_hover_from_win32_cursor(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sync_watchers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fullscreen_task.is_none() {
+            self.fullscreen_task = Some(cx.spawn_in(window, async move |weak_view, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(FULLSCREEN_CHECK_INTERVAL_MS))
+                        .await;
+                    let alive = weak_view
+                        .update_in(cx, |this, window, cx| {
+                            let should_show = this.store.read(cx).edge_should_be_visible();
+                            if !should_show {
+                                return;
+                            }
+                            let Some(hwnd) = win32::edge_hwnd() else {
+                                return;
+                            };
+                            let other_fs = win32::is_other_app_fullscreen_on_monitor(hwnd);
+                            let currently_hidden = this.store.read(cx).fullscreen_hidden;
+                            if other_fs && !currently_hidden {
+                                this.store
+                                    .update(cx, |s, cx| s.set_fullscreen_hidden(true, cx));
+                                win32::hide_window(hwnd);
+                                this.sync_watchers(window, cx);
+                            } else if !other_fs && currently_hidden {
+                                this.store
+                                    .update(cx, |s, cx| s.set_fullscreen_hidden(false, cx));
+                                win32::show_window_no_activate(hwnd);
+                                this.sync_watchers(window, cx);
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        // 缩进态或全屏避让态彻底停用光标悬停轮询（0 唤醒）；展开态按光标距离在 45ms / 200ms 间自适应节流
+        let need_hover_sync = {
+            let s = self.store.read(cx);
+            s.edge_should_be_visible() && !s.is_edge_retracted && !s.fullscreen_hidden
+        };
+        if !need_hover_sync {
+            self.hover_sync_task = None;
+        } else if self.hover_sync_task.is_none() {
+            self.hover_sync_task = Some(cx.spawn(async move |weak_view, cx| {
+                let mut next_poll_ms = HOVER_SYNC_FAST_POLL_MS;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(next_poll_ms))
+                        .await;
+                    let mut fast_mode = false;
+                    let alive = weak_view
+                        .update(cx, |this, cx| {
+                            fast_mode = this.sync_hover_from_win32_cursor(cx);
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                    next_poll_ms = if fast_mode {
+                        HOVER_SYNC_FAST_POLL_MS
+                    } else {
+                        HOVER_SYNC_IDLE_POLL_MS
+                    };
+                }
+            }));
+        }
+
+        let need_autohide = self.store.read(cx).config.appearance.edge_auto_hide;
+        if !need_autohide {
+            self.autohide_task = None;
+            self.edge_wake_dwell_since = None;
+            return;
+        }
+        if self.autohide_task.is_none() {
+            self.autohide_task = Some(cx.spawn_in(window, async move |weak_view, cx| {
+                let mut outside_ms = 0u64;
+                let mut poll_ms = AUTOHIDE_POLL_MS;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(poll_ms))
+                        .await;
+                    let mut next_poll_ms = AUTOHIDE_POLL_MS;
+                    let alive = weak_view
+                        .update_in(cx, |this, window, cx| {
+                            let (
+                                enabled,
+                                retracted,
+                                fs_hidden,
+                                panel_locked,
+                                side,
+                                dock_x,
+                                dock_y,
+                                delay_ms,
+                            ) = {
+                                let s = this.store.read(cx);
+                                (
+                                    s.edge_should_be_visible()
+                                        && s.config.appearance.edge_auto_hide,
+                                    s.is_edge_retracted,
+                                    s.fullscreen_hidden,
+                                    s.panel_mode == PanelMode::Main && s.panel_opened_from_edge,
+                                    s.config.appearance.dock_side,
+                                    s.config.appearance.dock_x,
+                                    s.config.appearance.dock_y,
+                                    s.config.appearance.edge_autohide_delay_ms,
+                                )
+                            };
+                            if !enabled || fs_hidden || this.retract_animating {
+                                outside_ms = 0;
+                                this.edge_wake_dwell_since = None;
+                                if fs_hidden {
+                                    next_poll_ms = AUTOHIDE_FULLSCREEN_POLL_MS;
+                                }
+                                return;
+                            }
+                            let Some(hwnd) = win32::edge_hwnd() else {
+                                return;
+                            };
+                            if retracted {
+                                outside_ms = 0;
+                                // 45ms 精准贴边驻留防误触门控（严格对齐可见 5px 胶囊短条，左键按下拖拽滚动条/窗口时绝不误弹）
+                                let expanded_rect = this.last_expanded_rect.or_else(|| {
+                                    let (edge_w, edge_h) = this.compute_current_geometry(cx);
+                                    win32::compute_edge_dock_rect(
+                                        hwnd, side, edge_w, edge_h, dock_x, dock_y,
+                                    )
+                                });
+                                let in_wake_band = !win32::is_left_mouse_button_down()
+                                    && win32::is_cursor_near_dock_edge(
+                                        hwnd,
+                                        side,
+                                        expanded_rect,
+                                        crate::platform::EDGE_RETRACTED_THICKNESS_PX,
+                                    );
+                                if in_wake_band {
+                                    next_poll_ms = AUTOHIDE_WAKE_DWELL_POLL_MS;
+                                    let since = *this
+                                        .edge_wake_dwell_since
+                                        .get_or_insert_with(Instant::now);
+                                    if since.elapsed() >= Duration::from_millis(EDGE_WAKE_DWELL_MS)
+                                    {
+                                        this.edge_wake_dwell_since = None;
+                                        this.wake_retracted(window, cx);
+                                    }
+                                } else {
+                                    // 三级距边自适应降频：远离贴边 120ms 极低唤醒，进入 120px 接近带提速至 24ms 保证一碰即出
+                                    next_poll_ms = if win32::is_cursor_approaching_dock_edge(
+                                        hwnd, side, 120.0,
+                                    ) {
+                                        AUTOHIDE_APPROACH_RETRACTED_POLL_MS
+                                    } else {
+                                        AUTOHIDE_FAR_RETRACTED_POLL_MS
+                                    };
+                                    this.edge_wake_dwell_since = None;
+                                }
+                            } else {
+                                this.edge_wake_dwell_since = None;
+                                let cursor_inside = win32::is_cursor_inside_window(hwnd);
+                                if !cursor_inside && this.store.read(cx).edge_tooltip.visible {
+                                    this.hovered_slot_idx = None;
+                                    this.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+                                }
+                                if panel_locked
+                                    || cursor_inside
+                                    || this.drag.is_some()
+                                    || is_context_menu_open()
+                                {
+                                    outside_ms = 0;
+                                } else {
+                                    outside_ms = outside_ms.saturating_add(poll_ms);
+                                    if outside_ms >= delay_ms {
+                                        outside_ms = 0;
+                                        this.retract_to_strip(window, cx);
+                                    }
+                                }
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                    poll_ms = next_poll_ms;
+                }
+            }));
+        }
+    }
+}
+
+impl Render for EdgeDockWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        render_edge_dock(self, window, cx)
+    }
+}
+
+/// 启动时创建独立常驻的贴边微签栏窗口（在非贴边模式时创建为隐藏态，随设置实时切换秒显）
+pub fn spawn_edge_dock_window(store: Entity<AppStore>, cx: &mut App) {
+    let material = store.read(cx).config.appearance.material;
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(68.0), px(360.0)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(4.0), px(4.0))),
+        window_background: theme::to_tool_window_bg_appearance(material),
+        window_decorations: Some(WindowDecorations::Client),
+        focus: false,
+        // 先隐藏建窗，待 sync_native_window 应用 WS_EX_TOOLWINDOW + 贴边几何后再无焦点显现，消除开机自启居中闪屏
+        show: false,
+        is_resizable: false,
+        titlebar: Some(TitlebarOptions {
+            title: Some("ringpulse-edge".into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(win32_handle) = handle.as_raw()
+        {
+            let hwnd = win32_handle.hwnd.get();
+            win32::store_edge_hwnd(hwnd);
+            win32::strip_native_caption_buttons(hwnd);
+            win32::install_edge_window_subclass(hwnd);
+            win32::set_tool_window_style(hwnd, true);
+        }
+        cx.new(|cx| EdgeDockWindow::new(store, window, cx))
+    })
+    .detach();
+}

@@ -1,0 +1,344 @@
+//! 独立主面板 / 设置页 / 托盘浮层窗口 `PanelWindow`：
+//! - 与常驻 `EdgeDockWindow` 彻底双窗解耦：打开或关闭本窗绝不影响屏幕边微签栏；
+//! - 严格遵循 材质调用顺序：先 `window.set_background_appearance(to_window_bg_appearance)`，再同步 DWM 属性。
+
+use gpui_kit::*;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::data::model::{DockSide, EdgeDockSize};
+use crate::platform::win32::{
+    self, PanelSurfaceRequest, PanelTransitionParams, PlatformEvent, WindowShowAction,
+};
+use crate::ui::store::{AppStore, PanelMode};
+use crate::ui::theme;
+use crate::ui::views::floating_panel::render_floating_panel;
+use crate::ui::views::settings_view::SettingsView;
+use crate::ui::views::tray_flyout::{compute_tray_flyout_logical_height_px, render_tray_flyout};
+
+pub struct PanelWindow {
+    pub store: Entity<AppStore>,
+    focus_handle: FocusHandle,
+    settings_view: Option<Entity<SettingsView>>,
+    last_sync_gen: u64,
+    last_focus_gen: u64,
+    last_material_gen: u64,
+    last_mode: PanelMode,
+    last_side: DockSide,
+    last_dock_size: EdgeDockSize,
+    last_from_edge: bool,
+    last_flyout_height_px: u32,
+}
+
+impl PanelWindow {
+    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        let weak_store = store.downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            if crate::is_app_quitting() {
+                return true;
+            }
+            let _ = weak_store.update(cx, |s, cx| s.hide_panel(cx));
+            false
+        });
+
+        cx.observe_in(&store, window, |this, _store, window, cx| {
+            let prev_mode = this.last_mode;
+            this.sync_native_window(window, cx);
+            // 隐藏态完全跳过无用渲染，仅在可见态或刚切换到隐藏态瞬间刷新一次
+            if this.last_mode != PanelMode::Hidden || prev_mode != PanelMode::Hidden {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let (initial_side, initial_dock_size) = {
+            let s = store.read(cx);
+            (s.config.appearance.dock_side, s.config.appearance.dock_size)
+        };
+        let mut view = Self {
+            store,
+            focus_handle,
+            settings_view: None,
+            last_sync_gen: 0,
+            last_focus_gen: 0,
+            last_material_gen: 0,
+            last_mode: PanelMode::Hidden,
+            last_side: initial_side,
+            last_dock_size: initial_dock_size,
+            last_from_edge: false,
+            last_flyout_height_px: 0,
+        };
+        view.sync_native_window(window, cx);
+        view
+    }
+
+    fn sync_native_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hwnd) = win32::panel_hwnd() else {
+            return;
+        };
+        let (
+            mode,
+            sync_gen,
+            focus_gen,
+            material_gen,
+            material,
+            opacity_pct,
+            side,
+            dock_size,
+            always_on_top,
+            from_edge,
+            edge_visible,
+            blur_collapse,
+            flyout_height_px,
+        ) = {
+            let s = self.store.read(cx);
+            let enabled_cnt = s
+                .config
+                .accounts
+                .iter()
+                .filter(|acc| acc.enabled)
+                .count()
+                .max(1);
+            let fh = compute_tray_flyout_logical_height_px(&s.quotas, enabled_cnt);
+            (
+                s.panel_mode,
+                s.panel_sync_gen,
+                s.panel_focus_gen,
+                s.material_gen,
+                s.config.appearance.material,
+                s.config.appearance.backdrop_opacity_pct,
+                s.config.appearance.dock_side,
+                s.config.appearance.dock_size,
+                s.config.appearance.always_on_top,
+                s.panel_opened_from_edge,
+                s.edge_should_be_visible(),
+                s.config.appearance.panel_auto_collapse_on_blur,
+                fh,
+            )
+        };
+
+        let mat_changed = material_gen != self.last_material_gen;
+        if mat_changed {
+            self.last_material_gen = material_gen;
+            // 调用顺序铁律：先调用 GPUI 原生枚举，再异步同步 DWM
+            let bg_mode = if mode == PanelMode::TrayFlyout {
+                theme::to_tool_window_bg_appearance(material)
+            } else {
+                theme::to_window_bg_appearance(material)
+            };
+            window.set_background_appearance(bg_mode);
+        }
+
+        if mode == PanelMode::Settings {
+            if self.settings_view.is_none() {
+                let store_clone = self.store.clone();
+                self.settings_view = Some(cx.new(|cx| SettingsView::new(store_clone, window, cx)));
+            }
+        } else if let Some(sv) = self.settings_view.take() {
+            sv.update(cx, |view, cx| view.flush_pending_text_inputs(cx));
+        }
+
+        let mode_changed = mode != self.last_mode;
+        let focus_changed = focus_gen != self.last_focus_gen;
+        if !mode_changed && !mat_changed && !focus_changed && sync_gen == self.last_sync_gen {
+            return;
+        }
+        let from_edge_changed = from_edge != self.last_from_edge;
+        let anchor_changed =
+            from_edge_changed || side != self.last_side || dock_size != self.last_dock_size;
+        let flyout_height_key = flyout_height_px.round() as u32;
+        let flyout_size_changed = flyout_height_key != self.last_flyout_height_px;
+        self.last_mode = mode;
+        self.last_sync_gen = sync_gen;
+        self.last_focus_gen = focus_gen;
+        self.last_side = side;
+        self.last_dock_size = dock_size;
+        self.last_from_edge = from_edge;
+        self.last_flyout_height_px = flyout_height_key;
+
+        if mode == PanelMode::Hidden {
+            let _ = win32::next_panel_geometry_seq();
+            win32::set_flyout_active(false);
+            win32::set_panel_blur_watch(false);
+            let bg_exec = cx.background_executor().clone();
+            cx.foreground_executor()
+                .spawn(async move {
+                    win32::hide_window(hwnd);
+                    bg_exec
+                        .spawn(async { win32::trim_process_working_set() })
+                        .detach();
+                })
+                .detach();
+            return;
+        }
+
+        let is_flyout = mode == PanelMode::TrayFlyout;
+        let use_tool_window = is_flyout;
+        // 切换进入/离开 TrayFlyout 时确保 GPUI 背景模式对齐
+        if mode_changed {
+            let bg_mode = if use_tool_window {
+                theme::to_tool_window_bg_appearance(material)
+            } else {
+                theme::to_window_bg_appearance(material)
+            };
+            window.set_background_appearance(bg_mode);
+        }
+
+        // 避免在设置页拖动滑块/切换材质或主面板切视角时把用户拖走的窗口拉回屏幕中心：仅在形态或锚点变化时重定位
+        let request = match mode {
+            PanelMode::Main if from_edge && edge_visible => {
+                if mode_changed || anchor_changed {
+                    PanelSurfaceRequest::BesideEdge {
+                        side,
+                        width_px: theme::FLOATING_PANEL_WIDTH_PX,
+                        height_px: theme::FLOATING_PANEL_HEIGHT_PX,
+                    }
+                } else {
+                    PanelSurfaceRequest::KeepRect
+                }
+            }
+            PanelMode::Main => {
+                if mode_changed || from_edge_changed {
+                    PanelSurfaceRequest::Centered {
+                        width_px: theme::FLOATING_PANEL_WIDTH_PX,
+                        height_px: theme::FLOATING_PANEL_HEIGHT_PX,
+                    }
+                } else {
+                    PanelSurfaceRequest::KeepRect
+                }
+            }
+            PanelMode::TrayFlyout => {
+                if mode_changed || flyout_size_changed {
+                    PanelSurfaceRequest::TrayFlyout {
+                        width_px: theme::TRAY_FLYOUT_WIDTH_PX,
+                        height_px: flyout_height_px,
+                    }
+                } else {
+                    PanelSurfaceRequest::KeepRect
+                }
+            }
+            PanelMode::Settings => {
+                if mode_changed {
+                    PanelSurfaceRequest::Settings
+                } else {
+                    PanelSurfaceRequest::KeepRect
+                }
+            }
+            PanelMode::Hidden => unreachable!(),
+        };
+
+        let watch_main_blur = mode == PanelMode::Main && from_edge && blur_collapse;
+        let show_action = if mode_changed || focus_changed {
+            window.focus(&self.focus_handle, cx);
+            WindowShowAction::ShowAndFocus
+        } else {
+            WindowShowAction::Keep
+        };
+
+        let params = PanelTransitionParams {
+            seq: win32::next_panel_geometry_seq(),
+            hwnd,
+            use_tool_window,
+            is_flyout,
+            watch_main_blur,
+            always_on_top: always_on_top || is_flyout,
+            material,
+            opacity_pct,
+            request,
+            show_action,
+        };
+        cx.foreground_executor()
+            .spawn(async move {
+                win32::apply_panel_surface_transition(params);
+            })
+            .detach();
+        window.refresh();
+    }
+}
+
+impl Render for PanelWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode = self.store.read(cx).panel_mode;
+        let content: AnyElement = match mode {
+            PanelMode::Hidden => div().size_full().into_any_element(),
+            PanelMode::Main => render_floating_panel(&self.store, window, cx).into_any_element(),
+            PanelMode::TrayFlyout => render_tray_flyout(&self.store, window, cx).into_any_element(),
+            PanelMode::Settings => self
+                .settings_view
+                .clone()
+                .map(IntoElement::into_any_element)
+                .unwrap_or_else(|| {
+                    render_floating_panel(&self.store, window, cx).into_any_element()
+                }),
+        };
+
+        div()
+            .id("panel-window-root")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .overflow_hidden()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.store.update(cx, |s, cx| s.hide_panel(cx));
+                }
+            }))
+            .child(content)
+    }
+}
+
+/// 启动时创建独立主面板/设置/浮层窗口（贴边模式下预创建为隐藏态，零延迟响应点击/托盘/热键）
+pub fn spawn_panel_window(
+    store: Entity<AppStore>,
+    platform_sender: async_channel::Sender<PlatformEvent>,
+    cx: &mut App,
+) {
+    let (material, opacity_pct, show_now, always_on_top, global_hotkey) = {
+        let s = store.read(cx);
+        (
+            s.config.appearance.material,
+            s.config.appearance.backdrop_opacity_pct,
+            s.panel_mode != PanelMode::Hidden,
+            s.config.appearance.always_on_top,
+            s.config.appearance.global_hotkey,
+        )
+    };
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(
+                px(theme::FLOATING_PANEL_WIDTH_PX),
+                px(theme::FLOATING_PANEL_HEIGHT_PX),
+            ),
+            cx,
+        ))),
+        window_min_size: Some(size(px(360.0), px(240.0))),
+        window_background: theme::to_window_bg_appearance(material),
+        window_decorations: Some(WindowDecorations::Client),
+        focus: show_now,
+        show: show_now,
+        titlebar: Some(TitlebarOptions {
+            title: Some("ringpulse-panel".into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(win32_handle) = handle.as_raw()
+        {
+            let hwnd = win32_handle.hwnd.get();
+            win32::store_panel_hwnd(hwnd);
+            win32::store_panel_backdrop_state(material, opacity_pct);
+            win32::strip_native_caption_buttons(hwnd);
+            win32::install_panel_window_subclass(hwnd, platform_sender);
+            win32::apply_window_icon(hwnd);
+            win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+            win32::set_always_on_top(hwnd, always_on_top);
+            win32::set_global_hotkey(hwnd, global_hotkey);
+        }
+        cx.new(|cx| PanelWindow::new(store, window, cx))
+    })
+    .detach();
+}

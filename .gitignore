@@ -1,0 +1,5 @@
+/target
+/dist
+/.backup
+last_panic.log
+*.log

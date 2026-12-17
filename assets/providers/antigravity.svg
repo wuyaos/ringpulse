@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 16 16">
+  <defs>
+    <clipPath id="ag-clip">
+      <path d="M14.1452 14.6818C14.9937 15.3182 16.2664 14.894 15.0997 13.7273C11.5998 10.3333 12.3421 1 7.99366 1C3.64518 1 4.3876 10.3333 0.887603 13.7273C-0.385123 15 0.993664 15.3182 1.84215 14.6818C5.13002 12.4545 4.9179 8.5303 7.99366 8.5303C11.0694 8.5303 10.8573 12.4545 14.1452 14.6818Z"/>
+    </clipPath>
+    <radialGradient id="ag-g0" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#ffe432" stop-opacity="1"/><stop offset="25%" stop-color="#ffe432" stop-opacity="1"/><stop offset="50%" stop-color="#ffe432" stop-opacity="0.972"/><stop offset="72%" stop-color="#ffe432" stop-opacity="0.494"/><stop offset="88%" stop-color="#ffe432" stop-opacity="0.078"/><stop offset="100%" stop-color="#ffe432" stop-opacity="0"/></radialGradient>
+    <radialGradient id="ag-g1" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#fc413d" stop-opacity="0.716"/><stop offset="25%" stop-color="#fc413d" stop-opacity="0.554"/><stop offset="50%" stop-color="#fc413d" stop-opacity="0.24"/><stop offset="72%" stop-color="#fc413d" stop-opacity="0.064"/><stop offset="88%" stop-color="#fc413d" stop-opacity="0.016"/><stop offset="100%" stop-color="#fc413d" stop-opacity="0"/></radialGradient>
+    <radialGradient id="ag-g2" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#00b95c" stop-opacity="0.993"/><stop offset="25%" stop-color="#00b95c" stop-opacity="0.948"/><stop offset="50%" stop-color="#00b95c" stop-opacity="0.612"/><stop offset="72%" stop-color="#00b95c" stop-opacity="0.187"/><stop offset="88%" stop-color="#00b95c" stop-opacity="0.044"/><stop offset="100%" stop-color="#00b95c" stop-opacity="0"/></radialGradient>
+    <radialGradient id="ag-g3" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#00b95c" stop-opacity="0.861"/><stop offset="25%" stop-color="#00b95c" stop-opacity="0.7"/><stop offset="50%" stop-color="#00b95c" stop-opacity="0.324"/><stop offset="72%" stop-color="#00b95c" stop-opacity="0.084"/><stop offset="88%" stop-color="#00b95c" stop-opacity="0.02"/><stop offset="100%" stop-color="#00b95c" stop-opacity="0"/></radialGradient>
+    <radialGradient id="ag-g4" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#3186ff" stop-opacity="0.828"/><stop offset="25%" stop-color="#3186ff" stop-opacity="0.662"/><stop offset="50%" stop-color="#3186ff" stop-opacity="0.3"/><stop offset="72%" stop-color="#3186ff" stop-opacity="0.078"/><stop offset="88%" stop-color="#3186ff" stop-opacity="0.019"/><stop offset="100%" stop-color="#3186ff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="ag-g5" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#fbbc04" stop-opacity="0.957"/><stop offset="25%" stop-color="#fbbc04" stop-opacity="0.837"/><stop offset="50%" stop-color="#fbbc04" stop-opacity="0.438"/><stop offset="72%" stop-color="#fbbc04" stop-opacity="0.116"/><stop offset="88%" stop-color="#fbbc04" stop-opacity="0.025"/><stop offset="100%" stop-color="#fbbc04" stop-opacity="0"/></radialGradient>
+    <radialGradient id="ag-g6" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#3186ff" stop-opacity="1"/><stop offset="25%" stop-color="#3186ff" stop-opacity="0.988"/><stop offset="50%" stop-color="#3186ff" stop-opacity="0.755"/><stop offset="72%" stop-color="#3186ff" stop-opacity="0.24"/><stop offset="88%" stop-color="#3186ff" stop-opacity="0.042"/><stop offset="100%" stop-color="#3186ff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="ag-g7" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#749bff" stop-opacity="0.856"/><stop offset="25%" stop-color="#749bff" stop-opacity="0.693"/><stop offset="50%" stop-color="#749bff" stop-opacity="0.32"/><stop offset="72%" stop-color="#749bff" stop-opacity="0.083"/><stop offset="88%" stop-color="#749bff" stop-opacity="0.02"/><stop offset="100%" stop-color="#749bff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="ag-g8" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#fc413d" stop-opacity="1"/><stop offset="25%" stop-color="#fc413d" stop-opacity="0.985"/><stop offset="50%" stop-color="#fc413d" stop-opacity="0.739"/><stop offset="72%" stop-color="#fc413d" stop-opacity="0.23"/><stop offset="88%" stop-color="#fc413d" stop-opacity="0.041"/><stop offset="100%" stop-color="#fc413d" stop-opacity="0"/></radialGradient>
+    <radialGradient id="ag-g9" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#ffee48" stop-opacity="0.759"/><stop offset="25%" stop-color="#ffee48" stop-opacity="0.593"/><stop offset="50%" stop-color="#ffee48" stop-opacity="0.26"/><stop offset="72%" stop-color="#ffee48" stop-opacity="0.069"/><stop offset="88%" stop-color="#ffee48" stop-opacity="0.017"/><stop offset="100%" stop-color="#ffee48" stop-opacity="0"/></radialGradient>
+  </defs>
+  <path fill="#3186ff" d="M14.1452 14.6818C14.9937 15.3182 16.2664 14.894 15.0997 13.7273C11.5998 10.3333 12.3421 1 7.99366 1C3.64518 1 4.3876 10.3333 0.887603 13.7273C-0.385123 15 0.993664 15.3182 1.84215 14.6818C5.13002 12.4545 4.9179 8.5303 7.99366 8.5303C11.0694 8.5303 10.8573 12.4545 14.1452 14.6818Z"/>
+  <g clip-path="url(#ag-clip)">
+    <g transform="translate(-2.17333 -2.18182) scale(0.113131)">
+      <ellipse cx="59.62" cy="5.05" rx="51.6" ry="58.1" transform="rotate(96.48 59.62 5.05)" fill="url(#ag-g0)"/>
+      <ellipse cx="155.16" cy="54.93" rx="120" ry="121" transform="rotate(76.92 155.16 54.93)" fill="url(#ag-g1)"/>
+      <ellipse cx="14.6" cy="65.44" rx="111.2" ry="125.9" transform="rotate(74.13 14.6 65.44)" fill="url(#ag-g2)"/>
+      <ellipse cx="18.12" cy="67.41" rx="110.3" ry="115.1" transform="rotate(45.61 18.12 67.41)" fill="url(#ag-g3)"/>
+      <ellipse cx="121.84" cy="166.95" rx="105.2" ry="103.5" transform="rotate(76.92 121.84 166.95)" fill="url(#ag-g4)"/>
+      <ellipse cx="88.81" cy="0.02" rx="107.1" ry="110" transform="rotate(114.18 88.81 0.02)" fill="url(#ag-g5)"/>
+      <ellipse cx="92" cy="148" rx="109.4" ry="142.4" transform="rotate(35 92 148)" fill="url(#ag-g6)"/>
+      <ellipse cx="151.4" cy="93.1" rx="86.4" ry="64.4" transform="rotate(40.6 151.4 93.1)" fill="url(#ag-g7)"/>
+      <ellipse cx="148.93" cy="36.73" rx="107" ry="80.1" transform="rotate(34.08 148.93 36.73)" fill="url(#ag-g8)"/>
+      <ellipse cx="37.85" cy="46.03" rx="82.5" ry="66.5" transform="rotate(112.52 37.85 46.03)" fill="url(#ag-g9)"/>
+    </g>
+  </g>
+</svg>
