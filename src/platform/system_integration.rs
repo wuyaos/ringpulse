@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "windows")]
 mod native {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicIsize, Ordering};
 
     use windows::Data::Xml::Dom::XmlDocument;
@@ -15,6 +16,7 @@ mod native {
         RegQueryValueExW, RegSetValueExW,
     };
     use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
     use windows::core::{HSTRING, PCWSTR};
 
@@ -25,8 +27,11 @@ mod native {
     const STARTUP_APPROVED_RUN_SUBKEY: &str =
         "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
     const APP_VALUE_NAME: &str = "ringpulse";
+    const APP_USER_MODEL_ID: &str = "RingPulse.App";
+    const AUMID_REG_SUBKEY: &str = "Software\\Classes\\AppUserModelId\\RingPulse.App";
     const FALLBACK_AUMID: &str =
         "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const TOAST_ICON_PNG: &[u8] = include_bytes!("../../assets/ringpulse_64.png");
 
     static INSTANCE_MUTEX_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
@@ -64,15 +69,6 @@ mod native {
         }
         INSTANCE_MUTEX_HANDLE.store(mutex.0 as isize, Ordering::SeqCst);
         true
-    }
-
-    fn escape_xml(input: &str) -> String {
-        input
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-            .replace('\'', "&apos;")
     }
 
     /// 读取当前 HKCU\...\Run\ringpulse 注册表自启命令行（未注册返回 None）
@@ -232,14 +228,70 @@ mod native {
         }
     }
 
-    /// 异步推送 Win11 原生 Toast 通知，失败静默忽略，零阻塞 UI 渲染（E2）
+    fn set_reg_sz(hkey: HKEY, name: &str, value: &str) {
+        let name_wide = to_wide_null(name);
+        let value_wide = to_wide_null(value);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(value_wide.as_ptr().cast::<u8>(), value_wide.len() * 2)
+        };
+        let _ = unsafe { RegSetValueExW(hkey, PCWSTR(name_wide.as_ptr()), 0, REG_SZ, Some(bytes)) };
+    }
+
+    fn ensure_toast_icon_file() -> Option<PathBuf> {
+        let base_dir = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|dir| dir.join("ringpulse"))?;
+        let _ = std::fs::create_dir_all(&base_dir);
+        let icon_path = base_dir.join("ringpulse_toast.png");
+        let needs_write = std::fs::metadata(&icon_path)
+            .map(|meta| meta.len() != TOAST_ICON_PNG.len() as u64)
+            .unwrap_or(true);
+        if needs_write {
+            let _ = std::fs::write(&icon_path, TOAST_ICON_PNG);
+        }
+        icon_path.exists().then_some(icon_path)
+    }
+
+    /// 注册当前用户级 `RingPulse.App` AUMID（免管理员权限，使 Windows 通知中心显示 RingPulse 名称与图标）
+    pub fn ensure_toast_identity_registered() {
+        let aumid_wide = to_wide_null(APP_USER_MODEL_ID);
+        let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(aumid_wide.as_ptr())) };
+
+        let subkey = to_wide_null(AUMID_REG_SUBKEY);
+        let mut hkey = HKEY::default();
+        let create_res = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        if create_res != ERROR_SUCCESS {
+            return;
+        }
+        set_reg_sz(hkey, "DisplayName", "RingPulse");
+        set_reg_sz(hkey, "IconBackgroundColor", "FF181A20");
+        if let Some(icon_path) = ensure_toast_icon_file() {
+            let raw = icon_path.display().to_string();
+            let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+            set_reg_sz(hkey, "IconUri", normalized);
+        }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+
+    /// 异步推送 Win11 原生 Toast 通知（优先使用已注册的 RingPulse 身份与图标，零阻塞 UI 渲染）
     pub fn send_windows_toast(title: String, body: String) {
         std::thread::spawn(move || {
-            let xml = format!(
-                "<toast duration=\"short\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
-                escape_xml(&title),
-                escape_xml(&body)
-            );
+            ensure_toast_identity_registered();
+            let xml = super::format_toast_xml(&title, &body);
             let Ok(doc) = XmlDocument::new() else {
                 return;
             };
@@ -249,9 +301,13 @@ mod native {
             let Ok(notification) = ToastNotification::CreateToastNotification(&doc) else {
                 return;
             };
-            if let Ok(notifier) =
+            let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
+                APP_USER_MODEL_ID,
+            ))
+            .or_else(|_| {
                 ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(FALLBACK_AUMID))
-            {
+            });
+            if let Ok(notifier) = notifier {
                 let _ = notifier.Show(&notification);
             }
         });
@@ -270,10 +326,36 @@ mod native {
 
     pub fn reconcile_launch_at_login_on_startup(_enabled: bool) {}
 
+    pub fn ensure_toast_identity_registered() {}
+
     pub fn send_windows_toast(_title: String, _body: String) {}
 }
 
 pub use native::*;
+
+fn escape_toast_xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub fn format_toast_xml(title: &str, body: &str) -> String {
+    format!(
+        "<toast duration=\"short\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        escape_toast_xml(title),
+        escape_toast_xml(body)
+    )
+}
+
+/// 从设置页手动触发一条原生测试通知
+pub fn send_test_notification() {
+    send_windows_toast(
+        "RingPulse 通知测试".to_string(),
+        "桌面通知已就绪，低余量预警与满血重置提醒将通过此处推送".to_string(),
+    );
+}
 
 /// 构造 Windows Run 自启命令行（自动剥离 `\\?\` 扩展路径前缀并包裹双引号）
 pub fn format_launch_at_login_command(exe_path: &std::path::Path) -> String {

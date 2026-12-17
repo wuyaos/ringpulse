@@ -1049,4 +1049,11 @@ fn zai_tier_badge_maps_dynamic_level_and_masks_api_key() {
     assert_eq!(quota.tier_badge.as_deref(), Some("MAX"));
     assert_eq!(quota.masked_email.as_deref(), Some("1234***9876"));
     assert!(quota.raw_email.is_none());
+
+    let toast_xml = crate::platform::system_integration::format_toast_xml(
+        "RingPulse <Test>",
+        "Claude & GPT '5h' \"OK\"",
+    );
+    assert!(toast_xml.contains("RingPulse &lt;Test&gt;"));
+    assert!(toast_xml.contains("Claude &amp; GPT &apos;5h&apos; &quot;OK&quot;"));
 }

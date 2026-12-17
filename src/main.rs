@@ -15,7 +15,8 @@ use crate::data::config::{load_config, read_kettu_proxy};
 use crate::data::fetch::{fetch_all_accounts, fetch_single_account};
 use crate::data::model::{AccountQuota, AppConfig, MotionMode};
 use crate::platform::system_integration::{
-    acquire_single_instance_lock, reconcile_launch_at_login_on_startup,
+    acquire_single_instance_lock, ensure_toast_identity_registered,
+    reconcile_launch_at_login_on_startup,
 };
 use crate::platform::win32::PlatformEvent;
 use crate::tray::{TrayAction, init_system_tray};
@@ -80,6 +81,7 @@ fn main() {
     let initial_config = load_config();
     let launch_at_login_enabled = initial_config.appearance.launch_at_login;
     std::thread::spawn(move || {
+        ensure_toast_identity_registered();
         reconcile_launch_at_login_on_startup(launch_at_login_enabled);
     });
     let kettu_proxy = read_kettu_proxy();

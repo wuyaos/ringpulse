@@ -179,14 +179,33 @@ pub(super) fn render_network_section(
                 .child(setting_row_desc(
                     "配额桌面通知",
                     "低余量预警与重置提醒",
-                    Switch::new("settings-quota-toast")
-                        .checked(notifications)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            let val = *checked;
-                            this.store.update(cx, |s, cx| {
-                                s.mutate_appearance(cx, |app| app.quota_notifications = val);
-                            });
-                        })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Button::new("settings-test-toast")
+                                .ghost()
+                                .xsmall()
+                                .label("测试通知")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    crate::platform::system_integration::send_test_notification();
+                                    this.toast = Some("✓ 已发送测试通知".to_string());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("settings-quota-toast")
+                                .checked(notifications)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    let val = *checked;
+                                    this.store.update(cx, |s, cx| {
+                                        s.mutate_appearance(cx, |app| {
+                                            app.quota_notifications = val
+                                        });
+                                    });
+                                })),
+                        ),
                 )),
         )
         .child(section_label("分类策略"))
