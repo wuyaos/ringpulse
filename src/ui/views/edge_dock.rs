@@ -330,7 +330,7 @@ pub fn render_edge_dock(
             .bg(theme::ambient_strip_track_bg())
             .border_1()
             .border_color(theme::ambient_strip_track_border())
-            .gap(px(2.0))
+            .gap(px(2.5))
             .children(segments);
 
         return div()

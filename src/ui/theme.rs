@@ -367,37 +367,37 @@ pub fn accent_blue_text() -> Hsla {
     rgb(0x99e0ff).into()
 }
 
-// 5px 精致微光胶囊收起短条配色（柔和克制，深浅壁纸皆利落耐看）
+// 8px 高辨识度胶囊收起短条配色（深浅壁纸与顶栏上均清晰醒目）
 pub fn ambient_strip_track_bg() -> Hsla {
-    rgba(0x16181eff).into()
+    rgba(0x14171eff).into()
 }
 
 pub fn ambient_strip_track_border() -> Hsla {
-    rgba(0xffffff2c).into()
+    rgba(0xffffff42).into()
 }
 
 pub fn ambient_strip_idle() -> Hsla {
-    rgba(0x9aa8bf9e).into()
+    rgba(0x9aa8bfcc).into()
 }
 
 pub fn ambient_strip_abundant() -> Hsla {
-    rgba(0x34d399cc).into()
+    rgba(0x34d399f0).into()
 }
 
 pub fn ambient_strip_good() -> Hsla {
-    rgba(0x38bdf8cc).into()
+    rgba(0x38bdf8f0).into()
 }
 
 pub fn ambient_strip_notice() -> Hsla {
-    rgba(0xf5c842cc).into()
+    rgba(0xf5c842f0).into()
 }
 
 pub fn ambient_strip_warning() -> Hsla {
-    rgba(0xfb923cd9).into()
+    rgba(0xfb923cf5).into()
 }
 
 pub fn ambient_strip_critical() -> Hsla {
-    rgba(0xfb7185e6).into()
+    rgba(0xfb7185fa).into()
 }
 
 pub fn status_healthy() -> Hsla {
