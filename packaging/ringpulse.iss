@@ -2,7 +2,7 @@
 ; 免管理员权限安装至 %LOCALAPPDATA%\Programs\ringpulse，支持开始菜单、桌面快捷方式与静默开机自启
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.8.1"
+  #define MyAppVersion "0.8.2"
 #endif
 
 #define MyAppName "RingPulse"
