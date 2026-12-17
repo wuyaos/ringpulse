@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use super::edge_autohide::{
     compute_context_menu_rect, get_cursor_screen_pos, get_work_area_at_point,
-    interpolate_rect_by_motion, is_cursor_approaching_dock_edge, is_cursor_near_dock_edge,
-    is_other_app_fullscreen_on_monitor, motion_window_duration_ms,
+    interpolate_rect_by_motion, is_cursor_approaching_dock_edge, is_cursor_in_expanded_dock_zone,
+    is_cursor_near_dock_edge, is_other_app_fullscreen_on_monitor, motion_window_duration_ms,
 };
 pub use super::win32_window::*;
 pub use super::{

@@ -666,7 +666,7 @@ fn fluent_curve_and_asymmetric_motion_boundaries() {
     assert_eq!(motion_window_duration_ms(MotionMode::Crisp, true), 95);
     assert_eq!(motion_window_duration_ms(MotionMode::Off, false), 0);
 
-    // 紧凑小长条精准唤醒带（±8px 轴向容差 + 0~4px 法向窄带 + 6px 外侧防任务栏误触）
+    // 紧凑胶囊短条精准唤醒带（±4px 轴向容差 + 0~5px 法向窄带 + 2px 外侧防任务栏误触）
     let work = PhysicalRect {
         x: 0,
         y: 0,
@@ -674,27 +674,27 @@ fn fluent_curve_and_asymmetric_motion_boundaries() {
         height: 1040,
     };
     let compact_strip = PhysicalRect {
-        x: 1916,
+        x: 1915,
         y: 440,
-        width: 4,
-        height: 84,
+        width: 5,
+        height: 76,
     };
     assert!(is_point_in_dock_wake_band(
         1918,
-        434,
+        437,
         work,
         compact_strip,
         DockSide::Right,
-        4.0,
+        5.0,
         1.0
     ));
     assert!(!is_point_in_dock_wake_band(
         1918,
-        420,
+        430,
         work,
         compact_strip,
         DockSide::Right,
-        4.0,
+        5.0,
         1.0
     ));
     assert!(!is_point_in_dock_wake_band(
@@ -703,16 +703,57 @@ fn fluent_curve_and_asymmetric_motion_boundaries() {
         work,
         compact_strip,
         DockSide::Right,
-        4.0,
+        5.0,
         1.0
     ));
-    // 底边贴靠时深入任务栏 (y = 1060) 绝不误唤醒
-    let bottom_strip = PhysicalRect {
-        x: 918,
-        y: 1036,
-        width: 84,
-        height: 4,
+    // 严格超集不变量：停靠在顶部/底部边缘的光标既唤醒也必在展开保活区内，彻底杜绝反复弹出/收回
+    let top_expanded = PhysicalRect {
+        x: 720,
+        y: 6,
+        width: 480,
+        height: 54,
     };
+    let top_strip = PhysicalRect {
+        x: 922,
+        y: 0,
+        width: 76,
+        height: 5,
+    };
+    assert!(is_point_in_dock_wake_band(
+        960,
+        0,
+        work,
+        top_strip,
+        DockSide::Top,
+        5.0,
+        1.0
+    ));
+    assert!(
+        crate::platform::edge_autohide::is_point_in_expanded_dock_zone(
+            960,
+            0,
+            work,
+            top_expanded,
+            DockSide::Top,
+            1.0
+        )
+    );
+    // 底边贴靠时深入任务栏 (y = 1044 / 1060) 绝不误唤醒
+    let bottom_strip = PhysicalRect {
+        x: 922,
+        y: 1035,
+        width: 76,
+        height: 5,
+    };
+    assert!(!is_point_in_dock_wake_band(
+        960,
+        1044,
+        work,
+        bottom_strip,
+        DockSide::Bottom,
+        5.0,
+        1.0
+    ));
     assert!(!is_point_in_dock_wake_band(
         960,
         1060,

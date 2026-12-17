@@ -137,7 +137,7 @@ pub fn interpolate_rect_by_motion(
     }
 }
 
-/// 纯几何贴边小长条唤醒带命中判定（轴向紧贴可见小长条 ±8px 逻辑容差，法向仅 0~threshold_px 且外侧溢出收紧至 6px 防任务栏误触）
+/// 纯几何贴边胶囊短条唤醒带命中判定（轴向紧贴可见胶囊 ±4px 容差，法向 0~threshold_px 且外侧溢出收紧至 2px 防任务栏/顶栏误触）
 pub fn is_point_in_dock_wake_band(
     cursor_x: i32,
     cursor_y: i32,
@@ -148,8 +148,8 @@ pub fn is_point_in_dock_wake_band(
     scale: f32,
 ) -> bool {
     let band = (threshold_px * scale).round().max(4.0) as i32;
-    let outer_overshoot = (6.0 * scale).round().max(4.0) as i32;
-    let axial_tol = (8.0 * scale).round() as i32;
+    let outer_overshoot = (2.0 * scale).round().max(2.0) as i32;
+    let axial_tol = (4.0 * scale).round().max(3.0) as i32;
     match side {
         DockSide::Left => {
             let in_band = cursor_x >= work.x - outer_overshoot && cursor_x <= work.x + band;
@@ -178,6 +178,32 @@ pub fn is_point_in_dock_wake_band(
             in_band && in_span
         }
     }
+}
+
+/// 纯几何展开态保活区判定：在停靠边方向无缝延展至屏幕边缘（含外侧容差），保证唤醒带是展开保活区的严格子集，彻底杜绝边缘反复弹收
+pub fn is_point_in_expanded_dock_zone(
+    cursor_x: i32,
+    cursor_y: i32,
+    work: PhysicalRect,
+    expanded_rect: PhysicalRect,
+    side: DockSide,
+    scale: f32,
+) -> bool {
+    let margin = (5.0 * scale).round().max(4.0) as i32;
+    let edge_pad = (4.0 * scale).round().max(4.0) as i32;
+    let mut left = expanded_rect.x - margin;
+    let mut right = expanded_rect.right() + margin;
+    let mut top = expanded_rect.y - margin;
+    let mut bottom = expanded_rect.bottom() + margin;
+
+    match side {
+        DockSide::Left => left = left.min(work.x - edge_pad),
+        DockSide::Right => right = right.max(work.right() + edge_pad),
+        DockSide::Top => top = top.min(work.y - edge_pad),
+        DockSide::Bottom => bottom = bottom.max(work.bottom() + edge_pad),
+    }
+
+    cursor_x >= left && cursor_x <= right && cursor_y >= top && cursor_y <= bottom
 }
 
 /// 计算右键快捷菜单弹出矩形：在锚点所在显示器工作区内自动防越界翻转（下方不足向上翻、右侧不足向左翻）
@@ -293,7 +319,7 @@ mod native {
 
         let client_rect = crate::platform::win32::get_client_screen_rect(hwnd);
         if let Some(client) = client_rect {
-            let touch_pad = (2.0 * scale).round().max(2.0) as i32;
+            let touch_pad = (1.0 * scale).round().max(1.0) as i32;
             if cursor_x >= client.x - touch_pad
                 && cursor_x <= client.right() + touch_pad
                 && cursor_y >= client.y - touch_pad
@@ -327,6 +353,30 @@ mod native {
             threshold_px,
             scale,
         )
+    }
+
+    /// 展开态保活区检测：合并客户区与停靠侧屏幕边缝，确保唤醒后的停边光标不会因 4px 浮空边距被误判为离开
+    pub fn is_cursor_in_expanded_dock_zone(hwnd: isize, side: DockSide) -> bool {
+        let Some((cursor_x, cursor_y)) = get_cursor_screen_pos() else {
+            return false;
+        };
+        let Some(client) = crate::platform::win32::get_client_screen_rect(hwnd) else {
+            return crate::platform::win32::is_cursor_inside_window(hwnd);
+        };
+        let monitor = unsafe { MonitorFromWindow(to_hwnd(hwnd), MONITOR_DEFAULTTONEAREST) };
+        let Some(info) = read_monitor_info(monitor) else {
+            return crate::platform::win32::is_cursor_inside_window(hwnd);
+        };
+        let dpi = unsafe { GetDpiForWindow(to_hwnd(hwnd)) };
+        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        let work_raw = info.rcWork;
+        let work = PhysicalRect {
+            x: work_raw.left,
+            y: work_raw.top,
+            width: work_raw.right - work_raw.left,
+            height: work_raw.bottom - work_raw.top,
+        };
+        is_point_in_expanded_dock_zone(cursor_x, cursor_y, work, client, side, scale)
     }
 
     /// 判断光标是否接近目标贴边（用于缩进态 120ms / 24ms 自适应轮询节流，远离边缘时大幅降低 CPU 唤醒）
@@ -412,6 +462,9 @@ mod native {
         _: Option<PhysicalRect>,
         _: f32,
     ) -> bool {
+        false
+    }
+    pub fn is_cursor_in_expanded_dock_zone(_: isize, _: DockSide) -> bool {
         false
     }
     pub fn is_cursor_approaching_dock_edge(_: isize, _: DockSide, _: f32) -> bool {

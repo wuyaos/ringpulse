@@ -20,7 +20,8 @@ use crate::ui::views::edge_dock::{
 };
 
 const EDGE_DRAG_DEADZONE_PX: f32 = 5.0;
-const EDGE_WAKE_DWELL_MS: u64 = 45;
+const EDGE_WAKE_DWELL_MS: u64 = 110;
+const POST_RETRACT_WAKE_COOLDOWN_MS: u64 = 450;
 const AUTOHIDE_POLL_MS: u64 = 30;
 const AUTOHIDE_FAR_RETRACTED_POLL_MS: u64 = 120;
 const AUTOHIDE_APPROACH_RETRACTED_POLL_MS: u64 = 24;
@@ -106,6 +107,8 @@ pub struct EdgeDockWindow {
     visual_side_override: Option<DockSide>,
     last_expanded_rect: Option<PhysicalRect>,
     edge_wake_dwell_since: Option<Instant>,
+    retract_cooldown_until: Option<Instant>,
+    require_leave_wake_band: bool,
     retract_animating: bool,
     autohide_task: Option<Task<()>>,
     hover_sync_task: Option<Task<()>>,
@@ -154,6 +157,8 @@ impl EdgeDockWindow {
             visual_side_override: None,
             last_expanded_rect: None,
             edge_wake_dwell_since: None,
+            retract_cooldown_until: None,
+            require_leave_wake_band: false,
             retract_animating: false,
             autohide_task: None,
             hover_sync_task: None,
@@ -870,6 +875,8 @@ impl EdgeDockWindow {
             return;
         }
         self.edge_wake_dwell_since = None;
+        self.retract_cooldown_until = None;
+        self.require_leave_wake_band = false;
         self.animate_retract_transition(false, window, cx);
     }
 
@@ -1019,13 +1026,13 @@ impl EdgeDockWindow {
                 win32::move_client_screen_pos(hwnd, slide_to.x, slide_to.y);
             }
 
-            // 第一步：仅在 update_in 内更新 GPUI 状态，绝不在借用期内调 SetWindowPos
+            // 第一步：仅在 update_in 内更新 GPUI 状态，保持 retract_animating=true 直至原生窗口落位，彻底消除落位前误唤醒竞态
             let mut commit_strip = false;
             let mut commit_expanded = false;
             let mut needs_resync = false;
             let _ = weak_view.update_in(cx, |this, window, cx| {
-                this.retract_animating = false;
                 if win32::current_edge_geometry_seq() != seq {
+                    this.retract_animating = false;
                     needs_resync = this.store.read(cx).edge_sync_gen != this.last_sync_gen;
                     return;
                 }
@@ -1051,12 +1058,12 @@ impl EdgeDockWindow {
                 needs_resync = this.store.read(cx).edge_sync_gen != this.last_sync_gen;
             });
 
-            // 第二步：退出 update_in 释放 Window/App 借用后再执行 SetWindowPos，确保 GPUI 完整处理 WM_SIZE 更新 viewport_size！
+            // 第二步：退出 update_in 释放 Window/App 借用后再执行 SetWindowPos，确保 GPUI 完整处理 WM_SIZE 更新 viewport_size
             if win32::current_edge_geometry_seq() == seq {
                 if commit_strip {
                     win32::set_retracted_strip_style(hwnd, true);
                     win32::apply_dwm_backdrop(hwnd, PanelMaterial::Solid, 100, true, false);
-                    // 先在屏外切为 4px 尺寸并等 1 个 VSync 让 GPUI 绘完分段长条，再切入屏幕边缘零闪帧
+                    // 先在屏外切为 5px 尺寸并等 1 个 VSync 让 GPUI 绘完分段长条，再切入屏幕边缘零闪帧
                     win32::set_client_screen_rect(hwnd, offscreen_strip);
                     bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
                     if win32::current_edge_geometry_seq() == seq {
@@ -1070,11 +1077,23 @@ impl EdgeDockWindow {
                     win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
                 }
             }
-            if needs_resync {
-                let _ = weak_view.update_in(cx, |this, window, cx| {
+
+            // 第三步：原生窗口彻底落位后再解除动画锁，并对刚收起态加装防抖冷却与“离开唤醒带再武装”门锁
+            let _ = weak_view.update_in(cx, |this, window, cx| {
+                this.retract_animating = false;
+                if commit_strip {
+                    this.edge_wake_dwell_since = None;
+                    this.retract_cooldown_until =
+                        Some(Instant::now() + Duration::from_millis(POST_RETRACT_WAKE_COOLDOWN_MS));
+                    this.require_leave_wake_band = true;
+                } else if commit_expanded {
+                    this.retract_cooldown_until = None;
+                    this.require_leave_wake_band = false;
+                }
+                if needs_resync || this.store.read(cx).edge_sync_gen != this.last_sync_gen {
                     this.sync_native_window(window, cx);
-                });
-            }
+                }
+            });
         })
         .detach();
     }
@@ -1366,16 +1385,27 @@ impl EdgeDockWindow {
                                         crate::platform::EDGE_RETRACTED_THICKNESS_PX,
                                     );
                                 if in_wake_band {
-                                    next_poll_ms = AUTOHIDE_WAKE_DWELL_POLL_MS;
-                                    let since = *this
-                                        .edge_wake_dwell_since
-                                        .get_or_insert_with(Instant::now);
-                                    if since.elapsed() >= Duration::from_millis(EDGE_WAKE_DWELL_MS)
-                                    {
+                                    let cooling_down = this
+                                        .retract_cooldown_until
+                                        .is_some_and(|until| Instant::now() < until);
+                                    if this.require_leave_wake_band || cooling_down {
                                         this.edge_wake_dwell_since = None;
-                                        this.wake_retracted(window, cx);
+                                        next_poll_ms = AUTOHIDE_APPROACH_RETRACTED_POLL_MS;
+                                    } else {
+                                        next_poll_ms = AUTOHIDE_WAKE_DWELL_POLL_MS;
+                                        let since = *this
+                                            .edge_wake_dwell_since
+                                            .get_or_insert_with(Instant::now);
+                                        if since.elapsed()
+                                            >= Duration::from_millis(EDGE_WAKE_DWELL_MS)
+                                        {
+                                            this.edge_wake_dwell_since = None;
+                                            this.wake_retracted(window, cx);
+                                        }
                                     }
                                 } else {
+                                    // 光标明确离开唤醒带后解除“需离开再武装”门锁，下次主动碰触横条即可正常弹出
+                                    this.require_leave_wake_band = false;
                                     // 三级距边自适应降频：远离贴边 120ms 极低唤醒，进入 120px 接近带提速至 24ms 保证一碰即出
                                     next_poll_ms = if win32::is_cursor_approaching_dock_edge(
                                         hwnd, side, 120.0,
@@ -1388,7 +1418,9 @@ impl EdgeDockWindow {
                                 }
                             } else {
                                 this.edge_wake_dwell_since = None;
-                                let cursor_inside = win32::is_cursor_inside_window(hwnd);
+                                this.require_leave_wake_band = false;
+                                let cursor_inside =
+                                    win32::is_cursor_in_expanded_dock_zone(hwnd, side);
                                 if !cursor_inside && this.store.read(cx).edge_tooltip.visible {
                                     this.hovered_slot_idx = None;
                                     this.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));

@@ -5,7 +5,6 @@ edition = "2024"
 description = "Lightweight native Windows desktop AI Coding Plan quota monitor built with Rust and GPUI"
 license = "MIT"
 repository = "https://github.com/wuyaos/ringpulse"
-homepage = "https://github.com/wuyaos/ringpulse"
 keywords = ["windows", "desktop", "quota", "monitor", "gpui"]
 categories = ["gui", "os::windows-apis"]
 
