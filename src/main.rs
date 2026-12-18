@@ -12,7 +12,9 @@ use chrono::Utc;
 use gpui_kit::*;
 
 use crate::data::config::{load_config, read_kettu_proxy};
-use crate::data::fetch::{fetch_all_accounts, fetch_single_account};
+use crate::data::fetch::{
+    fetch_all_accounts, fetch_local_cache_boot_snapshot, fetch_single_account,
+};
 use crate::data::model::{AccountQuota, AppConfig, MotionMode};
 use crate::platform::system_integration::{
     acquire_single_instance_lock, ensure_toast_identity_registered,
@@ -138,6 +140,10 @@ fn spawn_background_worker(
 
         runtime.block_on(async move {
             let mut latest_config = initial_config;
+            // 冷启动先 3ms 推一帧本地 L1/L2 快照点亮界面，避免后续慢速 CLI/网络查询阻塞首屏
+            if let Some(boot_snapshot) = fetch_local_cache_boot_snapshot(&latest_config) {
+                let _ = quota_tx.send(QuotaUpdatePayload::Full(boot_snapshot)).await;
+            }
             let mut poll_secs = latest_config.appearance.auto_poll_secs.max(15);
             let mut sleep_start_wall = Utc::now().timestamp();
             let mut next_poll_at = tokio::time::Instant::now() + Duration::from_secs(poll_secs);

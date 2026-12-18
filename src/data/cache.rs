@@ -6,7 +6,8 @@ use chrono::Utc;
 use serde::Deserialize;
 
 pub use crate::data::local_cache::{
-    parse_generic_quota_json, read_l2_local_agent_cache, read_local_agent_token,
+    parse_generic_quota_json, read_l2_local_agent_cache, read_local_agent_auth,
+    resolve_agent_home_dirs,
 };
 
 use crate::data::model::{

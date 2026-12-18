@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use serde_json::Value;
@@ -9,32 +9,71 @@ use crate::data::model::{
     AccountConfig, AccountQuota, DataSourceTier, ProviderKind, QuotaPool, QuotaWindow,
 };
 
-/// 二级缓存：读取本机其他 Agent 的本地状态/缓存文件（含过期重置纠偏）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAgentAuth {
+    pub token: String,
+    pub account_id: Option<String>,
+}
+
+/// 按多实例隔离规则解析 Agent 根目录：
+/// - 命名实例（含 `~`，如 `antigravity~2077` / `codex~pa`）严格只查 `~/.kettu/agents/<key>`，绝不串读默认主目录；
+/// - 默认实例优先查 `~/.kettu/agents/<key>`（若存在），其次回退 `%USERPROFILE%`。
+pub(crate) fn resolve_agent_home_dirs_from(
+    base_home: &Path,
+    instance_key: Option<&str>,
+) -> Vec<PathBuf> {
+    let key = instance_key.map(str::trim).filter(|val| !val.is_empty());
+    if let Some(k) = key {
+        let isolated = base_home.join(".kettu").join("agents").join(k);
+        if k.contains('~') {
+            return vec![isolated];
+        }
+        let mut dirs = Vec::with_capacity(2);
+        if isolated.is_dir() {
+            dirs.push(isolated);
+        }
+        dirs.push(base_home.to_path_buf());
+        return dirs;
+    }
+    vec![base_home.to_path_buf()]
+}
+
+pub fn resolve_agent_home_dirs(account: &AccountConfig) -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    resolve_agent_home_dirs_from(&home, account.instance_key.as_deref())
+}
+
+/// 二级缓存：读取本机其他 Agent 的本地状态/缓存文件（含多实例隔离与过期重置纠偏）
 pub fn read_l2_local_agent_cache(
     account: &AccountConfig,
     accent_hex: String,
     cache_ttl_secs: u64,
 ) -> Option<AccountQuota> {
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
-    let candidates: Vec<PathBuf> = match account.provider {
-        ProviderKind::Codex => vec![
-            home.join(".codex").join("rate_limits.json"),
-            home.join(".codex").join("usage.json"),
-        ],
-        ProviderKind::ClaudeCode => vec![
-            home.join(".claude").join("usage.json"),
-            home.join(".claude").join("rate_limits.json"),
-        ],
-        ProviderKind::Antigravity => vec![
-            home.join(".gemini").join("antigravity").join("quota.json"),
-            home.join(".antigravity").join("quota.json"),
-        ],
-        ProviderKind::OpenCodeGo => vec![
-            home.join(".opencode").join("quota.json"),
-            home.join(".config").join("opencode").join("quota.json"),
-        ],
-        _ => return None,
-    };
+    let homes = resolve_agent_home_dirs(account);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for home in homes {
+        match account.provider {
+            ProviderKind::Codex => {
+                candidates.push(home.join(".codex").join("rate_limits.json"));
+                candidates.push(home.join(".codex").join("usage.json"));
+            }
+            ProviderKind::ClaudeCode => {
+                candidates.push(home.join(".claude").join("usage.json"));
+                candidates.push(home.join(".claude").join("rate_limits.json"));
+            }
+            ProviderKind::Antigravity => {
+                candidates.push(home.join(".gemini").join("antigravity").join("quota.json"));
+                candidates.push(home.join(".antigravity").join("quota.json"));
+            }
+            ProviderKind::OpenCodeGo => {
+                candidates.push(home.join(".opencode").join("quota.json"));
+                candidates.push(home.join(".config").join("opencode").join("quota.json"));
+            }
+            _ => return None,
+        }
+    }
 
     let now_secs = Utc::now().timestamp();
     for path in candidates {
@@ -72,27 +111,70 @@ pub fn read_l2_local_agent_cache(
     None
 }
 
-pub fn read_local_agent_token(account: &AccountConfig) -> Option<String> {
+pub(crate) fn parse_local_auth_json(value: &Value) -> Option<LocalAgentAuth> {
+    let token = [
+        "/tokens/access_token",
+        "/access_token",
+        "/claudeAiOauth/accessToken",
+        "/oauth/accessToken",
+        "/api_key",
+        "/OPENAI_API_KEY",
+    ]
+    .into_iter()
+    .find_map(|pointer| {
+        value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|val| !val.is_empty())
+            .map(ToString::to_string)
+    })?;
+
+    let account_id = ["/tokens/account_id", "/account_id", "/chatgpt_account_id"]
+        .into_iter()
+        .find_map(|pointer| {
+            value
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|val| !val.is_empty())
+                .map(ToString::to_string)
+        });
+
+    Some(LocalAgentAuth { token, account_id })
+}
+
+pub fn read_local_agent_auth(account: &AccountConfig) -> Option<LocalAgentAuth> {
     if let Some(key) = account
         .api_key
         .as_ref()
         .filter(|val| !val.trim().is_empty())
     {
-        return Some(key.trim().to_string());
+        return Some(LocalAgentAuth {
+            token: key.trim().to_string(),
+            account_id: None,
+        });
     }
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
-    let paths: Vec<PathBuf> = match account.provider {
-        ProviderKind::Codex => vec![home.join(".codex").join("auth.json")],
-        ProviderKind::ClaudeCode => vec![home.join(".claude").join(".credentials.json")],
-        ProviderKind::OpenCodeGo => vec![
-            home.join(".local")
-                .join("share")
-                .join("opencode")
-                .join("auth.json"),
-            home.join(".opencode").join("auth.json"),
-        ],
-        _ => return None,
-    };
+    let homes = resolve_agent_home_dirs(account);
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for home in homes {
+        match account.provider {
+            ProviderKind::Codex => paths.push(home.join(".codex").join("auth.json")),
+            ProviderKind::ClaudeCode => {
+                paths.push(home.join(".claude").join(".credentials.json"));
+            }
+            ProviderKind::OpenCodeGo => {
+                paths.push(
+                    home.join(".local")
+                        .join("share")
+                        .join("opencode")
+                        .join("auth.json"),
+                );
+                paths.push(home.join(".opencode").join("auth.json"));
+            }
+            _ => return None,
+        }
+    }
 
     for path in paths {
         let Ok(raw) = fs::read_to_string(path) else {
@@ -101,19 +183,8 @@ pub fn read_local_agent_token(account: &AccountConfig) -> Option<String> {
         let Ok(value) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        for pointer in [
-            "/tokens/access_token",
-            "/access_token",
-            "/claudeAiOauth/accessToken",
-            "/oauth/accessToken",
-            "/api_key",
-            "/OPENAI_API_KEY",
-        ] {
-            if let Some(token) = value.pointer(pointer).and_then(Value::as_str)
-                && !token.trim().is_empty()
-            {
-                return Some(token.trim().to_string());
-            }
+        if let Some(auth) = parse_local_auth_json(&value) {
+            return Some(auth);
         }
     }
     None

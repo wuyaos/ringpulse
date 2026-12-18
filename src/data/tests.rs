@@ -1139,3 +1139,63 @@ fn zai_tier_badge_maps_dynamic_level_and_masks_api_key() {
     assert!(toast_xml.contains("RingPulse &lt;Test&gt;"));
     assert!(toast_xml.contains("Claude &amp; GPT &apos;5h&apos; &quot;OK&quot;"));
 }
+
+#[test]
+fn agy_cli_usage_parser_and_multi_instance_auth_isolation() {
+    let agy_payload = serde_json::json!({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            { "id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.5677, "reset_time": "2026-12-24T06:58:55Z" },
+                            { "id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "" }
+                        ]
+                    },
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            { "id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.80, "reset_time": "2026-12-22T02:02:17Z" },
+                            { "id": "gemini-5h", "window": "5h", "remaining_fraction": 0.975, "reset_time": "2026-12-18T08:50:16Z" }
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+    let pools = crate::data::fetch::parse_agy_usage_json(&agy_payload).expect("agy pools parsed");
+    assert_eq!(pools.len(), 2);
+    assert_eq!(pools[0].pool_name.as_deref(), Some("Gemini"));
+    assert_eq!(pools[1].pool_name.as_deref(), Some("Claude & GPT"));
+    assert!((pools[0].short_window.as_ref().unwrap().remaining_pct() - 97.5).abs() < 0.2);
+    assert!((pools[0].long_window.as_ref().unwrap().remaining_pct() - 80.0).abs() < 0.2);
+    assert!(pools[1].short_window.as_ref().unwrap().reset_at.is_none());
+    assert!(pools[1].long_window.as_ref().unwrap().reset_at.is_some());
+
+    // 命名多实例严格隔离，绝不回退默认主目录导致串号
+    let base = std::path::Path::new(r"C:\Users\User");
+    let isolated = crate::data::local_cache::resolve_agent_home_dirs_from(base, Some("codex~pa"));
+    assert_eq!(isolated.len(), 1);
+    assert!(
+        isolated[0].ends_with(
+            std::path::Path::new(".kettu")
+                .join("agents")
+                .join("codex~pa")
+        )
+    );
+
+    // Codex auth.json 同时提取 access_token 与 account_id (ChatGPT-Account-Id)
+    let codex_auth = serde_json::json!({
+        "tokens": {
+            "access_token": "tok_demo_123",
+            "account_id": "acct_ws_456"
+        }
+    });
+    let parsed_auth =
+        crate::data::local_cache::parse_local_auth_json(&codex_auth).expect("auth parsed");
+    assert_eq!(parsed_auth.token, "tok_demo_123");
+    assert_eq!(parsed_auth.account_id.as_deref(), Some("acct_ws_456"));
+}

@@ -1,15 +1,18 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde_json::Value;
 
 use crate::data::cache::{
     KettuAgentsSnapshot, build_tier_badge, load_kettu_agents_snapshot, normalize_expired_pools,
     normalize_unix_secs, parse_generic_quota_json, read_l1_kettu_cache,
-    read_l1_kettu_cache_from_snapshot, read_l2_local_agent_cache, read_local_agent_token,
+    read_l1_kettu_cache_from_snapshot, read_l2_local_agent_cache, read_local_agent_auth,
+    resolve_agent_home_dirs,
 };
 use crate::data::config::{
     read_kettu_proxy, resolve_account_accent, resolve_effective_policy,
@@ -26,6 +29,7 @@ static DIRECT_QUOTA_CACHE: OnceLock<Mutex<HashMap<String, DirectCacheEntry>>> = 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DirectCacheFingerprint {
     provider: ProviderKind,
+    instance_key: Option<String>,
     api_key: Option<String>,
     custom_endpoint: Option<String>,
     proxy_url: Option<String>,
@@ -35,6 +39,12 @@ impl DirectCacheFingerprint {
     fn from_account(account: &AccountConfig, policy: &EffectivePolicy) -> Self {
         Self {
             provider: account.provider,
+            instance_key: account
+                .instance_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string),
             api_key: account
                 .api_key
                 .as_deref()
@@ -287,6 +297,27 @@ fn resolve_http_client(policy: &EffectivePolicy) -> Result<Client, String> {
     Ok(client)
 }
 
+/// 冷启动极速热预热：零网络 I/O 读取已有 L1/L2 本地缓存，避免首屏等待慢速远程/CLI 查询
+pub fn fetch_local_cache_boot_snapshot(config: &AppConfig) -> Option<Vec<AccountQuota>> {
+    let kettu_snapshot = load_kettu_agents_snapshot();
+    let mut results = Vec::new();
+    let mut any_cached = false;
+    for account in config.accounts.iter().filter(|item| item.enabled) {
+        let accent = resolve_account_accent(config, account);
+        let l1 = kettu_snapshot.as_ref().and_then(|snap| {
+            read_l1_kettu_cache_from_snapshot(snap, account, accent.clone(), u64::MAX / 2)
+        });
+        let l2 = read_l2_local_agent_cache(account, accent.clone(), u64::MAX / 2);
+        if let Some(quota) = pick_fresher_cache(l1, l2) {
+            any_cached = true;
+            results.push(quota);
+        } else {
+            results.push(AccountQuota::empty(account, accent, None));
+        }
+    }
+    any_cached.then_some(results)
+}
+
 /// 对所有启用账号执行三级降级采集（L1 Kettu -> L2 本地 Agent -> L3 过期直连兜底；单轮共享 Kettu 文件与代理快照降 I/O）
 pub async fn fetch_all_accounts(config: &AppConfig, force_direct: bool) -> Vec<AccountQuota> {
     let kettu_snapshot = load_kettu_agents_snapshot().map(Arc::new);
@@ -485,7 +516,15 @@ async fn fetch_l3_direct(
     accent_hex: String,
     policy: &EffectivePolicy,
 ) -> Result<AccountQuota, DirectFetchError> {
-    let token = read_local_agent_token(account).ok_or(DirectFetchError::MissingToken)?;
+    let has_custom_endpoint = account
+        .custom_endpoint
+        .as_deref()
+        .is_some_and(|val| !val.trim().is_empty());
+    if matches!(account.provider, ProviderKind::Antigravity) && !has_custom_endpoint {
+        return fetch_antigravity_via_cli(account, accent_hex, policy).await;
+    }
+
+    let auth = read_local_agent_auth(account).ok_or(DirectFetchError::MissingToken)?;
     let client = resolve_http_client(policy).map_err(DirectFetchError::Failed)?;
 
     let endpoint = account
@@ -495,9 +534,14 @@ async fn fetch_l3_direct(
         .map(str::to_string)
         .unwrap_or_else(|| resolve_default_endpoint(account.provider).to_string());
 
-    let mut request = client.get(&endpoint).bearer_auth(&token);
+    let mut request = client.get(&endpoint).bearer_auth(&auth.token);
     if matches!(account.provider, ProviderKind::ClaudeCode) {
         request = request.header("anthropic-beta", "oauth-2025-04-20");
+    }
+    if matches!(account.provider, ProviderKind::Codex)
+        && let Some(account_id) = auth.account_id.as_deref()
+    {
+        request = request.header("ChatGPT-Account-Id", account_id);
     }
 
     let response = request
@@ -773,4 +817,221 @@ fn parse_kimi(json: &Value) -> Option<(QuotaPool, Option<String>)> {
         }
     }
     parse_generic_quota_json(json)
+}
+
+fn resolve_agy_cli_path() -> Option<PathBuf> {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        let default_exe = local_app_data.join("agy").join("bin").join("agy.exe");
+        if default_exe.is_file() {
+            return Some(default_exe);
+        }
+    }
+    Some(PathBuf::from("agy"))
+}
+
+/// 静默调用官方 `agy usage --json` 主动查询 Antigravity 双池实时额度（支持多实例隔离、代理注入与 15s 超时强杀）
+async fn fetch_antigravity_via_cli(
+    account: &AccountConfig,
+    accent_hex: String,
+    policy: &EffectivePolicy,
+) -> Result<AccountQuota, DirectFetchError> {
+    let exe = resolve_agy_cli_path().ok_or(DirectFetchError::MissingToken)?;
+    let profile_dir = resolve_agent_home_dirs(account)
+        .into_iter()
+        .find(|dir| dir.is_dir())
+        .ok_or(DirectFetchError::MissingToken)?;
+    let proxy_url = policy.proxy_url.clone();
+
+    let raw_json = tokio::task::spawn_blocking(move || -> Result<Value, DirectFetchError> {
+        let mut cmd = Command::new(&exe);
+        cmd.args(["usage", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .env("USERPROFILE", &profile_dir)
+            .env("HOME", &profile_dir);
+
+        if let Some(proxy) = proxy_url.as_deref() {
+            for key in [
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "ALL_PROXY",
+                "https_proxy",
+                "http_proxy",
+                "all_proxy",
+            ] {
+                cmd.env(key, proxy);
+            }
+        } else {
+            for key in [
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "ALL_PROXY",
+                "https_proxy",
+                "http_proxy",
+                "all_proxy",
+            ] {
+                cmd.env_remove(key);
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd.spawn().map_err(|_| DirectFetchError::MissingToken)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(DirectFetchError::Failed("agy 查询超时 (15s)".to_string()));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(DirectFetchError::Failed(format!("agy 进程状态异常: {err}")));
+                }
+            }
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|err| DirectFetchError::Failed(format!("读取 agy 输出失败: {err}")))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let trimmed = text.trim();
+        if !output.status.success() || trimmed.is_empty() || trimmed.contains("Please sign in") {
+            return Err(DirectFetchError::MissingToken);
+        }
+        serde_json::from_str::<Value>(trimmed)
+            .map_err(|err| DirectFetchError::Failed(format!("agy JSON 解析失败: {err}")))
+    })
+    .await
+    .map_err(|err| DirectFetchError::Failed(format!("agy 任务异常: {err}")))??;
+
+    let mut pools = parse_agy_usage_json(&raw_json)
+        .ok_or_else(|| DirectFetchError::Failed("agy 响应中未找到有效额度池".to_string()))?;
+    let now_secs = Utc::now().timestamp();
+    normalize_expired_pools(&mut pools, now_secs);
+
+    let mut quota = AccountQuota::empty(account, accent_hex.clone(), None);
+    quota.pools = pools;
+    quota.source = DataSourceTier::DirectApi;
+    quota.via_proxy = policy.proxy_url.is_some();
+    quota.synced_at = now_secs;
+    quota.apply_account_metadata(account, accent_hex, None);
+    Ok(quota)
+}
+
+/// 解析官方 `agy usage --json` 响应，聚合为标准排序的 `Gemini` / `Claude & GPT` 双池结构
+pub(crate) fn parse_agy_usage_json(json: &Value) -> Option<Vec<QuotaPool>> {
+    if let Some(status) = json.get("status").and_then(Value::as_str)
+        && !status.eq_ignore_ascii_case("SUCCESS")
+    {
+        return None;
+    }
+    let groups = json
+        .pointer("/command/data/groups")
+        .and_then(Value::as_array)?;
+    let mut pools: Vec<QuotaPool> = Vec::with_capacity(groups.len());
+
+    for group in groups {
+        let raw_name = group.get("name").and_then(Value::as_str).unwrap_or("");
+        let lower_name = raw_name.to_ascii_lowercase();
+        let pool_name = if lower_name.contains("gemini") {
+            Some("Gemini".to_string())
+        } else if lower_name.contains("claude") || lower_name.contains("gpt") {
+            Some("Claude & GPT".to_string())
+        } else if !raw_name.trim().is_empty() {
+            Some(raw_name.trim().to_string())
+        } else {
+            None
+        };
+
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut short_window: Option<QuotaWindow> = None;
+        let mut long_window: Option<QuotaWindow> = None;
+
+        for bucket in buckets {
+            let Some(rem_frac) = bucket.get("remaining_fraction").and_then(Value::as_f64) else {
+                continue;
+            };
+            let used_pct = ((1.0 - rem_frac.clamp(0.0, 1.0)) * 100.0) as f32;
+            let reset_at = bucket
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|val| !val.is_empty())
+                .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                .map(|dt| dt.timestamp());
+
+            let win_tag = bucket
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_short = win_tag.contains("5h") || win_tag.contains("five");
+            let is_long = win_tag.contains("week") || win_tag.contains("7d");
+            let label = if is_short {
+                "5h".to_string()
+            } else if is_long {
+                "7d".to_string()
+            } else {
+                bucket
+                    .get("window")
+                    .and_then(Value::as_str)
+                    .filter(|val| !val.trim().is_empty())
+                    .unwrap_or("周期配额")
+                    .to_string()
+            };
+
+            let win = QuotaWindow {
+                label,
+                used_pct: used_pct.clamp(0.0, 100.0),
+                used_count: None,
+                total_count: None,
+                unit: None,
+                reset_at,
+                reset_elapsed_in_cache: false,
+            };
+            if is_short {
+                short_window = Some(win);
+            } else if is_long {
+                long_window = Some(win);
+            } else if short_window.is_none() {
+                short_window = Some(win);
+            } else {
+                long_window = Some(win);
+            }
+        }
+
+        if short_window.is_some() || long_window.is_some() {
+            pools.push(QuotaPool {
+                pool_name,
+                short_window,
+                long_window,
+            });
+        }
+    }
+
+    if pools.is_empty() {
+        return None;
+    }
+    pools.sort_by_key(|pool| match pool.pool_name.as_deref() {
+        Some("Gemini") => 0,
+        Some("Claude & GPT") => 1,
+        None => 2,
+        _ => 3,
+    });
+    Some(pools)
 }
