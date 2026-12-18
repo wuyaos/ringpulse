@@ -10,7 +10,9 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::data::model::ProxyMode;
-use crate::data::updater::{APP_VERSION, RELEASES_URL, REPO_URL, UpdateStatus};
+use crate::data::updater::{
+    APP_VERSION, RELEASES_URL, REPO_URL, UpdateStatus, redact_url_for_display,
+};
 use crate::platform::system_integration::{open_external_url, open_folder_in_explorer};
 use crate::ui::format::format_local_clock;
 use crate::ui::theme;
@@ -220,7 +222,7 @@ pub(super) fn render_about_section(
     let update_detail_banner = build_update_detail_banner(&update_status, &skipped_version, cx);
 
     let proxy_channel_text = match &resolved_proxy {
-        Some(url) => format!("当前更新通道：代理 {url}"),
+        Some(url) => format!("当前更新通道：代理 {}", redact_url_for_display(url)),
         None => match proxy_mode {
             ProxyMode::Custom => "自定义代理未填写，将按直连请求".to_string(),
             ProxyMode::Direct => "当前更新通道：直连 GitHub".to_string(),

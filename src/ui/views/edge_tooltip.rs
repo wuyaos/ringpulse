@@ -319,6 +319,7 @@ impl EdgeTooltipPopup {
                             bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
                         }
                     } else {
+                        win32::apply_dwm_backdrop(tip_hwnd, material, opacity_pct, false, false);
                         win32::set_client_screen_rect(tip_hwnd, target);
                         win32::show_window_no_activate(tip_hwnd);
                     }

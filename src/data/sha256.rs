@@ -36,7 +36,9 @@ impl Sha256 {
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
-        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        self.total_bits = self
+            .total_bits
+            .wrapping_add((data.len() as u64).wrapping_mul(8));
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
             self.buffer[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
@@ -173,9 +175,26 @@ mod tests {
         for chunk in b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".chunks(7) {
             streaming.update(chunk);
         }
+        // NIST 112B 向量及 55B / 56B / 63B / 64B / 128B 填充边界一致性验证
         assert_eq!(
-            streaming.finalize_hex(),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+            sha256_hex(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            ),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
         );
+        for len in [55usize, 56, 63, 64, 128] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let oneshot = sha256_hex(&payload);
+            let mut by_one = Sha256::new();
+            for b in &payload {
+                by_one.update(std::slice::from_ref(b));
+            }
+            let mut by_13 = Sha256::new();
+            for chunk in payload.chunks(13) {
+                by_13.update(chunk);
+            }
+            assert_eq!(oneshot, by_one.finalize_hex(), "len={len}");
+            assert_eq!(oneshot, by_13.finalize_hex(), "len={len}");
+        }
     }
 }

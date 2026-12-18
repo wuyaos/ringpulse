@@ -487,6 +487,7 @@ impl Render for ContextMenuView {
 pub fn open_context_menu_window(
     anchor_x: i32,
     anchor_y: i32,
+    menu_gen: u64,
     snapshot: ContextMenuSnapshot,
     sender: async_channel::Sender<TrayAction>,
     weak_store: WeakEntity<AppStore>,
@@ -545,9 +546,18 @@ pub fn open_context_menu_window(
 
     cx.spawn(async move |cx| {
         if let Ok((handle, _)) = task.await {
+            let mut is_stale = true;
             let _ = weak_store.update(cx, |store, _| {
-                store.context_menu_window = Some(handle);
+                if store.context_menu_gen == menu_gen {
+                    store.context_menu_window = Some(handle);
+                    is_stale = false;
+                }
             });
+            if is_stale {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
         }
     })
     .detach();

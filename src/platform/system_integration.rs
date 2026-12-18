@@ -9,12 +9,13 @@ mod native {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
     use windows::Win32::Foundation::{
-        ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, LPARAM, WPARAM,
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError,
+        LPARAM, WPARAM,
     };
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
-        REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
-        RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD,
+        REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+        RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
@@ -79,6 +80,9 @@ mod native {
                     }
                     break;
                 }
+            }
+            unsafe {
+                let _ = CloseHandle(mutex);
             }
             return false;
         }
@@ -358,7 +362,7 @@ mod native {
                 Some(&mut dword_len),
             )
         };
-        if enable_res != ERROR_SUCCESS || enabled == 0 {
+        if enable_res != ERROR_SUCCESS || reg_type != REG_DWORD || enabled == 0 {
             unsafe {
                 let _ = RegCloseKey(hkey);
             }
@@ -377,7 +381,8 @@ mod native {
                 Some(&mut byte_len),
             )
         };
-        if query_len != ERROR_SUCCESS || byte_len < 2 {
+        if query_len != ERROR_SUCCESS || !matches!(reg_type, REG_SZ | REG_EXPAND_SZ) || byte_len < 2
+        {
             unsafe {
                 let _ = RegCloseKey(hkey);
             }
@@ -397,7 +402,7 @@ mod native {
         unsafe {
             let _ = RegCloseKey(hkey);
         }
-        if query_val != ERROR_SUCCESS {
+        if query_val != ERROR_SUCCESS || !matches!(reg_type, REG_SZ | REG_EXPAND_SZ) {
             return None;
         }
         let u16_len = (byte_len as usize / 2).min(buf.len());
@@ -410,26 +415,73 @@ mod native {
         super::parse_windows_proxy_server(&raw)
     }
 
-    /// 检查本机是否通过 Inno Setup 安装包安装过 RingPulse（HKCU 或 HKLM）
-    pub fn has_inno_uninstall_entry() -> bool {
+    /// 读取 Inno Setup 卸载注册表项记录的 `InstallLocation`（用于精确区分安装版与便携版）
+    pub fn read_inno_install_location() -> Option<PathBuf> {
         let subkey = to_wide_null(INNO_UNINSTALL_SUBKEY);
+        let value_name = to_wide_null("InstallLocation");
         for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
             let mut hkey = HKEY::default();
             let res =
                 unsafe { RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey) };
-            if res == ERROR_SUCCESS {
+            if res != ERROR_SUCCESS {
+                continue;
+            }
+            let mut reg_type = REG_VALUE_TYPE::default();
+            let mut byte_len: u32 = 0;
+            let qlen = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    PCWSTR(value_name.as_ptr()),
+                    None,
+                    Some(&mut reg_type),
+                    None,
+                    Some(&mut byte_len),
+                )
+            };
+            if qlen != ERROR_SUCCESS || !matches!(reg_type, REG_SZ | REG_EXPAND_SZ) || byte_len < 2
+            {
                 unsafe {
                     let _ = RegCloseKey(hkey);
                 }
-                return true;
+                continue;
+            }
+            let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+            let qval = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    PCWSTR(value_name.as_ptr()),
+                    None,
+                    Some(&mut reg_type),
+                    Some(buf.as_mut_ptr().cast::<u8>()),
+                    Some(&mut byte_len),
+                )
+            };
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            if qval != ERROR_SUCCESS || !matches!(reg_type, REG_SZ | REG_EXPAND_SZ) {
+                continue;
+            }
+            let u16_len = (byte_len as usize / 2).min(buf.len());
+            let trimmed = &buf[..u16_len];
+            let end = trimmed
+                .iter()
+                .position(|&ch| ch == 0)
+                .unwrap_or(trimmed.len());
+            let raw = String::from_utf16_lossy(&trimmed[..end]);
+            let clean = raw.trim();
+            if !clean.is_empty() {
+                return Some(PathBuf::from(clean));
             }
         }
-        false
+        None
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod native {
+    use std::path::PathBuf;
+
     pub fn acquire_single_instance_lock() -> bool {
         true
     }
@@ -454,8 +506,8 @@ mod native {
         None
     }
 
-    pub fn has_inno_uninstall_entry() -> bool {
-        false
+    pub fn read_inno_install_location() -> Option<PathBuf> {
+        None
     }
 }
 
@@ -492,13 +544,20 @@ pub fn format_launch_at_login_command(exe_path: &std::path::Path) -> String {
     format!("\"{normalized}\" --minimized")
 }
 
-/// 在系统默认浏览器中异步打开外部链接（绝不阻塞渲染线程，且无控制台闪烁）
+/// 在系统默认浏览器中异步打开外部链接（强制校验 `http(s)://` 协议白名单，绝不阻塞渲染线程）
 pub fn open_external_url(url: impl Into<String>) {
     let url = url.into();
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return;
+    }
+    let safe_url = trimmed.to_string();
     std::thread::spawn(move || {
         #[cfg(target_os = "windows")]
         {
-            let _ = std::process::Command::new("explorer.exe").arg(&url).spawn();
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(&safe_url)
+                .spawn();
         }
     });
 }
@@ -547,35 +606,41 @@ pub fn parse_windows_proxy_server(raw: &str) -> Option<String> {
     }
 }
 
-fn escape_ps_single_quoted(path: &std::path::Path) -> String {
+fn normalize_windows_path_for_env(path: &std::path::Path) -> String {
     let raw = path.to_string_lossy();
-    let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    normalized.replace('\'', "''")
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
 }
 
-/// 拉起 Inno Setup 安装包静默覆盖升级并在完成后自动重启 RingPulse（零控制台黑框）
+/// 拉起 Inno Setup 安装包静默覆盖升级并在完成后自动重启（全程通过环境变量传参，彻底免疫引号/特殊字符；失败时自动拉起原程序兜底）
 pub fn launch_installer_upgrade(
     installer_path: &std::path::Path,
-    target_exe: &std::path::Path,
+    preferred_launch_exe: &std::path::Path,
+    fallback_exe: &std::path::Path,
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let pid = std::process::id();
-        let inst = escape_ps_single_quoted(installer_path);
-        let exe = escape_ps_single_quoted(target_exe);
         let script = format!(
             "$ErrorActionPreference='SilentlyContinue'; \
              Wait-Process -Id {pid} -Timeout 15; \
-             $p = Start-Process -FilePath '{inst}' -ArgumentList '/SILENT','/CLOSEAPPLICATIONS','/NORESTART' -Wait -PassThru; \
-             Remove-Item -LiteralPath '{inst}' -Force; \
-             if ($p -and $p.ExitCode -eq 0 -and (Test-Path -LiteralPath '{exe}')) {{ \
-               Start-Process -FilePath '{exe}'; \
+             $p = Start-Process -FilePath $env:RP_INST -ArgumentList '/SILENT','/CLOSEAPPLICATIONS','/NORESTART' -Wait -PassThru; \
+             Remove-Item -LiteralPath $env:RP_INST -Force; \
+             if ($p -and $p.ExitCode -eq 0 -and (Test-Path -LiteralPath $env:RP_TARGET)) {{ \
+               Start-Process -FilePath $env:RP_TARGET; \
+             }} elseif (Test-Path -LiteralPath $env:RP_FALLBACK) {{ \
+               Start-Process -FilePath $env:RP_FALLBACK; \
              }}"
         );
         std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .env("RP_INST", normalize_windows_path_for_env(installer_path))
+            .env(
+                "RP_TARGET",
+                normalize_windows_path_for_env(preferred_launch_exe),
+            )
+            .env("RP_FALLBACK", normalize_windows_path_for_env(fallback_exe))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|err| format!("启动安装程序失败: {err}"))?;
@@ -583,12 +648,12 @@ pub fn launch_installer_upgrade(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (installer_path, target_exe);
+        let _ = (installer_path, preferred_launch_exe, fallback_exe);
         Err("仅支持 Windows 平台自动升级".to_string())
     }
 }
 
-/// 便携版安全替换升级：等待当前进程退出后覆盖原 exe，随后自动拉起新版（零控制台黑框）
+/// 便携版安全替换升级：等待当前进程退出后覆盖原 exe 并拉起新版（全程通过环境变量传参，失败时清理暂存文件并拉起原程序兜底）
 pub fn launch_portable_self_replace(
     staged_exe: &std::path::Path,
     target_exe: &std::path::Path,
@@ -598,22 +663,23 @@ pub fn launch_portable_self_replace(
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let pid = std::process::id();
-        let staged = escape_ps_single_quoted(staged_exe);
-        let target = escape_ps_single_quoted(target_exe);
         let script = format!(
             "$ErrorActionPreference='SilentlyContinue'; \
              Wait-Process -Id {pid} -Timeout 15; \
              $moved = $false; \
              for ($i = 0; $i -lt 24; $i++) {{ \
-               try {{ Move-Item -LiteralPath '{staged}' -Destination '{target}' -Force -ErrorAction Stop; $moved = $true; break }} \
+               try {{ Move-Item -LiteralPath $env:RP_STAGED -Destination $env:RP_TARGET -Force -ErrorAction Stop; $moved = $true; break }} \
                catch {{ Start-Sleep -Milliseconds 250 }} \
              }}; \
-             if ($moved -and (Test-Path -LiteralPath '{target}')) {{ \
-               Start-Process -FilePath '{target}'; \
+             if (-not $moved) {{ Remove-Item -LiteralPath $env:RP_STAGED -Force }}; \
+             if (Test-Path -LiteralPath $env:RP_TARGET) {{ \
+               Start-Process -FilePath $env:RP_TARGET; \
              }}"
         );
         std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .env("RP_STAGED", normalize_windows_path_for_env(staged_exe))
+            .env("RP_TARGET", normalize_windows_path_for_env(target_exe))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|err| format!("启动便携版替换脚本失败: {err}"))?;

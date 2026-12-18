@@ -314,7 +314,8 @@ fn resolve_http_client(policy: &EffectivePolicy) -> Result<Client, String> {
 
     match &policy.proxy_url {
         Some(url) => {
-            let proxy = reqwest::Proxy::all(url).map_err(|err| format!("代理配置无效: {err}"))?;
+            let proxy = reqwest::Proxy::all(url)
+                .map_err(|err| format!("代理配置无效: {}", err.without_url()))?;
             builder = builder.proxy(proxy);
         }
         None => {
@@ -323,9 +324,12 @@ fn resolve_http_client(policy: &EffectivePolicy) -> Result<Client, String> {
     }
     let client = builder
         .build()
-        .map_err(|err| format!("构建 HTTP 客户端失败: {err}"))?;
+        .map_err(|err| format!("构建 HTTP 客户端失败: {}", err.without_url()))?;
 
     if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
         guard.insert(policy.proxy_url.clone(), client.clone());
     }
     Ok(client)
@@ -591,7 +595,7 @@ async fn fetch_l3_direct(
     let response = request
         .send()
         .await
-        .map_err(|err| DirectFetchError::Failed(format!("网络请求失败: {err}")))?;
+        .map_err(|err| DirectFetchError::Failed(format!("网络请求失败: {}", err.without_url())))?;
     let status = response.status();
     if !status.is_success() {
         return Err(DirectFetchError::Failed(format!(
@@ -600,10 +604,9 @@ async fn fetch_l3_direct(
         )));
     }
 
-    let json: Value = response
-        .json()
-        .await
-        .map_err(|err| DirectFetchError::Failed(format!("响应 JSON 解析失败: {err}")))?;
+    let json: Value = response.json().await.map_err(|err| {
+        DirectFetchError::Failed(format!("响应 JSON 解析失败: {}", err.without_url()))
+    })?;
 
     let (pool, plan_label) = parse_provider_response(account.provider, &json).ok_or_else(|| {
         DirectFetchError::Failed("接口响应中未找到可识别的周期配额字段".to_string())
@@ -957,23 +960,16 @@ async fn fetch_antigravity_via_cli(
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Some(h) = stdout_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
+                    // 超时强杀后不再阻塞 join() 管道读取线程，防止衍生子进程继承管道写端导致后台轮询永久挂起
+                    drop(stdout_handle);
+                    drop(stderr_handle);
                     return Err(DirectFetchError::Failed("agy 查询超时 (15s)".to_string()));
                 }
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Some(h) = stdout_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
+                    drop(stdout_handle);
+                    drop(stderr_handle);
                     return Err(DirectFetchError::Failed(format!("agy 进程状态异常: {err}")));
                 }
             }

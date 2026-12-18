@@ -261,17 +261,22 @@ pub fn resolve_effective_policy_with_kettu_proxy(
             })
             .map(ToString::to_string),
         ProxyMode::System => kettu_proxy
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .map(ToString::to_string)
+            .and_then(crate::data::updater::normalize_proxy_url)
+            .filter(|url| crate::data::updater::is_supported_http_proxy(url))
             .or_else(|| {
-                std::env::var("HTTPS_PROXY")
-                    .ok()
-                    .or_else(|| std::env::var("https_proxy").ok())
-                    .or_else(|| std::env::var("HTTP_PROXY").ok())
-                    .or_else(|| std::env::var("http_proxy").ok())
-                    .map(|url| url.trim().to_string())
-                    .filter(|url| !url.is_empty())
+                ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+                    .into_iter()
+                    .find_map(|key| {
+                        std::env::var(key)
+                            .ok()
+                            .and_then(|val| crate::data::updater::normalize_proxy_url(&val))
+                            .filter(|url| crate::data::updater::is_supported_http_proxy(url))
+                    })
+            })
+            .or_else(|| {
+                crate::platform::system_integration::read_windows_system_proxy()
+                    .and_then(|val| crate::data::updater::normalize_proxy_url(&val))
+                    .filter(|url| crate::data::updater::is_supported_http_proxy(url))
             }),
     };
 

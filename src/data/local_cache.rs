@@ -89,7 +89,7 @@ pub fn read_l2_local_agent_cache(
         let ignore_ttl = cache_ttl_secs >= u64::MAX / 4;
         if !ignore_ttl {
             let age = now_secs - modified_secs;
-            if age < 0 || age > cache_ttl_secs as i64 {
+            if age < -30 || age > cache_ttl_secs as i64 {
                 continue;
             }
         }

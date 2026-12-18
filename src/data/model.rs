@@ -408,8 +408,11 @@ pub struct AccountConfig {
 
 impl AccountConfig {
     pub fn new_blank(sequence_num: usize) -> Self {
+        static BLANK_ACCOUNT_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = BLANK_ACCOUNT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
-            id: format!("acc-{}", chrono::Utc::now().timestamp_millis()),
+            id: format!("acc-{}-{seq}", chrono::Utc::now().timestamp_millis()),
             name: format!("Coding Plan #{sequence_num}"),
             alias: None,
             custom_title: None,

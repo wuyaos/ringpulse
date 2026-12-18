@@ -1,20 +1,23 @@
-//! 应用内版本更新检测、代理下载、SHA-256 校验与安装形态自动识别。
+//! 应用内版本更新检测、代理下载、强制 SHA-256 校验、URL/文件名清洗与安装形态自动识别。
 
+use std::cmp::Ordering as CmpOrdering;
 use std::fs::{self, File};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
 use reqwest::Client;
 use serde::Deserialize;
+use tokio::sync::Notify;
 
 use crate::data::config::read_kettu_proxy;
 use crate::data::model::{ProxyMode, UpdateConfig};
 use crate::data::sha256::sha256_file;
 use crate::platform::system_integration::{
-    has_inno_uninstall_entry, launch_installer_upgrade, launch_portable_self_replace,
+    launch_installer_upgrade, launch_portable_self_replace, read_inno_install_location,
     read_windows_system_proxy,
 };
 
@@ -24,6 +27,45 @@ pub const RELEASES_URL: &str = "https://github.com/wuyaos/ringpulse/releases";
 const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/wuyaos/ringpulse/releases/latest";
 pub const AUTO_CHECK_INTERVAL_SECS: i64 = 24 * 3600;
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const ALLOWED_GITHUB_HOSTS: [&str; 3] = [
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// 可立即唤醒异步 `tokio::select!` 的更新取消令牌（解决网络挂起与校验阶段取消竞态）
+#[derive(Debug, Clone, Default)]
+pub struct UpdateCancelToken {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl UpdateCancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallKind {
@@ -40,32 +82,95 @@ impl InstallKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdent {
+    Numeric(u64),
+    Alpha(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::Alpha(_)) => CmpOrdering::Less,
+            (Self::Alpha(_), Self::Numeric(_)) => CmpOrdering::Greater,
+            (Self::Alpha(a), Self::Alpha(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
-    /// `true` 表示正式版（排序高于同版本号的预发布版）
-    pub is_stable: bool,
+    pre: Option<Vec<PreIdent>>,
 }
 
 impl SemVer {
+    /// 遵循 SemVer 2.0：先剥离 `+build` 元数据，仅接受 2~3 段主版本号，并保留点分预发布标识符排序
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-        let (core, pre) = match trimmed.split_once('-') {
+        let without_build = trimmed.split_once('+').map_or(trimmed, |(base, _)| base);
+        let (core, pre_raw) = match without_build.split_once('-') {
             Some((c, p)) => (c, Some(p)),
-            None => (trimmed, None),
+            None => (without_build, None),
         };
         let mut parts = core.split('.');
         let major = parts.next()?.parse::<u64>().ok()?;
         let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
         let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let pre = match pre_raw {
+            Some(text) => {
+                let mut idents = Vec::new();
+                for seg in text.split('.') {
+                    if seg.is_empty() {
+                        return None;
+                    }
+                    if let Ok(num) = seg.parse::<u64>() {
+                        idents.push(PreIdent::Numeric(num));
+                    } else {
+                        idents.push(PreIdent::Alpha(seg.to_string()));
+                    }
+                }
+                Some(idents)
+            }
+            None => None,
+        };
         Some(Self {
             major,
             minor,
             patch,
-            is_stable: pre.is_none(),
+            pre,
         })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => CmpOrdering::Equal,
+                (None, Some(_)) => CmpOrdering::Greater,
+                (Some(_), None) => CmpOrdering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -73,6 +178,75 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     match (SemVer::parse(current), SemVer::parse(candidate)) {
         (Some(cur), Some(cand)) => cand > cur,
         _ => false,
+    }
+}
+
+/// 剥离 URL 中的 `userinfo@` 认证凭据与 `?query` / `#fragment`，防止敏感信息在 UI 或报错中明文暴露
+pub fn redact_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let Some(scheme_end) = without_query.find("://") else {
+        return without_query.to_string();
+    };
+    let scheme = &without_query[..scheme_end + 3];
+    let rest = &without_query[scheme_end + 3..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let path = &rest[authority_end..];
+    if let Some((_, host_part)) = authority.rsplit_once('@') {
+        format!("{scheme}***@{host_part}{path}")
+    } else {
+        without_query.to_string()
+    }
+}
+
+pub(crate) fn is_allowed_github_https_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ALLOWED_GITHUB_HOSTS.iter().any(|allowed| host == *allowed)
+}
+
+pub(crate) fn sanitize_asset_filename(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains(':')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|os| os.to_str())
+        .filter(|base| *base == trimmed)
+        .map(ToString::to_string)
+}
+
+pub(crate) fn sanitize_version_token(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "latest".to_string()
+    } else {
+        cleaned
     }
 }
 
@@ -112,48 +286,59 @@ impl ReleaseInfo {
 #[derive(Debug, Clone)]
 pub enum UpdateCommand {
     Check {
+        op_id: u64,
         config: UpdateConfig,
         manual: bool,
     },
     DownloadAndApply {
+        op_id: u64,
         config: UpdateConfig,
         release: Box<ReleaseInfo>,
         install_kind: InstallKind,
-        cancel: Arc<AtomicBool>,
+        cancel: UpdateCancelToken,
     },
 }
 
 #[derive(Debug, Clone)]
 pub enum UpdateEvent {
     Checking {
+        op_id: u64,
         manual: bool,
     },
     UpToDate {
+        op_id: u64,
         latest: String,
         checked_at: i64,
         via_proxy: Option<String>,
         manual: bool,
     },
     UpdateAvailable {
+        op_id: u64,
         release: Box<ReleaseInfo>,
         checked_at: i64,
         via_proxy: Option<String>,
         manual: bool,
     },
     CheckFailed {
+        op_id: u64,
         message: String,
         manual: bool,
     },
     DownloadProgress {
+        op_id: u64,
         downloaded_bytes: u64,
         total_bytes: Option<u64>,
         stage: &'static str,
     },
-    DownloadCancelled,
+    DownloadCancelled {
+        op_id: u64,
+    },
     DownloadFailed {
+        op_id: u64,
         message: String,
     },
     LaunchingInstaller {
+        op_id: u64,
         version: String,
     },
 }
@@ -203,34 +388,56 @@ struct GithubAssetResponse {
     size: u64,
 }
 
-/// 检测当前进程属于「安装版」还是「便携版」
+fn normalize_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// 精确检测当前进程属于「安装版」还是「便携版」（比对实际 `InstallLocation` 或同目录 `unins000.exe`，绝不误判桌面便携版）
 pub fn detect_install_kind() -> InstallKind {
     let exe_path = std::env::current_exe().ok();
-    detect_install_kind_from(exe_path.as_deref(), has_inno_uninstall_entry())
+    let install_loc = read_inno_install_location();
+    let has_local_uninstaller = exe_path
+        .as_deref()
+        .and_then(Path::parent)
+        .is_some_and(|dir| dir.join("unins000.exe").exists());
+    detect_install_kind_from(
+        exe_path.as_deref(),
+        install_loc.as_deref(),
+        has_local_uninstaller,
+    )
 }
 
 pub(crate) fn detect_install_kind_from(
-    exe_path: Option<&std::path::Path>,
-    has_uninstall_entry: bool,
+    exe_path: Option<&Path>,
+    inno_install_location: Option<&Path>,
+    has_local_uninstaller: bool,
 ) -> InstallKind {
-    if let Some(path) = exe_path {
-        let lower = path.to_string_lossy().to_ascii_lowercase();
-        if lower.contains(r"\programs\ringpulse\")
-            || lower.contains(r"\program files\ringpulse\")
-            || lower.contains(r"\program files (x86)\ringpulse\")
-        {
+    let Some(path) = exe_path else {
+        return InstallKind::Portable;
+    };
+    if has_local_uninstaller {
+        return InstallKind::Installer;
+    }
+    let exe_dir_key = path.parent().map(normalize_path_key).unwrap_or_default();
+    if let Some(loc) = inno_install_location {
+        let loc_key = normalize_path_key(loc);
+        if !loc_key.is_empty() && exe_dir_key == loc_key {
             return InstallKind::Installer;
         }
-        // 开发调试路径或明显位于桌面/下载目录的独立可执行文件视为便携版
-        if lower.contains(r"\target\") || lower.contains(r"\downloads\") {
-            return InstallKind::Portable;
-        }
     }
-    if has_uninstall_entry {
-        InstallKind::Installer
-    } else {
-        InstallKind::Portable
+    let lower = normalize_path_key(path);
+    if lower.contains(r"\programs\ringpulse\")
+        || lower.contains(r"\program files\ringpulse\")
+        || lower.contains(r"\program files (x86)\ringpulse\")
+    {
+        return InstallKind::Installer;
     }
+    InstallKind::Portable
 }
 
 pub fn normalize_proxy_url(raw: &str) -> Option<String> {
@@ -245,7 +452,12 @@ pub fn normalize_proxy_url(raw: &str) -> Option<String> {
     }
 }
 
-/// 按更新配置解析最终代理地址：Kettu 代理 -> 环境变量 -> Windows 系统代理 -> 直连
+pub fn is_supported_http_proxy(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// 按更新配置解析最终代理地址：`System` 模式自动跳过不支持的 `socks*` 环境变量并回退至 Windows HTTP 系统代理
 pub fn resolve_update_proxy(
     config: &UpdateConfig,
     kettu_proxy: Option<&str>,
@@ -259,6 +471,7 @@ pub fn resolve_update_proxy(
             .and_then(normalize_proxy_url),
         ProxyMode::System => kettu_proxy
             .and_then(normalize_proxy_url)
+            .filter(|url| is_supported_http_proxy(url))
             .or_else(|| {
                 [
                     "HTTPS_PROXY",
@@ -269,10 +482,18 @@ pub fn resolve_update_proxy(
                     "all_proxy",
                 ]
                 .into_iter()
-                .find_map(|key| std::env::var(key).ok())
-                .and_then(|val| normalize_proxy_url(&val))
+                .find_map(|key| {
+                    std::env::var(key)
+                        .ok()
+                        .and_then(|val| normalize_proxy_url(&val))
+                        .filter(|url| is_supported_http_proxy(url))
+                })
             })
-            .or_else(|| windows_proxy.and_then(normalize_proxy_url)),
+            .or_else(|| {
+                windows_proxy
+                    .and_then(normalize_proxy_url)
+                    .filter(|url| is_supported_http_proxy(url))
+            }),
     }
 }
 
@@ -290,15 +511,19 @@ fn build_update_client(proxy_url: Option<&str>, timeout_secs: u64) -> Result<Cli
 
     match proxy_url {
         Some(url) => {
-            let lower = url.to_ascii_lowercase();
-            if lower.starts_with("socks") {
+            if !is_supported_http_proxy(url) {
                 return Err(
                     "暂仅支持 HTTP/HTTPS 代理（如 http://127.0.0.1:7890），请在自定义代理中填写 HTTP 端口"
                         .to_string(),
                 );
             }
-            let proxy = reqwest::Proxy::all(url)
-                .map_err(|err| format!("代理地址格式无效（{url}）: {err}"))?;
+            let proxy = reqwest::Proxy::all(url).map_err(|err| {
+                format!(
+                    "代理地址格式无效（{}）: {}",
+                    redact_url_for_display(url),
+                    err.without_url()
+                )
+            })?;
             builder = builder.proxy(proxy);
         }
         None => {
@@ -308,7 +533,7 @@ fn build_update_client(proxy_url: Option<&str>, timeout_secs: u64) -> Result<Cli
 
     builder
         .build()
-        .map_err(|err| format!("初始化网络客户端失败: {err}"))
+        .map_err(|err| format!("初始化网络客户端失败: {}", err.without_url()))
 }
 
 pub(crate) fn summarize_release_notes(body: Option<&str>) -> String {
@@ -391,25 +616,27 @@ pub async fn check_latest_release(
     let payload: GithubReleaseResponse = resp
         .json()
         .await
-        .map_err(|err| format!("解析版本信息失败: {err}"))?;
+        .map_err(|err| format!("解析版本信息失败: {}", err.without_url()))?;
 
-    let version = payload
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_string();
+    let version = sanitize_version_token(&payload.tag_name);
     let html_url = payload
         .html_url
-        .filter(|u| !u.trim().is_empty())
-        .unwrap_or_else(|| format!("{RELEASES_URL}/tag/{}", payload.tag_name));
+        .filter(|u| is_allowed_github_https_url(u))
+        .unwrap_or_else(|| format!("{RELEASES_URL}/tag/v{version}"));
 
     let mut installer_asset = None;
     let mut portable_asset = None;
     let mut checksums_asset = None;
     for asset in payload.assets {
-        let lower = asset.name.to_ascii_lowercase();
+        let Some(clean_name) = sanitize_asset_filename(&asset.name) else {
+            continue;
+        };
+        if !is_allowed_github_https_url(&asset.browser_download_url) {
+            continue;
+        }
+        let lower = clean_name.to_ascii_lowercase();
         let info = ReleaseAssetInfo {
-            name: asset.name,
+            name: clean_name,
             download_url: asset.browser_download_url,
             size: asset.size,
         };
@@ -437,38 +664,138 @@ pub async fn check_latest_release(
 }
 
 fn format_network_error(err: reqwest::Error, proxy_url: Option<&str>) -> String {
+    let safe_proxy = proxy_url.map(redact_url_for_display);
     if err.is_timeout() {
-        match proxy_url {
+        match safe_proxy {
             Some(proxy) => format!("通过代理 {proxy} 连接 GitHub 超时，请检查代理状态"),
             None => "直连 GitHub 超时，建议在下方开启系统代理或自定义代理后重试".to_string(),
         }
     } else if err.is_connect() {
-        match proxy_url {
+        match safe_proxy {
             Some(proxy) => format!("无法连接代理 {proxy}，请确认代理服务已启动"),
             None => "无法连接 GitHub，建议开启代理或前往浏览器查看 Releases".to_string(),
         }
     } else {
-        format!("网络请求失败: {err}")
+        format!("网络请求失败: {}", err.without_url())
     }
 }
 
-/// 下载新版本资产、强制校验 SHA-256 并拉起安装器或便携版替换脚本
+fn cleanup_stale_update_files(temp_dir: &Path) {
+    let Ok(entries) = fs::read_dir(temp_dir) else {
+        return;
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(10 * 60))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| mtime < cutoff)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// 将便携版安全暂存至目标同目录（同卷 rename、跨卷 copy+删源），不可写时直接失败不盲目退出
+fn stage_portable_binary(
+    downloaded_exe: &Path,
+    target_exe: &Path,
+    version: &str,
+    op_id: u64,
+) -> Result<PathBuf, String> {
+    let Some(target_dir) = target_exe.parent() else {
+        return Err("无法解析当前程序所在目录".to_string());
+    };
+    let safe_ver = sanitize_version_token(version);
+    let staged_path = target_dir.join(format!("ringpulse-v{safe_ver}.{op_id}.new.exe"));
+    let _ = fs::remove_file(&staged_path);
+    if fs::rename(downloaded_exe, &staged_path).is_ok() {
+        return Ok(staged_path);
+    }
+    match fs::copy(downloaded_exe, &staged_path) {
+        Ok(_) => {
+            let _ = fs::remove_file(downloaded_exe);
+            Ok(staged_path)
+        }
+        Err(_) => {
+            let _ = fs::remove_file(&staged_path);
+            let _ = fs::remove_file(downloaded_exe);
+            Err("当前程序目录无写入权限，无法自动覆盖更新，请通过 Releases 手动替换".to_string())
+        }
+    }
+}
+
+/// 下载新版本资产、强制 SHA-256 校验（Fail-Closed）、响应即时取消并拉起安全升级脚本
 pub async fn download_and_apply_update(
+    op_id: u64,
     config: &UpdateConfig,
     release: &ReleaseInfo,
     install_kind: InstallKind,
-    cancel: Arc<AtomicBool>,
+    cancel: UpdateCancelToken,
     event_tx: &async_channel::Sender<UpdateEvent>,
 ) {
     let Some(asset) = release.preferred_asset(install_kind) else {
         let _ = event_tx
             .send(UpdateEvent::DownloadFailed {
+                op_id,
                 message: "该版本未包含可用的 Windows 安装包或便携版产物".to_string(),
             })
             .await;
         return;
     };
-    let effective_kind = if asset.name.to_ascii_lowercase().ends_with("-setup.exe") {
+    let Some(clean_name) = sanitize_asset_filename(&asset.name) else {
+        let _ = event_tx
+            .send(UpdateEvent::DownloadFailed {
+                op_id,
+                message: "安装包文件名校验失败，已中止升级".to_string(),
+            })
+            .await;
+        return;
+    };
+    if !is_allowed_github_https_url(&asset.download_url) {
+        let _ = event_tx
+            .send(UpdateEvent::DownloadFailed {
+                op_id,
+                message: "下载地址不在受信任的 GitHub 域名白名单内，已中止升级".to_string(),
+            })
+            .await;
+        return;
+    }
+
+    // Fail-Closed：缺少 SHA256SUMS.txt 严禁静默跳过校验直接执行二进制
+    let Some(sums_asset) = &release.checksums_asset else {
+        let _ = event_tx
+            .send(UpdateEvent::DownloadFailed {
+                op_id,
+                message: "该版本缺少 SHA256SUMS.txt 校验文件，为保障安全已中止自动升级".to_string(),
+            })
+            .await;
+        return;
+    };
+    if !is_allowed_github_https_url(&sums_asset.download_url) {
+        let _ = event_tx
+            .send(UpdateEvent::DownloadFailed {
+                op_id,
+                message: "校验文件地址不在 GitHub 域名白名单内，已中止升级".to_string(),
+            })
+            .await;
+        return;
+    }
+    if asset.size > MAX_UPDATE_DOWNLOAD_BYTES {
+        let _ = event_tx
+            .send(UpdateEvent::DownloadFailed {
+                op_id,
+                message: "安装包体积超出安全上限（256 MB），已中止下载".to_string(),
+            })
+            .await;
+        return;
+    }
+
+    let effective_kind = if clean_name.to_ascii_lowercase().ends_with("-setup.exe") {
         InstallKind::Installer
     } else {
         InstallKind::Portable
@@ -478,75 +805,94 @@ pub async fn download_and_apply_update(
     let client = match build_update_client(proxy_url.as_deref(), 600) {
         Ok(c) => c,
         Err(message) => {
-            let _ = event_tx.send(UpdateEvent::DownloadFailed { message }).await;
+            let _ = event_tx
+                .send(UpdateEvent::DownloadFailed { op_id, message })
+                .await;
             return;
         }
     };
 
-    // 1. 拉取 SHA256SUMS.txt（发布页附带校验文件时严格 fail-closed，避免跳过完整性校验）
-    let mut expected_sha256 = None;
-    if let Some(sums_asset) = &release.checksums_asset {
-        let _ = event_tx
-            .send(UpdateEvent::DownloadProgress {
-                downloaded_bytes: 0,
-                total_bytes: (asset.size > 0).then_some(asset.size),
-                stage: "获取校验文件",
-            })
-            .await;
-        let sums_text = match client.get(&sums_asset.download_url).send().await {
-            Ok(resp) if resp.status().is_success() => resp
-                .text()
-                .await
-                .map_err(|err| format!("读取 SHA256SUMS.txt 失败: {err}")),
-            Ok(resp) => Err(format!(
-                "下载 SHA256SUMS.txt 失败（HTTP {}）",
-                resp.status().as_u16()
-            )),
-            Err(err) => Err(format_network_error(err, proxy_url.as_deref())),
-        };
-        match sums_text {
-            Ok(text) => match parse_sha256_for_file(&text, &asset.name) {
-                Some(hash) => expected_sha256 = Some(hash),
-                None => {
-                    let _ = event_tx
-                        .send(UpdateEvent::DownloadFailed {
-                            message: format!("SHA256SUMS.txt 中未找到 {} 的校验值", asset.name),
-                        })
-                        .await;
-                    return;
-                }
-            },
-            Err(message) => {
-                let _ = event_tx.send(UpdateEvent::DownloadFailed { message }).await;
+    // 1. 拉取并解析 SHA256SUMS.txt（支持即时取消）
+    let _ = event_tx
+        .send(UpdateEvent::DownloadProgress {
+            op_id,
+            downloaded_bytes: 0,
+            total_bytes: (asset.size > 0).then_some(asset.size),
+            stage: "获取校验文件",
+        })
+        .await;
+    let sums_resp = tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = event_tx.send(UpdateEvent::DownloadCancelled { op_id }).await;
+            return;
+        }
+        res = client.get(&sums_asset.download_url).send() => res,
+    };
+    let sums_text = match sums_resp {
+        Ok(resp) if resp.status().is_success() => tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = event_tx.send(UpdateEvent::DownloadCancelled { op_id }).await;
                 return;
             }
+            res = resp.text() => res.map_err(|err| format!("读取 SHA256SUMS.txt 失败: {}", err.without_url())),
+        },
+        Ok(resp) => Err(format!(
+            "下载 SHA256SUMS.txt 失败（HTTP {}）",
+            resp.status().as_u16()
+        )),
+        Err(err) => Err(format_network_error(err, proxy_url.as_deref())),
+    };
+    let expected_sha256 = match sums_text {
+        Ok(text) => match parse_sha256_for_file(&text, &clean_name) {
+            Some(hash) => hash,
+            None => {
+                let _ = event_tx
+                    .send(UpdateEvent::DownloadFailed {
+                        op_id,
+                        message: format!("SHA256SUMS.txt 中未找到 {clean_name} 的校验值"),
+                    })
+                    .await;
+                return;
+            }
+        },
+        Err(message) => {
+            let _ = event_tx
+                .send(UpdateEvent::DownloadFailed { op_id, message })
+                .await;
+            return;
         }
-    }
-    if cancel.load(Ordering::Relaxed) {
-        let _ = event_tx.send(UpdateEvent::DownloadCancelled).await;
-        return;
-    }
+    };
 
-    // 2. 确定临时下载路径
+    // 2. 准备按 op_id 隔离的临时文件并清理历史残留
     let temp_dir = std::env::temp_dir().join("ringpulse-update");
     if let Err(err) = fs::create_dir_all(&temp_dir) {
         let _ = event_tx
             .send(UpdateEvent::DownloadFailed {
+                op_id,
                 message: format!("创建更新临时目录失败: {err}"),
             })
             .await;
         return;
     }
-    let part_path = temp_dir.join(format!("{}.part", asset.name));
-    let final_path = temp_dir.join(&asset.name);
+    cleanup_stale_update_files(&temp_dir);
+    let part_path = temp_dir.join(format!("{clean_name}.{op_id}.part"));
+    let final_path = temp_dir.join(format!("{clean_name}.{op_id}.exe"));
     let _ = fs::remove_file(&part_path);
     let _ = fs::remove_file(&final_path);
 
-    let mut resp = match client.get(&asset.download_url).send().await {
+    let download_resp = tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = event_tx.send(UpdateEvent::DownloadCancelled { op_id }).await;
+            return;
+        }
+        res = client.get(&asset.download_url).send() => res,
+    };
+    let mut resp = match download_resp {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             let _ = event_tx
                 .send(UpdateEvent::DownloadFailed {
+                    op_id,
                     message: format!("下载安装包失败（HTTP {}）", r.status().as_u16()),
                 })
                 .await;
@@ -555,6 +901,7 @@ pub async fn download_and_apply_update(
         Err(err) => {
             let _ = event_tx
                 .send(UpdateEvent::DownloadFailed {
+                    op_id,
                     message: format_network_error(err, proxy_url.as_deref()),
                 })
                 .await;
@@ -565,11 +912,22 @@ pub async fn download_and_apply_update(
     let total_bytes = resp
         .content_length()
         .or_else(|| (asset.size > 0).then_some(asset.size));
+    if total_bytes.is_some_and(|len| len > MAX_UPDATE_DOWNLOAD_BYTES) {
+        let _ = event_tx
+            .send(UpdateEvent::DownloadFailed {
+                op_id,
+                message: "响应内容体积超出安全上限（256 MB），已中止下载".to_string(),
+            })
+            .await;
+        return;
+    }
+
     let mut file = match File::create(&part_path) {
         Ok(f) => f,
         Err(err) => {
             let _ = event_tx
                 .send(UpdateEvent::DownloadFailed {
+                    op_id,
                     message: format!("写入临时文件失败: {err}"),
                 })
                 .await;
@@ -578,31 +936,47 @@ pub async fn download_and_apply_update(
     };
 
     let mut downloaded: u64 = 0;
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_emit: Option<Instant> = None;
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            drop(file);
-            let _ = fs::remove_file(&part_path);
-            let _ = event_tx.send(UpdateEvent::DownloadCancelled).await;
-            return;
-        }
-        match resp.chunk().await {
+        let next_chunk = tokio::select! {
+            _ = cancel.cancelled() => {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                let _ = event_tx.send(UpdateEvent::DownloadCancelled { op_id }).await;
+                return;
+            }
+            res = resp.chunk() => res,
+        };
+        match next_chunk {
             Ok(Some(chunk)) => {
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if downloaded > MAX_UPDATE_DOWNLOAD_BYTES {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    let _ = event_tx
+                        .send(UpdateEvent::DownloadFailed {
+                            op_id,
+                            message: "下载体积超出安全上限（256 MB），已清理临时文件".to_string(),
+                        })
+                        .await;
+                    return;
+                }
                 if let Err(err) = file.write_all(&chunk) {
                     drop(file);
                     let _ = fs::remove_file(&part_path);
                     let _ = event_tx
                         .send(UpdateEvent::DownloadFailed {
+                            op_id,
                             message: format!("磁盘写入失败: {err}"),
                         })
                         .await;
                     return;
                 }
-                downloaded = downloaded.saturating_add(chunk.len() as u64);
-                if last_emit.elapsed() >= Duration::from_millis(120) {
-                    last_emit = Instant::now();
+                if last_emit.is_none_or(|ts| ts.elapsed() >= Duration::from_millis(120)) {
+                    last_emit = Some(Instant::now());
                     let _ = event_tx
                         .send(UpdateEvent::DownloadProgress {
+                            op_id,
                             downloaded_bytes: downloaded,
                             total_bytes,
                             stage: "下载中",
@@ -616,6 +990,7 @@ pub async fn download_and_apply_update(
                 let _ = fs::remove_file(&part_path);
                 let _ = event_tx
                     .send(UpdateEvent::DownloadFailed {
+                        op_id,
                         message: format_network_error(err, proxy_url.as_deref()),
                     })
                     .await;
@@ -623,38 +998,74 @@ pub async fn download_and_apply_update(
             }
         }
     }
-    let _ = file.flush();
+    if downloaded == 0 {
+        drop(file);
+        let _ = fs::remove_file(&part_path);
+        let _ = event_tx
+            .send(UpdateEvent::DownloadFailed {
+                op_id,
+                message: "下载内容为空，已中止升级".to_string(),
+            })
+            .await;
+        return;
+    }
+    if let Err(err) = file.flush() {
+        drop(file);
+        let _ = fs::remove_file(&part_path);
+        let _ = event_tx
+            .send(UpdateEvent::DownloadFailed {
+                op_id,
+                message: format!("刷新临时文件落盘失败: {err}"),
+            })
+            .await;
+        return;
+    }
     drop(file);
 
-    // 3. 强制校验 SHA-256 完整性
+    // 3. 强制 SHA-256 校验（并在校验前后复核取消状态，防止取消后强行升级退出）
+    if cancel.is_cancelled() {
+        let _ = fs::remove_file(&part_path);
+        let _ = event_tx
+            .send(UpdateEvent::DownloadCancelled { op_id })
+            .await;
+        return;
+    }
     let _ = event_tx
         .send(UpdateEvent::DownloadProgress {
+            op_id,
             downloaded_bytes: downloaded,
             total_bytes,
             stage: "校验 SHA-256",
         })
         .await;
-    if let Some(expected) = expected_sha256 {
-        let verify_path = part_path.clone();
-        let actual = tokio::task::spawn_blocking(move || sha256_file(&verify_path))
-            .await
-            .ok()
-            .and_then(Result::ok);
-        if actual.as_deref() != Some(expected.as_str()) {
-            let _ = fs::remove_file(&part_path);
-            let _ = event_tx
-                .send(UpdateEvent::DownloadFailed {
-                    message: "安装包 SHA-256 校验未通过，已自动清理临时文件".to_string(),
-                })
-                .await;
-            return;
-        }
+    let verify_path = part_path.clone();
+    let actual = tokio::task::spawn_blocking(move || sha256_file(&verify_path))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    if cancel.is_cancelled() {
+        let _ = fs::remove_file(&part_path);
+        let _ = event_tx
+            .send(UpdateEvent::DownloadCancelled { op_id })
+            .await;
+        return;
+    }
+    if actual.as_deref() != Some(expected_sha256.as_str()) {
+        let _ = fs::remove_file(&part_path);
+        let _ = event_tx
+            .send(UpdateEvent::DownloadFailed {
+                op_id,
+                message: "安装包 SHA-256 校验未通过，已自动清理临时文件".to_string(),
+            })
+            .await;
+        return;
     }
 
     if let Err(err) = fs::rename(&part_path, &final_path) {
         let _ = fs::remove_file(&part_path);
         let _ = event_tx
             .send(UpdateEvent::DownloadFailed {
+                op_id,
                 message: format!("准备升级文件失败: {err}"),
             })
             .await;
@@ -665,22 +1076,50 @@ pub async fn download_and_apply_update(
         let _ = fs::remove_file(&final_path);
         let _ = event_tx
             .send(UpdateEvent::DownloadFailed {
+                op_id,
                 message: "无法获取当前程序路径".to_string(),
             })
             .await;
         return;
     };
 
+    if cancel.is_cancelled() {
+        let _ = fs::remove_file(&final_path);
+        let _ = event_tx
+            .send(UpdateEvent::DownloadCancelled { op_id })
+            .await;
+        return;
+    }
+
     let launch_res = match effective_kind {
-        InstallKind::Installer => launch_installer_upgrade(&final_path, &current_exe),
+        InstallKind::Installer => {
+            let preferred_launch_exe = read_inno_install_location()
+                .map(|dir| dir.join("ringpulse.exe"))
+                .unwrap_or_else(|| current_exe.clone());
+            let res = launch_installer_upgrade(&final_path, &preferred_launch_exe, &current_exe);
+            if res.is_err() {
+                let _ = fs::remove_file(&final_path);
+            }
+            res
+        }
         InstallKind::Portable => {
-            // 优先将便携版暂存到目标同目录以保证同盘原子移动；无写权限则保留在 temp_dir
-            let staged_path = current_exe
-                .parent()
-                .map(|dir| dir.join(format!("ringpulse-v{}.new.exe", release.version)))
-                .filter(|dest| fs::rename(&final_path, dest).is_ok())
-                .unwrap_or(final_path);
-            launch_portable_self_replace(&staged_path, &current_exe)
+            match stage_portable_binary(&final_path, &current_exe, &release.version, op_id) {
+                Ok(staged_path) => {
+                    if cancel.is_cancelled() {
+                        let _ = fs::remove_file(&staged_path);
+                        let _ = event_tx
+                            .send(UpdateEvent::DownloadCancelled { op_id })
+                            .await;
+                        return;
+                    }
+                    let res = launch_portable_self_replace(&staged_path, &current_exe);
+                    if res.is_err() {
+                        let _ = fs::remove_file(&staged_path);
+                    }
+                    res
+                }
+                Err(msg) => Err(msg),
+            }
         }
     };
 
@@ -688,12 +1127,15 @@ pub async fn download_and_apply_update(
         Ok(()) => {
             let _ = event_tx
                 .send(UpdateEvent::LaunchingInstaller {
+                    op_id,
                     version: release.version.clone(),
                 })
                 .await;
         }
         Err(message) => {
-            let _ = event_tx.send(UpdateEvent::DownloadFailed { message }).await;
+            let _ = event_tx
+                .send(UpdateEvent::DownloadFailed { op_id, message })
+                .await;
         }
     }
 }
@@ -716,16 +1158,53 @@ pub fn now_update_epoch_secs() -> i64 {
 mod tests {
     use super::*;
     use crate::platform::system_integration::parse_windows_proxy_server;
-    use std::path::Path;
 
     #[test]
-    fn semver_compares_numerically_and_ranks_stable_above_prerelease() {
+    fn semver_handles_build_metadata_prerelease_order_and_rejects_four_part() {
         assert!(is_newer_version("0.8.6", "0.8.7"));
         assert!(is_newer_version("v0.8.9", "v0.8.10"));
-        assert!(is_newer_version("0.8.6-beta.1", "0.8.6"));
+        assert!(is_newer_version("0.8.6", "v0.8.7+20261218"));
+        assert!(is_newer_version("0.8.7-beta.1", "0.8.7-beta.2"));
+        assert!(is_newer_version("0.8.7-beta.2", "0.8.7-rc.1"));
+        assert!(is_newer_version("0.8.7-rc.1", "0.8.7"));
         assert!(!is_newer_version("0.8.6", "v0.8.6"));
         assert!(!is_newer_version("0.8.10", "0.8.9"));
+        assert!(!is_newer_version("0.8.6", "0.8.7.1"));
         assert!(!is_newer_version("0.8.6", "invalid"));
+    }
+
+    #[test]
+    fn sanitizes_urls_filenames_and_redacts_proxy_credentials() {
+        assert!(is_allowed_github_https_url(
+            "https://github.com/wuyaos/ringpulse/releases/download/v0.8.7/a.exe"
+        ));
+        assert!(is_allowed_github_https_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/foo"
+        ));
+        assert!(!is_allowed_github_https_url("http://github.com/foo"));
+        assert!(!is_allowed_github_https_url(
+            "https://evil.example.com/github.com/a.exe"
+        ));
+        assert!(!is_allowed_github_https_url(
+            "https://github.com@evil.example.com/a.exe"
+        ));
+
+        assert_eq!(
+            sanitize_asset_filename("ringpulse-v0.8.7-win64-setup.exe"),
+            Some("ringpulse-v0.8.7-win64-setup.exe".to_string())
+        );
+        assert_eq!(sanitize_asset_filename("../evil.exe"), None);
+        assert_eq!(sanitize_asset_filename("dir/evil.exe"), None);
+        assert_eq!(sanitize_version_token("v0.8.7/evil"), "0.8.7evil");
+
+        assert_eq!(
+            redact_url_for_display("http://alice:s3cr3t@127.0.0.1:7890/path?token=xyz"),
+            "http://***@127.0.0.1:7890/path"
+        );
+        assert_eq!(
+            redact_url_for_display("http://127.0.0.1:17890"),
+            "http://127.0.0.1:17890"
+        );
     }
 
     #[test]
@@ -759,7 +1238,18 @@ mod tests {
     }
 
     #[test]
-    fn resolves_update_proxy_priority_install_kind_and_auto_check_throttle() {
+    fn resolves_update_proxy_skips_socks_and_distinguishes_desktop_portable() {
+        let sys = UpdateConfig::default();
+        // Kettu 是 socks5 时自动跳过并回退至 Windows HTTP 代理
+        assert_eq!(
+            resolve_update_proxy(
+                &sys,
+                Some("socks5://127.0.0.1:7890"),
+                Some("http://127.0.0.1:17890")
+            ),
+            Some("http://127.0.0.1:17890".to_string())
+        );
+
         let direct = UpdateConfig {
             proxy_mode: ProxyMode::Direct,
             ..UpdateConfig::default()
@@ -783,29 +1273,31 @@ mod tests {
             Some("http://127.0.0.1:8888".to_string())
         );
 
-        let sys = UpdateConfig::default();
-        assert_eq!(
-            resolve_update_proxy(
-                &sys,
-                Some("http://127.0.0.1:17890"),
-                Some("http://127.0.0.1:7890")
-            ),
-            Some("http://127.0.0.1:17890".to_string())
-        );
-
+        let inno_loc = Path::new(r"C:\Users\test\AppData\Local\Programs\RingPulse");
         assert_eq!(
             detect_install_kind_from(
                 Some(Path::new(
                     r"C:\Users\test\AppData\Local\Programs\RingPulse\ringpulse.exe"
                 )),
+                Some(inno_loc),
                 false
             ),
             InstallKind::Installer
         );
+        // 即使注册表存在安装记录，桌面/自定义目录运行的便携版也必须判定为便携版
         assert_eq!(
             detect_install_kind_from(
-                Some(Path::new(r"C:\Users\test\Downloads\ringpulse.exe")),
-                true
+                Some(Path::new(r"C:\Users\test\Desktop\ringpulse.exe")),
+                Some(inno_loc),
+                false
+            ),
+            InstallKind::Portable
+        );
+        assert_eq!(
+            detect_install_kind_from(
+                Some(Path::new(r"D:\Tools\RingPulse\ringpulse.exe")),
+                Some(inno_loc),
+                false
             ),
             InstallKind::Portable
         );

@@ -1556,9 +1556,12 @@ impl EdgeDockWindow {
             let mut last_pos = (cur_rect.x, cur_rect.y);
             loop {
                 if win32::current_edge_geometry_seq() != seq {
-                    let _ = weak_view.update(cx, |this, _| {
+                    let _ = weak_view.update_in(cx, |this, window, cx| {
                         this.retract_animating = false;
                         this.visual_side_override = None;
+                        if this.store.read(cx).edge_sync_gen != this.last_sync_gen {
+                            this.sync_native_window(window, cx);
+                        }
                     });
                     return;
                 }
@@ -1576,9 +1579,12 @@ impl EdgeDockWindow {
             }
 
             if win32::current_edge_geometry_seq() != seq {
-                let _ = weak_view.update(cx, |this, _| {
+                let _ = weak_view.update_in(cx, |this, window, cx| {
                     this.retract_animating = false;
                     this.visual_side_override = None;
+                    if this.store.read(cx).edge_sync_gen != this.last_sync_gen {
+                        this.sync_native_window(window, cx);
+                    }
                 });
                 return;
             }
@@ -1597,9 +1603,12 @@ impl EdgeDockWindow {
             last_pos = (enter_rect.x, enter_rect.y);
             loop {
                 if win32::current_edge_geometry_seq() != seq {
-                    let _ = weak_view.update(cx, |this, _| {
+                    let _ = weak_view.update_in(cx, |this, window, cx| {
                         this.retract_animating = false;
                         this.visual_side_override = None;
+                        if this.store.read(cx).edge_sync_gen != this.last_sync_gen {
+                            this.sync_native_window(window, cx);
+                        }
                     });
                     return;
                 }
@@ -1646,6 +1655,7 @@ impl EdgeDockWindow {
                     cx.background_executor()
                         .timer(Duration::from_millis(FULLSCREEN_CHECK_INTERVAL_MS))
                         .await;
+                    let mut win_action: Option<(isize, bool)> = None;
                     let alive = weak_view
                         .update_in(cx, |this, window, cx| {
                             let should_show = this.store.read(cx).edge_should_be_visible();
@@ -1660,18 +1670,26 @@ impl EdgeDockWindow {
                             if other_fs && !currently_hidden {
                                 this.store
                                     .update(cx, |s, cx| s.set_fullscreen_hidden(true, cx));
-                                win32::hide_window(hwnd);
+                                win_action = Some((hwnd, false));
                                 this.sync_watchers(window, cx);
                             } else if !other_fs && currently_hidden {
                                 this.store
                                     .update(cx, |s, cx| s.set_fullscreen_hidden(false, cx));
-                                win32::show_window_no_activate(hwnd);
+                                win_action = Some((hwnd, true));
                                 this.sync_watchers(window, cx);
                             }
                         })
                         .is_ok();
                     if !alive {
                         break;
+                    }
+                    // 严禁在 GPUI update_in 借用期内同步调 ShowWindow（防 WndProc 重入 RefCell Borrow Panic）
+                    if let Some((hwnd, show)) = win_action {
+                        if show {
+                            win32::show_window_no_activate(hwnd);
+                        } else {
+                            win32::hide_window(hwnd);
+                        }
                     }
                 }
             }));

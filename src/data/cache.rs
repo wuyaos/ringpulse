@@ -125,7 +125,10 @@ pub fn mask_email(raw: &str) -> String {
         return trimmed.to_string();
     };
     let chars: Vec<char> = local.chars().collect();
-    if chars.len() <= 5 {
+    if chars.len() <= 2 {
+        let head: String = chars.iter().take(1).collect();
+        format!("{head}***@{domain}")
+    } else if chars.len() <= 5 {
         let head: String = chars.iter().take(2).collect();
         format!("{head}***@{domain}")
     } else {
@@ -274,7 +277,7 @@ pub fn read_l1_kettu_cache_from_snapshot(
     let ignore_ttl = cache_ttl_secs >= u64::MAX / 4;
     if !ignore_ttl {
         let age = now_secs - newest_observed_secs;
-        if age < 0 || age > cache_ttl_secs as i64 {
+        if age < -30 || age > cache_ttl_secs as i64 {
             return None;
         }
     }

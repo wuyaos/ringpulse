@@ -126,8 +126,11 @@ pub(super) fn render_network_section(
                             .text_size(px(11.5))
                             .text_color(theme::text_secondary())
                             .child(match kettu_proxy {
-                                Some(url) => format!("Kettu 代理：{url}"),
-                                None => "未检测到 Kettu 代理，将使用系统环境变量".to_string(),
+                                Some(url) => format!(
+                                    "Kettu 代理：{}",
+                                    crate::data::updater::redact_url_for_display(&url)
+                                ),
+                                None => "未检测到 Kettu 代理，将使用系统代理或环境变量".to_string(),
                             }),
                     ),
             );

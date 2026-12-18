@@ -4,23 +4,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::*;
 
 use crate::data::cache::build_tier_badge;
-use crate::data::config::{resolve_account_accent, save_config};
+use crate::data::config::{read_kettu_proxy, resolve_account_accent, save_config};
 use crate::data::model::{
     AccountQuota, AppConfig, AppearanceConfig, DockSide, MotionMode, ProviderKind, UpdateConfig,
     ViewMode, WindowMode,
 };
 use crate::data::updater::{
-    InstallKind, UpdateCommand, UpdateEvent, UpdateStatus, detect_install_kind,
-    resolve_update_proxy,
+    InstallKind, ReleaseInfo, UpdateCancelToken, UpdateCommand, UpdateEvent, UpdateStatus,
+    now_update_epoch_secs, resolve_update_proxy, should_auto_check_now,
 };
 use crate::platform::system_integration::{
-    dispatch_quota_toasts, send_windows_toast, sync_launch_at_login,
+    dispatch_quota_toasts, read_windows_system_proxy, send_windows_toast, sync_launch_at_login,
 };
 use crate::platform::win32::{self, PlatformEvent};
 use crate::tray::{TrayAction, update_tray_indicator};
@@ -111,12 +110,15 @@ pub struct AppStore {
     pub detected_windows_proxy: Option<String>,
     pub install_kind: InstallKind,
     pub update_status: UpdateStatus,
-    update_cancel_flag: Option<Arc<AtomicBool>>,
+    update_op_id: u64,
+    update_cancel_token: Option<UpdateCancelToken>,
+    last_available_release: Option<(Box<ReleaseInfo>, Option<String>)>,
     pub channels: AppChannels,
     pub edge_sync_gen: u64,
     pub panel_sync_gen: u64,
     pub panel_focus_gen: u64,
     pub material_gen: u64,
+    pub context_menu_gen: u64,
     pub context_menu_window: Option<AnyWindowHandle>,
     config_dirty: bool,
     save_debounce_task: Option<Task<()>>,
@@ -132,6 +134,7 @@ impl AppStore {
         initial_config: AppConfig,
         detected_kettu_proxy: Option<String>,
         detected_windows_proxy: Option<String>,
+        install_kind: InstallKind,
         channels: AppChannels,
         start_minimized: bool,
         cx: &mut Context<Self>,
@@ -156,10 +159,22 @@ impl AppStore {
             Self::handle_platform_event,
         );
 
+        // 启动 12 秒后由 AppStore 统一按实时配置触发 24h 节流静默检查（遵循用户最新开关/代理并走状态机守卫）
+        cx.spawn(async move |weak_store, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(12))
+                .await;
+            let _ = weak_store.update(cx, |this, cx| {
+                if should_auto_check_now(&this.config.update, now_update_epoch_secs()) {
+                    this.trigger_update_check(false, cx);
+                }
+            });
+        })
+        .detach();
+
         let initial_retracted = start_minimized
             && initial_config.appearance.window_mode == WindowMode::EdgeDock
             && initial_config.appearance.edge_auto_hide;
-        let install_kind = detect_install_kind();
         let mut store = Self {
             config: initial_config,
             quotas: Arc::new(Vec::new()),
@@ -186,12 +201,15 @@ impl AppStore {
             detected_windows_proxy,
             install_kind,
             update_status: UpdateStatus::Idle,
-            update_cancel_flag: None,
+            update_op_id: 0,
+            update_cancel_token: None,
+            last_available_release: None,
             channels,
             edge_sync_gen: 1,
             panel_sync_gen: 1,
             panel_focus_gen: 1,
             material_gen: 1,
+            context_menu_gen: 0,
             context_menu_window: None,
             config_dirty: false,
             save_debounce_task: None,
@@ -622,6 +640,7 @@ impl AppStore {
         self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
         self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
         self.sync_clock_ticker(cx);
+        self.refresh_detected_proxies_async(cx);
         cx.notify();
     }
 
@@ -635,6 +654,7 @@ impl AppStore {
         self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
         self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
         self.sync_clock_ticker(cx);
+        self.refresh_detected_proxies_async(cx);
         cx.notify();
     }
 
@@ -654,6 +674,7 @@ impl AppStore {
         self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
         self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
         self.sync_clock_ticker(cx);
+        self.refresh_detected_proxies_async(cx);
         cx.notify();
     }
 
@@ -697,10 +718,13 @@ impl AppStore {
             available_update_version: self.available_update_version().map(ToString::to_string),
             target_account,
         };
+        self.context_menu_gen = self.context_menu_gen.wrapping_add(1);
+        let menu_gen = self.context_menu_gen;
         let weak_store = cx.entity().downgrade();
         open_context_menu_window(
             x,
             y,
+            menu_gen,
             snapshot,
             self.channels.tray_tx.clone(),
             weak_store,
@@ -1013,6 +1037,24 @@ impl AppStore {
         cx.notify();
     }
 
+    /// 异步刷新 Kettu 代理与 Windows 系统代理快照，避免开机自启后再开代理时 UI 预览过期
+    pub fn refresh_detected_proxies_async(&mut self, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |weak_store, cx| {
+            let (kettu, win) = bg
+                .spawn(async { (read_kettu_proxy(), read_windows_system_proxy()) })
+                .await;
+            let _ = weak_store.update(cx, |this, cx| {
+                if this.detected_kettu_proxy != kettu || this.detected_windows_proxy != win {
+                    this.detected_kettu_proxy = kettu;
+                    this.detected_windows_proxy = win;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn trigger_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
         if matches!(
             self.update_status,
@@ -1022,8 +1064,13 @@ impl AppStore {
         ) {
             return;
         }
-        self.update_status = UpdateStatus::Checking;
+        self.update_op_id = self.update_op_id.wrapping_add(1);
+        let op_id = self.update_op_id;
+        if manual {
+            self.update_status = UpdateStatus::Checking;
+        }
         let _ = self.channels.update_tx.try_send(UpdateCommand::Check {
+            op_id,
             config: self.config.update.clone(),
             manual,
         });
@@ -1035,8 +1082,13 @@ impl AppStore {
             UpdateStatus::Available { release, .. } => release.clone(),
             _ => return,
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.update_cancel_flag = Some(cancel.clone());
+        if let Some(prev) = self.update_cancel_token.take() {
+            prev.cancel();
+        }
+        self.update_op_id = self.update_op_id.wrapping_add(1);
+        let op_id = self.update_op_id;
+        let cancel = UpdateCancelToken::new();
+        self.update_cancel_token = Some(cancel.clone());
         let total_bytes = release
             .preferred_asset(self.install_kind)
             .and_then(|asset| (asset.size > 0).then_some(asset.size));
@@ -1050,6 +1102,7 @@ impl AppStore {
             .channels
             .update_tx
             .try_send(UpdateCommand::DownloadAndApply {
+                op_id,
                 config: self.config.update.clone(),
                 release,
                 install_kind: self.install_kind,
@@ -1059,11 +1112,17 @@ impl AppStore {
     }
 
     pub fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
-        if let Some(flag) = self.update_cancel_flag.take() {
-            flag.store(true, Ordering::Relaxed);
+        if let Some(token) = self.update_cancel_token.take() {
+            token.cancel();
         }
+        // 递增代数屏蔽任何在途旧下载事件（包括已进入校验/准备启动的尾包）
+        self.update_op_id = self.update_op_id.wrapping_add(1);
         if matches!(self.update_status, UpdateStatus::Downloading { .. }) {
-            self.update_status = UpdateStatus::Idle;
+            if let Some((release, via_proxy)) = self.last_available_release.clone() {
+                self.update_status = UpdateStatus::Available { release, via_proxy };
+            } else {
+                self.update_status = UpdateStatus::Idle;
+            }
             cx.notify();
         }
     }
@@ -1078,9 +1137,28 @@ impl AppStore {
     }
 
     fn on_update_event(&mut self, event: UpdateEvent, cx: &mut Context<Self>) {
+        let event_op_id = match &event {
+            UpdateEvent::Checking { op_id, .. }
+            | UpdateEvent::UpToDate { op_id, .. }
+            | UpdateEvent::UpdateAvailable { op_id, .. }
+            | UpdateEvent::CheckFailed { op_id, .. }
+            | UpdateEvent::DownloadProgress { op_id, .. }
+            | UpdateEvent::DownloadCancelled { op_id }
+            | UpdateEvent::DownloadFailed { op_id, .. }
+            | UpdateEvent::LaunchingInstaller { op_id, .. } => *op_id,
+        };
+        if event_op_id != self.update_op_id {
+            return;
+        }
+
+        let is_busy_transfer = matches!(
+            self.update_status,
+            UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+        );
+
         match event {
-            UpdateEvent::Checking { manual } => {
-                if manual {
+            UpdateEvent::Checking { manual, .. } => {
+                if manual && !is_busy_transfer {
                     self.update_status = UpdateStatus::Checking;
                     cx.notify();
                 }
@@ -1090,38 +1168,58 @@ impl AppStore {
                 checked_at,
                 via_proxy,
                 manual,
+                ..
             } => {
                 self.config.update.last_check_secs = Some(checked_at);
                 self.schedule_debounced_save(cx);
-                if manual || !matches!(self.update_status, UpdateStatus::Available { .. }) {
+                self.refresh_detected_proxies_async(cx);
+                if manual {
+                    self.last_available_release = None;
                     self.update_status = UpdateStatus::UpToDate {
                         latest,
                         checked_at,
                         via_proxy,
                     };
+                    cx.notify();
+                } else if !is_busy_transfer
+                    && !matches!(
+                        self.update_status,
+                        UpdateStatus::Checking | UpdateStatus::Available { .. }
+                    )
+                {
+                    self.update_status = UpdateStatus::UpToDate {
+                        latest,
+                        checked_at,
+                        via_proxy,
+                    };
+                    cx.notify();
                 }
-                cx.notify();
             }
             UpdateEvent::UpdateAvailable {
                 release,
                 checked_at,
                 via_proxy,
                 manual,
+                ..
             } => {
                 self.config.update.last_check_secs = Some(checked_at);
-                if manual {
-                    // 用户手动检查更新时清除此前的「跳过此版本」，重新展现升级卡片
-                    if self.config.update.skipped_version.as_deref()
+                if manual
+                    && self.config.update.skipped_version.as_deref()
                         == Some(release.version.as_str())
-                    {
-                        self.config.update.skipped_version = None;
-                    }
+                {
+                    self.config.update.skipped_version = None;
                 }
                 let skipped =
                     self.config.update.skipped_version.as_deref() == Some(release.version.as_str());
                 let notify_ver = release.version.clone();
+                self.last_available_release = Some((release.clone(), via_proxy.clone()));
                 self.schedule_debounced_save(cx);
-                self.update_status = UpdateStatus::Available { release, via_proxy };
+                self.refresh_detected_proxies_async(cx);
+                if manual
+                    || (!is_busy_transfer && !matches!(self.update_status, UpdateStatus::Checking))
+                {
+                    self.update_status = UpdateStatus::Available { release, via_proxy };
+                }
                 if !manual && !skipped && self.config.appearance.quota_notifications {
                     send_windows_toast(
                         format!("RingPulse 发现新版本 v{notify_ver}"),
@@ -1130,8 +1228,10 @@ impl AppStore {
                 }
                 cx.notify();
             }
-            UpdateEvent::CheckFailed { message, manual } => {
-                if manual {
+            UpdateEvent::CheckFailed {
+                message, manual, ..
+            } => {
+                if manual && !is_busy_transfer {
                     self.update_status = UpdateStatus::Error { message };
                     cx.notify();
                 }
@@ -1140,6 +1240,7 @@ impl AppStore {
                 downloaded_bytes,
                 total_bytes,
                 stage,
+                ..
             } => {
                 if let UpdateStatus::Downloading { version, .. } = &self.update_status {
                     let version = version.clone();
@@ -1152,18 +1253,22 @@ impl AppStore {
                     cx.notify();
                 }
             }
-            UpdateEvent::DownloadCancelled => {
-                self.update_cancel_flag = None;
-                self.update_status = UpdateStatus::Idle;
+            UpdateEvent::DownloadCancelled { .. } => {
+                self.update_cancel_token = None;
+                if let Some((release, via_proxy)) = self.last_available_release.clone() {
+                    self.update_status = UpdateStatus::Available { release, via_proxy };
+                } else {
+                    self.update_status = UpdateStatus::Idle;
+                }
                 cx.notify();
             }
-            UpdateEvent::DownloadFailed { message } => {
-                self.update_cancel_flag = None;
+            UpdateEvent::DownloadFailed { message, .. } => {
+                self.update_cancel_token = None;
                 self.update_status = UpdateStatus::Error { message };
                 cx.notify();
             }
-            UpdateEvent::LaunchingInstaller { version } => {
-                self.update_cancel_flag = None;
+            UpdateEvent::LaunchingInstaller { version, .. } => {
+                self.update_cancel_token = None;
                 self.update_status = UpdateStatus::Installing { version };
                 cx.notify();
                 crate::set_app_quitting(true);

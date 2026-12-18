@@ -447,33 +447,41 @@ impl SettingsView {
         let api_key = read_opt(&self.api_key_input);
         let endpoint = read_opt(&self.endpoint_input);
         let proxy_url = read_opt(&self.proxy_url_input);
-        let refresh_secs = self
+        let raw_refresh = self
             .account_refresh_mins_input
             .read(cx)
             .value()
             .trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|&mins| mins > 0)
-            .map(|mins| mins.clamp(1, 10_080).saturating_mul(60));
+            .to_string();
+        // 空字符串表示恢复继承默认，合法正整数更新间隔；输入非法字符时保留原值不静默清空
+        let refresh_secs_update: Option<Option<u64>> = if raw_refresh.is_empty() {
+            Some(None)
+        } else {
+            raw_refresh
+                .parse::<u64>()
+                .ok()
+                .filter(|&mins| mins > 0)
+                .map(|mins| Some(mins.clamp(1, 10_080).saturating_mul(60)))
+        };
 
         let mut field_changed = false;
         self.store.update(cx, |s, cx| {
             let Some(account) = s.config.accounts.get_mut(idx) else {
                 return;
             };
+            let next_refresh = refresh_secs_update.unwrap_or(account.refresh_interval_secs);
             let diff = account.instance_key != instance_key
                 || account.api_key != api_key
                 || account.custom_endpoint != endpoint
                 || account.proxy_url != proxy_url
-                || account.refresh_interval_secs != refresh_secs;
+                || account.refresh_interval_secs != next_refresh;
             if diff {
                 account.instance_key = instance_key;
                 account.api_key = api_key;
                 account.custom_endpoint = endpoint;
                 account.proxy_url = proxy_url;
-                account.refresh_interval_secs = refresh_secs;
-                account.cache_ttl_secs = refresh_secs;
+                account.refresh_interval_secs = next_refresh;
+                account.cache_ttl_secs = next_refresh;
                 field_changed = true;
                 s.sync_quotas_metadata_from_config(None, cx);
             }

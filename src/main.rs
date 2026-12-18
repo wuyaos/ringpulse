@@ -17,8 +17,8 @@ use crate::data::fetch::{
 };
 use crate::data::model::{AccountQuota, AppConfig, MotionMode};
 use crate::data::updater::{
-    APP_VERSION, UpdateCommand, UpdateEvent, check_latest_release, download_and_apply_update,
-    is_newer_version, now_update_epoch_secs, should_auto_check_now,
+    APP_VERSION, UpdateCommand, UpdateEvent, check_latest_release, detect_install_kind,
+    download_and_apply_update, is_newer_version, now_update_epoch_secs,
 };
 use crate::platform::system_integration::{
     acquire_single_instance_lock, ensure_toast_identity_registered, read_windows_system_proxy,
@@ -98,6 +98,7 @@ fn main() {
     });
     let kettu_proxy = read_kettu_proxy();
     let windows_proxy = read_windows_system_proxy();
+    let install_kind = detect_install_kind();
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<RefreshCommand>();
     let (quota_tx, quota_rx) = async_channel::unbounded::<QuotaUpdatePayload>();
@@ -143,6 +144,7 @@ fn main() {
                     initial_config,
                     kettu_proxy,
                     windows_proxy,
+                    install_kind,
                     channels,
                     start_minimized,
                     cx,
@@ -169,30 +171,34 @@ fn spawn_background_worker(
             .expect("failed to create tokio runtime");
 
         runtime.block_on(async move {
-            // 独立的异步更新通道协程：与配额轮询共用同一 Tokio 线程，互不阻塞
-            let initial_update_cfg = initial_config.update.clone();
-            let auto_tx = update_event_tx.clone();
+            // 独立的异步更新通道协程：与配额轮询共用同一 Tokio 线程，下载任务按单活管理（新下载自动中止旧任务）
             tokio::spawn(async move {
-                if should_auto_check_now(&initial_update_cfg, now_update_epoch_secs()) {
-                    tokio::time::sleep(Duration::from_secs(12)).await;
-                    run_update_check(initial_update_cfg, false, &auto_tx).await;
-                }
-            });
-            tokio::spawn(async move {
+                let mut active_download: Option<tokio::task::JoinHandle<()>> = None;
                 while let Ok(command) = update_cmd_rx.recv().await {
                     let tx = update_event_tx.clone();
-                    tokio::spawn(async move {
-                        match command {
-                            UpdateCommand::Check { config, manual } => {
-                                run_update_check(config, manual, &tx).await;
+                    match command {
+                        UpdateCommand::Check {
+                            op_id,
+                            config,
+                            manual,
+                        } => {
+                            tokio::spawn(async move {
+                                run_update_check(op_id, config, manual, &tx).await;
+                            });
+                        }
+                        UpdateCommand::DownloadAndApply {
+                            op_id,
+                            config,
+                            release,
+                            install_kind,
+                            cancel,
+                        } => {
+                            if let Some(prev) = active_download.take() {
+                                prev.abort();
                             }
-                            UpdateCommand::DownloadAndApply {
-                                config,
-                                release,
-                                install_kind,
-                                cancel,
-                            } => {
+                            active_download = Some(tokio::spawn(async move {
                                 download_and_apply_update(
+                                    op_id,
                                     &config,
                                     &release,
                                     install_kind,
@@ -200,9 +206,9 @@ fn spawn_background_worker(
                                     &tx,
                                 )
                                 .await;
-                            }
+                            }));
                         }
-                    });
+                    }
                 }
             });
 
@@ -308,17 +314,19 @@ fn spawn_background_worker(
 }
 
 async fn run_update_check(
+    op_id: u64,
     config: crate::data::model::UpdateConfig,
     manual: bool,
     tx: &async_channel::Sender<UpdateEvent>,
 ) {
-    let _ = tx.send(UpdateEvent::Checking { manual }).await;
+    let _ = tx.send(UpdateEvent::Checking { op_id, manual }).await;
     match check_latest_release(&config).await {
         Ok((release, via_proxy)) => {
             let checked_at = now_update_epoch_secs();
             if is_newer_version(APP_VERSION, &release.version) {
                 let _ = tx
                     .send(UpdateEvent::UpdateAvailable {
+                        op_id,
                         release: Box::new(release),
                         checked_at,
                         via_proxy,
@@ -328,6 +336,7 @@ async fn run_update_check(
             } else {
                 let _ = tx
                     .send(UpdateEvent::UpToDate {
+                        op_id,
                         latest: release.version,
                         checked_at,
                         via_proxy,
@@ -337,7 +346,13 @@ async fn run_update_check(
             }
         }
         Err(message) => {
-            let _ = tx.send(UpdateEvent::CheckFailed { message, manual }).await;
+            let _ = tx
+                .send(UpdateEvent::CheckFailed {
+                    op_id,
+                    message,
+                    manual,
+                })
+                .await;
         }
     }
 }
