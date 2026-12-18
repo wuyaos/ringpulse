@@ -24,6 +24,7 @@ pub enum TrayAction {
     ToggleViewMode,
     ForceRefresh,
     OpenSettings,
+    OpenAbout,
     HideToTray,
     QuitApp,
 }
@@ -46,7 +47,11 @@ pub fn init_system_tray(sender: async_channel::Sender<TrayAction>) {
     for attempt in 0..3 {
         let icon = build_tray_icon(TrayHealthBadge::None);
         match TrayIconBuilder::new()
-            .with_tooltip("ringpulse · Coding Plan 额度监控")
+            .with_tooltip(concat!(
+                "RingPulse v",
+                env!("CARGO_PKG_VERSION"),
+                " · Coding Plan 额度监控"
+            ))
             .with_icon(icon)
             .build()
         {

@@ -138,6 +138,12 @@ impl PanelWindow {
                 let store_clone = self.store.clone();
                 self.settings_view = Some(cx.new(|cx| SettingsView::new(store_clone, window, cx)));
             }
+            let requested_section = self
+                .store
+                .update(cx, |s, _| s.requested_settings_section.take());
+            if let (Some(section), Some(sv)) = (requested_section, self.settings_view.as_ref()) {
+                sv.update(cx, |view, cx| view.select_section(section, cx));
+            }
         } else if let Some(sv) = self.settings_view.take() {
             sv.update(cx, |view, cx| view.flush_pending_text_inputs(cx));
         }

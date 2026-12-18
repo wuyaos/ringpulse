@@ -42,7 +42,7 @@ pub struct ContextMenuSnapshot {
 
 /// 按实际动态菜单行数与分隔线数精确计算窗口逻辑高度，零裁切零留白
 pub fn compute_context_menu_height_px(snapshot: &ContextMenuSnapshot) -> f32 {
-    let mut item_count = 8usize;
+    let mut item_count = 9usize;
     if snapshot.target_account.is_some() {
         item_count += 1;
     }
@@ -156,6 +156,15 @@ fn build_menu_rows(snap: &ContextMenuSnapshot) -> Vec<MenuRow> {
         badge: None,
         danger: false,
         action: TrayAction::OpenSettings,
+    }));
+    rows.push(MenuRow::Item(MenuItemSpec {
+        id: "ctx-about",
+        icon: IconName::Info,
+        label: "关于".into(),
+        checked: false,
+        badge: Some(concat!("v", env!("CARGO_PKG_VERSION"))),
+        danger: false,
+        action: TrayAction::OpenAbout,
     }));
     rows.push(MenuRow::Item(MenuItemSpec {
         id: "ctx-hide-tray",

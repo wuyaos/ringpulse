@@ -409,7 +409,14 @@ pub fn format_account_tooltip(
 
 /// 系统托盘图标摘要 Tooltip
 pub fn format_tray_tooltip(quotas: &[AccountQuota], view_mode: ViewMode) -> String {
-    let mut lines = vec!["ringpulse · Coding Plan 额度监控".to_string()];
+    let mut lines = vec![
+        concat!(
+            "RingPulse v",
+            env!("CARGO_PKG_VERSION"),
+            " · Coding Plan 额度监控"
+        )
+        .to_string(),
+    ];
     let mode_word = match view_mode {
         ViewMode::Remaining => "剩余",
         ViewMode::Used => "已用",

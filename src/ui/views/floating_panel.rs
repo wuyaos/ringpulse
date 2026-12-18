@@ -300,6 +300,13 @@ fn render_header(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
                         .child("ringpulse"),
+                )
+                .child(
+                    div()
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(10.0))
+                        .text_color(theme::text_muted())
+                        .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                 ),
         )
         .child(

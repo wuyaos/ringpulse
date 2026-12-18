@@ -23,6 +23,7 @@ use crate::ui::views::context_menu::{
     ContextMenuSnapshot, is_context_menu_open, open_context_menu_window,
 };
 use crate::ui::views::edge_dock::filter_edge_dock_accounts;
+use crate::ui::views::settings_view::SettingsSection;
 use crate::{AppChannels, QuotaUpdatePayload, RefreshCommand};
 
 const SINGLE_REFRESH_COOLDOWN_MS: u64 = 5_000;
@@ -94,6 +95,7 @@ pub struct AppStore {
     pub panel_mode: PanelMode,
     pub panel_opened_from_edge: bool,
     pub settings_return_target: Option<(PanelMode, bool)>,
+    pub requested_settings_section: Option<SettingsSection>,
     pub edge_user_hidden: bool,
     pub is_edge_retracted: bool,
     pub fullscreen_hidden: bool,
@@ -161,6 +163,7 @@ impl AppStore {
             panel_mode: initial_panel_mode,
             panel_opened_from_edge: false,
             settings_return_target: None,
+            requested_settings_section: None,
             edge_user_hidden: false,
             is_edge_retracted: initial_retracted,
             fullscreen_hidden: false,
@@ -636,6 +639,11 @@ impl AppStore {
         cx.notify();
     }
 
+    pub fn open_about_panel(&mut self, cx: &mut Context<Self>) {
+        self.requested_settings_section = Some(SettingsSection::About);
+        self.open_settings_panel(cx);
+    }
+
     /// 退出设置页时沿来源路径返回（主面板 / 托盘浮层 / 直接收起）
     pub fn return_from_settings(&mut self, cx: &mut Context<Self>) {
         match self.settings_return_target.take() {
@@ -942,6 +950,7 @@ impl AppStore {
             }
             TrayAction::ForceRefresh => self.trigger_force_refresh(cx),
             TrayAction::OpenSettings => self.open_settings_panel(cx),
+            TrayAction::OpenAbout => self.open_about_panel(cx),
             TrayAction::HideToTray => {
                 self.edge_user_hidden = true;
                 self.edge_sync_gen = self.edge_sync_gen.wrapping_add(1);

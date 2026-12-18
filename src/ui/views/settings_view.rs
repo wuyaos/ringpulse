@@ -3,6 +3,7 @@
 //! - 所有账号显示类字段（别名、卡片标题、套餐档位、副标题备注）订阅 `InputEvent` 0ms 原地同步微签栏与主面板，
 //!   凭据与刷新周期字段按字防抖落盘并于回车/失焦自动重刷，后台 60s 轮询绝不打断光标与输入法。
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::base::motion::spring;
@@ -19,13 +20,14 @@ use crate::ui::widgets::provider_logo::render_app_brand_icon;
 
 use super::settings_accounts::render_accounts_section;
 use super::settings_appearance::render_appearance_section;
-use super::settings_panels::render_network_section;
+use super::settings_panels::{render_about_section, render_network_section};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     Accounts,
     Appearance,
     Network,
+    About,
 }
 
 pub struct SettingsView {
@@ -58,6 +60,9 @@ pub struct SettingsView {
     pub(super) sub_mins_input: Entity<InputState>,
     pub(super) cn_mins_input: Entity<InputState>,
     pub(super) global_mins_input: Entity<InputState>,
+    // 关于页缓存的本机目录路径（初始化时解析一次，render 期间零系统调用）
+    pub(super) config_dir: PathBuf,
+    pub(super) exe_dir: Option<PathBuf>,
 }
 
 impl SettingsView {
@@ -179,6 +184,14 @@ impl SettingsView {
             .detach();
         }
 
+        let config_dir = crate::data::config::config_path()
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from));
+
         Self {
             store,
             section: SettingsSection::Accounts,
@@ -206,6 +219,8 @@ impl SettingsView {
             sub_mins_input,
             cn_mins_input,
             global_mins_input,
+            config_dir,
+            exe_dir,
         }
     }
 
@@ -532,6 +547,17 @@ impl SettingsView {
         self.apply_network_interval_inputs(true, false, cx);
     }
 
+    pub(crate) fn select_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        if self.section != section {
+            self.flush_pending_text_inputs(cx);
+            self.clear_delete_confirm();
+            self.section = section;
+            self.toast = None;
+            self.toast_clear_task = None;
+            cx.notify();
+        }
+    }
+
     fn render_nav_rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (material, opacity_pct, motion_mode, return_target) = {
             let s = self.store.read(cx);
@@ -547,6 +573,7 @@ impl SettingsView {
             SettingsSection::Accounts => 0usize,
             SettingsSection::Appearance => 1,
             SettingsSection::Network => 2,
+            SettingsSection::About => 3,
         };
         let target_indicator_top = (active_idx as f32) * 38.0 + 9.0;
         let indicator_top_px = if motion_mode == MotionMode::Off {
@@ -569,6 +596,7 @@ impl SettingsView {
             (SettingsSection::Accounts, IconName::CircleUser, "账户"),
             (SettingsSection::Appearance, IconName::Palette, "外观"),
             (SettingsSection::Network, IconName::Globe, "网络"),
+            (SettingsSection::About, IconName::Info, "关于"),
         ];
 
         div()
@@ -674,19 +702,62 @@ impl SettingsView {
             )
             .child(
                 div()
-                    .pt(px(8.0))
-                    .border_t_1()
-                    .border_color(theme::border_stroke())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
                     .child(
-                        Button::new("settings-back-main")
-                            .ghost()
-                            .w_full()
-                            .icon(IconName::ArrowLeft)
-                            .label(back_label)
+                        div()
+                            .id("settings-nav-version")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(theme::CONTROL_RADIUS_PX))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::subtle_control_bg()))
+                            .flex()
+                            .items_center()
+                            .justify_between()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.flush_pending_text_inputs(cx);
-                                this.store.update(cx, |s, cx| s.return_from_settings(cx));
-                            })),
+                                this.clear_delete_confirm();
+                                this.section = SettingsSection::About;
+                                this.toast = None;
+                                this.toast_clear_task = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::text_muted())
+                                    .child("RingPulse"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .text_color(if self.section == SettingsSection::About {
+                                        theme::accent_blue_text()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(6.0))
+                            .border_t_1()
+                            .border_color(theme::border_stroke())
+                            .child(
+                                Button::new("settings-back-main")
+                                    .ghost()
+                                    .w_full()
+                                    .icon(IconName::ArrowLeft)
+                                    .label(back_label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.flush_pending_text_inputs(cx);
+                                        this.store.update(cx, |s, cx| s.return_from_settings(cx));
+                                    })),
+                            ),
                     ),
             )
     }
@@ -702,11 +773,13 @@ impl Render for SettingsView {
             SettingsSection::Accounts => "账户",
             SettingsSection::Appearance => "外观",
             SettingsSection::Network => "网络",
+            SettingsSection::About => "关于",
         };
         let body = match self.section {
             SettingsSection::Accounts => render_accounts_section(self, window, cx),
             SettingsSection::Appearance => render_appearance_section(self, cx),
             SettingsSection::Network => render_network_section(self, cx),
+            SettingsSection::About => render_about_section(self, cx),
         };
         let status_label = self
             .toast

@@ -381,6 +381,26 @@ pub fn format_launch_at_login_command(exe_path: &std::path::Path) -> String {
     format!("\"{normalized}\" --minimized")
 }
 
+/// 在系统默认浏览器中异步打开外部链接（绝不阻塞渲染线程，且无控制台闪烁）
+pub fn open_external_url(url: &'static str) {
+    std::thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+        }
+    });
+}
+
+/// 在 Windows 文件资源管理器中异步打开指定目录
+pub fn open_folder_in_explorer(dir: std::path::PathBuf) {
+    std::thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+        }
+    });
+}
+
 use std::collections::HashSet;
 
 use crate::data::model::{AccountQuota, QuotaWindow};
