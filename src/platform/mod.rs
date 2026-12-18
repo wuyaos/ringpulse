@@ -41,16 +41,17 @@ impl PhysicalRect {
     }
 }
 
-/// 纯光标归一化 5 区贴边判定（与窗口尺寸彻底解耦，数学上杜绝变形后反向触发振荡）：
-/// - 四边各 `20%` 为自然吸附带，中央 `60% × 60%` 为绝对稳态区（拖经中央绝不横竖乱翻）；
-/// - 四角重叠区带 `3%` 归一化滞回，贴原边上下/左右微调至角落绝不误切邻边。
+/// 纯光标归一化非对称 5 区贴边判定（与窗口尺寸彻底解耦，杜绝变形后反向振荡）：
+/// - 上/下各 `30%`（覆盖「中上 / 中下」自然拖入区，匹配高竖条中段拖起高度），左/右各 `18%`，正中央保持绝对稳态不乱翻；
+/// - 仅当光标仍停留在原贴边带内（四角微调）时才施加 `3%` 角落滞回；一旦拖离原贴边带进入目标边吸附区立即顺滑切换。
 pub fn detect_dock_side_with_hysteresis(
     work: PhysicalRect,
     cur_x: i32,
     cur_y: i32,
     current_side: DockSide,
 ) -> DockSide {
-    const EDGE_ZONE_FRAC: f32 = 0.20;
+    const LEFT_RIGHT_ZONE_FRAC: f32 = 0.18;
+    const TOP_BOTTOM_ZONE_FRAC: f32 = 0.30;
     const CORNER_HYSTERESIS_FRAC: f32 = 0.03;
 
     let w = (work.width.max(1)) as f32;
@@ -68,26 +69,39 @@ pub fn detect_dock_side_with_hysteresis(
             DockSide::Bottom => frac_bottom,
         }
     };
+    let zone_for = |side: DockSide| -> f32 {
+        if side.is_horizontal() {
+            TOP_BOTTOM_ZONE_FRAC
+        } else {
+            LEFT_RIGHT_ZONE_FRAC
+        }
+    };
 
-    let mut nearest = (frac_left, DockSide::Left);
+    // 仅在进入某条目标边吸附带的候选中，按归一化到边距离选取最贴近的一条边
+    let mut best_in_zone: Option<(f32, DockSide)> = None;
     for candidate in [
-        (frac_right, DockSide::Right),
-        (frac_top, DockSide::Top),
-        (frac_bottom, DockSide::Bottom),
+        DockSide::Left,
+        DockSide::Right,
+        DockSide::Top,
+        DockSide::Bottom,
     ] {
-        if candidate.0 < nearest.0 {
-            nearest = candidate;
+        let frac = frac_for(candidate);
+        if frac <= zone_for(candidate) && best_in_zone.is_none_or(|(best_f, _)| frac < best_f) {
+            best_in_zone = Some((frac, candidate));
         }
     }
 
-    let (nearest_frac, nearest_side) = nearest;
-    // 中央 60% × 60% 区域始终保持原横/竖姿态
-    if nearest_frac > EDGE_ZONE_FRAC || nearest_side == current_side {
+    let Some((nearest_frac, nearest_side)) = best_in_zone else {
+        // 正中央稳态区：绝不横竖乱翻
+        return current_side;
+    };
+    if nearest_side == current_side {
         return current_side;
     }
 
     let current_frac = frac_for(current_side);
-    if nearest_frac + CORNER_HYSTERESIS_FRAC < current_frac {
+    let still_in_current_zone = current_frac <= zone_for(current_side);
+    if !still_in_current_zone || nearest_frac + CORNER_HYSTERESIS_FRAC < current_frac {
         nearest_side
     } else {
         current_side

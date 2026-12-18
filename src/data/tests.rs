@@ -856,22 +856,30 @@ fn fluent_curve_and_asymmetric_motion_boundaries() {
         crate::platform::detect_dock_side_with_hysteresis(work, 1890, 35, DockSide::Right),
         DockSide::Right
     );
-    // 2. 拖经屏幕中央 60%×60% 稳态区，绝不横竖乱翻
+    // 2. 拖经正中央稳态区，绝不横竖乱翻
     assert_eq!(
         crate::platform::detect_dock_side_with_hysteresis(work, 960, 520, DockSide::Right),
         DockSide::Right
     );
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(work, 500, 350, DockSide::Right),
+        crate::platform::detect_dock_side_with_hysteresis(work, 500, 460, DockSide::Right),
         DockSide::Right
     );
-    // 3. 进入顶/底/左/右 20% 吸附带即刻自然切换横竖姿态
+    // 3. 左右两边拖到「中上 / 偏右上 / 中下」即刻识别为 Top / Bottom，进入左/右 18% 带即切 Left / Right
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(work, 960, 160, DockSide::Right),
+        crate::platform::detect_dock_side_with_hysteresis(work, 960, 260, DockSide::Right),
         DockSide::Top
     );
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(work, 960, 900, DockSide::Right),
+        crate::platform::detect_dock_side_with_hysteresis(work, 960, 280, DockSide::Left),
+        DockSide::Top
+    );
+    assert_eq!(
+        crate::platform::detect_dock_side_with_hysteresis(work, 1450, 220, DockSide::Right),
+        DockSide::Top
+    );
+    assert_eq!(
+        crate::platform::detect_dock_side_with_hysteresis(work, 960, 780, DockSide::Right),
         DockSide::Bottom
     );
     assert_eq!(
