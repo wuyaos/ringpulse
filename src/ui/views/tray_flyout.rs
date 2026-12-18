@@ -74,17 +74,31 @@ pub fn render_tray_flyout(
         )
     };
     let total_rows = quotas.len();
+    let store_ref = store_entity.read(cx);
+    let cooldown_flags: Vec<bool> = quotas
+        .iter()
+        .map(|q| store_ref.is_account_in_refresh_cooldown(&q.account_id))
+        .collect();
 
     let rows: Vec<AnyElement> = quotas
         .iter()
         .enumerate()
         .map(|(idx, quota)| {
-            let (opacity, offset_y_px) = if motion_mode == MotionMode::Spring {
-                sample_stagger_entrance("flyout-row-enter", generation, idx, total_rows, window, cx)
-            } else {
-                (1.0, 0.0)
-            };
+            let (opacity, offset_y_px) =
+                if matches!(motion_mode, MotionMode::Fluent | MotionMode::Spring) {
+                    sample_stagger_entrance(
+                        "flyout-row-enter",
+                        generation,
+                        idx,
+                        total_rows,
+                        window,
+                        cx,
+                    )
+                } else {
+                    (1.0, 0.0)
+                };
             let is_row_refreshing = refreshing_ids.contains(&quota.account_id);
+            let in_refresh_cooldown = cooldown_flags.get(idx).copied().unwrap_or(false);
             let needs_retry_hint = retry_ids.contains(&quota.account_id);
             let weak_store = store_entity.downgrade();
             let acc_id = quota.account_id.clone();
@@ -100,6 +114,7 @@ pub fn render_tray_flyout(
                     layout_mode: CardLayoutMode::TrayFlyout,
                     highlighted: false,
                     is_refreshing: is_row_refreshing,
+                    in_refresh_cooldown,
                     needs_retry_hint,
                     now_secs,
                     opacity,
@@ -154,6 +169,7 @@ pub fn render_tray_flyout(
     let refresh_btn = render_refresh_button(
         "flyout-refresh",
         refreshing,
+        motion_mode,
         move |_window, cx| {
             let _ = weak_refresh.update(cx, |s, cx| s.trigger_force_refresh(cx));
         },

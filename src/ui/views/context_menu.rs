@@ -57,10 +57,132 @@ pub fn compute_context_menu_height_px(snapshot: &ContextMenuSnapshot) -> f32 {
     MENU_PADDING_TOTAL_PX + rows_h + seps_h + gaps_h + 2.0
 }
 
+#[derive(Clone)]
+struct MenuItemSpec {
+    id: &'static str,
+    icon: IconName,
+    label: SharedString,
+    checked: bool,
+    badge: Option<&'static str>,
+    danger: bool,
+    action: TrayAction,
+}
+
+enum MenuRow {
+    Item(MenuItemSpec),
+    Separator,
+}
+
+fn build_menu_rows(snap: &ContextMenuSnapshot) -> Vec<MenuRow> {
+    let view_badge = match snap.view_mode {
+        ViewMode::Remaining => Some("剩余"),
+        ViewMode::Used => Some("已用"),
+    };
+    let mut rows = Vec::with_capacity(12);
+    if let Some((account_id, alias)) = snap.target_account.clone() {
+        rows.push(MenuRow::Item(MenuItemSpec {
+            id: "ctx-refresh-single",
+            icon: IconName::RefreshCw,
+            label: format!("刷新「{alias}」").into(),
+            checked: false,
+            badge: None,
+            danger: false,
+            action: TrayAction::RefreshSingleAccount(account_id),
+        }));
+    }
+    rows.push(MenuRow::Item(MenuItemSpec {
+        id: "ctx-refresh-all",
+        icon: IconName::RefreshCw,
+        label: "全部刷新".into(),
+        checked: false,
+        badge: None,
+        danger: false,
+        action: TrayAction::ForceRefresh,
+    }));
+    rows.push(MenuRow::Separator);
+    rows.push(MenuRow::Item(MenuItemSpec {
+        id: "ctx-main-panel",
+        icon: IconName::Maximize,
+        label: "主面板".into(),
+        checked: snap.is_main_panel_visible,
+        badge: None,
+        danger: false,
+        action: TrayAction::ShowMainPanel,
+    }));
+    rows.push(MenuRow::Item(MenuItemSpec {
+        id: "ctx-edge-dock",
+        icon: IconName::PanelRight,
+        label: "贴边微签".into(),
+        checked: snap.is_edge_dock_mode,
+        badge: None,
+        danger: false,
+        action: TrayAction::ToggleEdgeDock,
+    }));
+    if snap.is_edge_dock_mode {
+        rows.push(MenuRow::Item(MenuItemSpec {
+            id: "ctx-edge-autohide",
+            icon: IconName::Eye,
+            label: "自动隐藏".into(),
+            checked: snap.edge_auto_hide,
+            badge: None,
+            danger: false,
+            action: TrayAction::ToggleEdgeAutoHide,
+        }));
+    }
+    rows.push(MenuRow::Item(MenuItemSpec {
+        id: "ctx-agy-pool",
+        icon: IconName::Palette,
+        label: "模型池".into(),
+        checked: false,
+        badge: Some(snap.agy_pool_view.label()),
+        danger: false,
+        action: TrayAction::ToggleAgyPoolView,
+    }));
+    rows.push(MenuRow::Item(MenuItemSpec {
+        id: "ctx-view-mode",
+        icon: IconName::ChartPie,
+        label: "配额视图".into(),
+        checked: false,
+        badge: view_badge,
+        danger: false,
+        action: TrayAction::ToggleViewMode,
+    }));
+    rows.push(MenuRow::Separator);
+    rows.push(MenuRow::Item(MenuItemSpec {
+        id: "ctx-settings",
+        icon: IconName::Settings,
+        label: "设置".into(),
+        checked: false,
+        badge: None,
+        danger: false,
+        action: TrayAction::OpenSettings,
+    }));
+    rows.push(MenuRow::Item(MenuItemSpec {
+        id: "ctx-hide-tray",
+        icon: IconName::EyeOff,
+        label: "隐藏至托盘".into(),
+        checked: false,
+        badge: None,
+        danger: false,
+        action: TrayAction::HideToTray,
+    }));
+    rows.push(MenuRow::Item(MenuItemSpec {
+        id: "ctx-quit",
+        icon: IconName::Close,
+        label: "退出".into(),
+        checked: false,
+        badge: None,
+        danger: true,
+        action: TrayAction::QuitApp,
+    }));
+    rows
+}
+
 pub struct ContextMenuView {
     snapshot: ContextMenuSnapshot,
     sender: async_channel::Sender<TrayAction>,
     focus_handle: FocusHandle,
+    highlighted_item_idx: Option<usize>,
     armed_for_blur: bool,
     counted_open: bool,
 }
@@ -118,6 +240,7 @@ impl ContextMenuView {
             snapshot,
             sender,
             focus_handle,
+            highlighted_item_idx: None,
             armed_for_blur: false,
             counted_open: true,
         }
@@ -129,44 +252,51 @@ impl ContextMenuView {
         window.remove_window();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_item(
         &self,
-        id: &'static str,
-        icon: IconName,
-        label: impl Into<SharedString>,
-        checked: bool,
-        badge: Option<&'static str>,
-        danger: bool,
-        action: TrayAction,
+        item_idx: usize,
+        item: MenuItemSpec,
+        highlighted: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let icon_color = if danger {
+        let icon_color = if item.danger {
             theme::status_exhausted_text()
-        } else if checked {
+        } else if item.checked {
             theme::accent_blue()
         } else {
             theme::text_secondary()
         };
-        let label_color = if danger {
+        let label_color = if item.danger {
             theme::status_exhausted_text()
         } else {
             theme::text_primary()
         };
-        let label_text: SharedString = label.into();
+        let action = item.action;
 
         div()
-            .id(id)
+            .id(item.id)
             .w_full()
             .h(px(MENU_ITEM_HEIGHT_PX))
             .px(px(9.0))
             .rounded(px(theme::CONTROL_RADIUS_PX))
             .cursor_pointer()
+            .when(highlighted, |row| row.bg(theme::menu_item_hover()))
             .hover(|style| style.bg(theme::menu_item_hover()))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    if this.highlighted_item_idx != Some(item_idx) {
+                        this.highlighted_item_idx = Some(item_idx);
+                        cx.notify();
+                    }
+                } else if this.highlighted_item_idx == Some(item_idx) {
+                    this.highlighted_item_idx = None;
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(move |this, _, window, _cx| {
                 this.dispatch_and_close(action.clone(), window);
             }))
@@ -177,30 +307,30 @@ impl ContextMenuView {
                     .flex()
                     .items_center()
                     .gap(px(9.0))
-                    .child(Icon::new(icon).xsmall().text_color(icon_color))
+                    .child(Icon::new(item.icon).xsmall().text_color(icon_color))
                     .child(
                         div()
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(px(12.5))
-                            .font_weight(if checked {
+                            .font_weight(if item.checked {
                                 FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
                             })
                             .text_color(label_color)
-                            .child(label_text),
+                            .child(item.label),
                     ),
             )
-            .when(checked, |row| {
+            .when(item.checked, |row| {
                 row.child(
                     Icon::new(IconName::Check)
                         .xsmall()
                         .text_color(theme::accent_blue()),
                 )
             })
-            .when_some(badge, |row, text| {
+            .when_some(item.badge, |row, text| {
                 row.child(
                     div()
                         .flex_shrink_0()
@@ -230,10 +360,34 @@ fn render_separator() -> impl IntoElement {
 impl Render for ContextMenuView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.snapshot.clone();
-        let view_badge = match snap.view_mode {
-            ViewMode::Remaining => Some("剩余"),
-            ViewMode::Used => Some("已用"),
-        };
+        let rows = build_menu_rows(&snap);
+        let actions: Vec<TrayAction> = rows
+            .iter()
+            .filter_map(|row| match row {
+                MenuRow::Item(spec) => Some(spec.action.clone()),
+                MenuRow::Separator => None,
+            })
+            .collect();
+        let item_count = actions.len();
+
+        let mut item_idx = 0usize;
+        let children: Vec<AnyElement> = rows
+            .into_iter()
+            .map(|row| match row {
+                MenuRow::Separator => render_separator().into_any_element(),
+                MenuRow::Item(spec) => {
+                    let current = item_idx;
+                    item_idx += 1;
+                    self.render_item(
+                        current,
+                        spec,
+                        self.highlighted_item_idx == Some(current),
+                        cx,
+                    )
+                    .into_any_element()
+                }
+            })
+            .collect();
 
         div()
             .id("context-menu-root")
@@ -255,118 +409,37 @@ impl Render for ContextMenuView {
             .flex()
             .flex_col()
             .gap(px(MENU_GAP_PX))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, _cx| {
-                if event.keystroke.key == "escape" {
-                    this.mark_closed();
-                    window.remove_window();
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        this.mark_closed();
+                        window.remove_window();
+                    }
+                    "down" if item_count > 0 => {
+                        this.highlighted_item_idx = Some(match this.highlighted_item_idx {
+                            Some(cur) => (cur + 1) % item_count,
+                            None => 0,
+                        });
+                        cx.notify();
+                    }
+                    "up" if item_count > 0 => {
+                        this.highlighted_item_idx = Some(match this.highlighted_item_idx {
+                            Some(0) | None => item_count - 1,
+                            Some(cur) => cur - 1,
+                        });
+                        cx.notify();
+                    }
+                    "enter" | "space" => {
+                        if let Some(idx) = this.highlighted_item_idx
+                            && let Some(action) = actions.get(idx)
+                        {
+                            this.dispatch_and_close(action.clone(), window);
+                        }
+                    }
+                    _ => {}
                 }
             }))
-            .when_some(snap.target_account.clone(), |menu, (account_id, alias)| {
-                menu.child(self.render_item(
-                    "ctx-refresh-single",
-                    IconName::RefreshCw,
-                    format!("刷新「{alias}」"),
-                    false,
-                    None,
-                    false,
-                    TrayAction::RefreshSingleAccount(account_id),
-                    cx,
-                ))
-            })
-            .child(self.render_item(
-                "ctx-refresh-all",
-                IconName::RefreshCw,
-                "全部刷新",
-                false,
-                None,
-                false,
-                TrayAction::ForceRefresh,
-                cx,
-            ))
-            .child(render_separator())
-            .child(self.render_item(
-                "ctx-main-panel",
-                IconName::Maximize,
-                "主面板",
-                snap.is_main_panel_visible,
-                None,
-                false,
-                TrayAction::ShowMainPanel,
-                cx,
-            ))
-            .child(self.render_item(
-                "ctx-edge-dock",
-                IconName::PanelRight,
-                "贴边微签",
-                snap.is_edge_dock_mode,
-                None,
-                false,
-                TrayAction::ToggleEdgeDock,
-                cx,
-            ))
-            .when(snap.is_edge_dock_mode, |menu| {
-                menu.child(self.render_item(
-                    "ctx-edge-autohide",
-                    IconName::Eye,
-                    "自动隐藏",
-                    snap.edge_auto_hide,
-                    None,
-                    false,
-                    TrayAction::ToggleEdgeAutoHide,
-                    cx,
-                ))
-            })
-            .child(self.render_item(
-                "ctx-agy-pool",
-                IconName::Palette,
-                "模型池",
-                false,
-                Some(snap.agy_pool_view.label()),
-                false,
-                TrayAction::ToggleAgyPoolView,
-                cx,
-            ))
-            .child(self.render_item(
-                "ctx-view-mode",
-                IconName::ChartPie,
-                "配额视图",
-                false,
-                view_badge,
-                false,
-                TrayAction::ToggleViewMode,
-                cx,
-            ))
-            .child(render_separator())
-            .child(self.render_item(
-                "ctx-settings",
-                IconName::Settings,
-                "设置",
-                false,
-                None,
-                false,
-                TrayAction::OpenSettings,
-                cx,
-            ))
-            .child(self.render_item(
-                "ctx-hide-tray",
-                IconName::EyeOff,
-                "隐藏至托盘",
-                false,
-                None,
-                false,
-                TrayAction::HideToTray,
-                cx,
-            ))
-            .child(self.render_item(
-                "ctx-quit",
-                IconName::Close,
-                "退出",
-                false,
-                None,
-                true,
-                TrayAction::QuitApp,
-                cx,
-            ))
+            .children(children)
     }
 }
 

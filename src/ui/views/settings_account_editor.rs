@@ -254,7 +254,7 @@ pub(super) fn render_account_detail_body(
                 Button::new(("settings-save-account-btn", idx))
                     .primary()
                     .xsmall()
-                    .label("保存并刷新")
+                    .label("立即测试并刷新")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.flush_selected_account_inputs(true, cx);
                     })),

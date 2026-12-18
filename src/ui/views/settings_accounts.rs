@@ -13,7 +13,7 @@ use gpui_kit::*;
 use crate::data::cache::discover_kettu_accounts;
 use crate::data::config::resolve_account_accent;
 use crate::data::model::{
-    AccountConfig, AccountQuota, PanelMaterial, ProviderKind, resolve_account_identity,
+    AccountConfig, AccountQuota, MotionMode, PanelMaterial, ProviderKind, resolve_account_identity,
 };
 use crate::ui::format::format_synced_freshness;
 use crate::ui::theme;
@@ -34,6 +34,7 @@ pub(super) fn render_accounts_section(
     };
     let material = config.appearance.material;
     let opacity_pct = config.appearance.backdrop_opacity_pct;
+    let motion_mode = config.appearance.motion_mode;
     let filter = view.account_filter;
 
     let mut providers: Vec<ProviderKind> = Vec::new();
@@ -71,6 +72,7 @@ pub(super) fn render_accounts_section(
                 accent_hex,
                 material,
                 opacity_pct,
+                motion_mode,
                 window,
                 cx,
             )
@@ -185,8 +187,11 @@ fn sync_kettu_async(_this: &mut SettingsView, cx: &mut Context<SettingsView>) {
                     cx.notify();
                 }
             });
-            this.toast = Some(format!("✓ 已从 Kettu 同步 {added_count} 个新实例"));
-            cx.notify();
+            if added_count == 0 {
+                this.show_toast("✓ 已是最新，无新增 Kettu 实例", cx);
+            } else {
+                this.show_toast(format!("✓ 已从 Kettu 同步 {added_count} 个新实例"), cx);
+            }
         });
     })
     .detach();
@@ -265,6 +270,7 @@ fn delete_account(
     window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) {
+    this.clear_delete_confirm();
     this.flush_selected_account_inputs(false, cx);
     if del_idx >= this.store.read(cx).config.accounts.len() {
         return;
@@ -290,7 +296,7 @@ fn delete_account(
         }
         _ => {}
     }
-    cx.notify();
+    this.show_toast("✓ 已删除订阅账号", cx);
 }
 
 fn format_account_meta_subtitle(
@@ -348,18 +354,25 @@ fn render_account_expander(
     accent_hex: String,
     material: PanelMaterial,
     opacity_pct: u8,
+    motion_mode: MotionMode,
     window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> impl IntoElement {
     let is_expanded = view.selected_account_idx == Some(idx);
-    let reveal_progress = transition(
-        (ElementId::from(("settings-account-reveal", idx)), "height"),
-        if is_expanded { 1.0_f32 } else { 0.0_f32 },
-        theme::reveal_transition(),
-        window,
-        cx,
-    );
+    let reveal_progress = if motion_mode == MotionMode::Off {
+        if is_expanded { 1.0_f32 } else { 0.0_f32 }
+    } else {
+        transition(
+            (ElementId::from(("settings-account-reveal", idx)), "height"),
+            if is_expanded { 1.0_f32 } else { 0.0_f32 },
+            theme::reveal_transition(motion_mode),
+            window,
+            cx,
+        )
+    };
     let show_body = (is_expanded || reveal_progress > 0.01) && view.last_expanded_idx == Some(idx);
+    let confirming_delete = view.pending_delete_account_id.as_deref() == Some(account.id.as_str());
+    let account_id_for_delete = account.id.clone();
     let (brand_title, badge_tag, _, _) = resolve_account_identity(account);
     let title = match badge_tag {
         Some(tag) => format!("{brand_title} [{tag}]"),
@@ -416,14 +429,27 @@ fn render_account_expander(
                         )
                         .child(
                             div()
-                                .w(px(8.0))
-                                .h(px(8.0))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .bg(dot_color),
-                        )
-                        .child(render_provider_logo(account.provider, 20.0, true))
-                        .child(render_title_subtitle(title, subtitle)),
+                                .id(("settings-account-row-toggle", idx))
+                                .flex_1()
+                                .min_w_0()
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.toggle_account_expand(idx, window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(8.0))
+                                        .h(px(8.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(dot_color),
+                                )
+                                .child(render_provider_logo(account.provider, 20.0, true))
+                                .child(render_title_subtitle(title, subtitle)),
+                        ),
                 )
                 .child(
                     div()
@@ -458,19 +484,34 @@ fn render_account_expander(
                                 .ghost()
                                 .xsmall()
                                 .icon(expand_icon)
+                                .tooltip(if is_expanded {
+                                    "收起编辑"
+                                } else {
+                                    "展开编辑"
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.toggle_account_expand(idx, window, cx);
                                 })),
                         )
-                        .child(
-                            Button::new(("settings-account-delete", idx))
+                        .child(div().ml(px(4.0)).child(if confirming_delete {
+                            Button::new(("settings-account-delete-confirm", idx))
                                 .danger()
                                 .xsmall()
-                                .icon(IconName::Delete)
+                                .label("确认删除")
+                                .tooltip("再次点击将删除此账号（3 秒内有效）")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     delete_account(this, idx, window, cx);
-                                })),
-                        ),
+                                }))
+                        } else {
+                            Button::new(("settings-account-delete", idx))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Delete)
+                                .tooltip("删除订阅（需二次确认）")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.arm_delete_confirm(account_id_for_delete.clone(), cx);
+                                }))
+                        })),
                 ),
         )
         .when(show_body, |card| {

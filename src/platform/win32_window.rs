@@ -32,16 +32,18 @@ mod native {
     use windows::Win32::UI::HiDpi::{
         GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClientRect, GetCursorPos,
-        GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG,
-        ICON_SMALL, IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, SM_CXICON,
-        SM_CXSMICON, SM_SWAPBUTTON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_SETICON, WS_CAPTION,
-        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX,
-        WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
+        GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST,
+        HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR,
+        LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SM_SWAPBUTTON, SW_HIDE, SW_RESTORE, SW_SHOW,
+        SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_SETICON,
+        WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
     };
     use windows::core::{PCSTR, w};
 
@@ -221,6 +223,14 @@ mod native {
             VK_LBUTTON.0 as i32
         };
         unsafe { (GetAsyncKeyState(primary_vk) as u16 & 0x8000) != 0 }
+    }
+
+    pub fn is_escape_key_down() -> bool {
+        unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 }
+    }
+
+    pub fn is_window_foreground(raw: isize) -> bool {
+        unsafe { GetForegroundWindow() == to_hwnd(raw) }
     }
 
     /// 精确按可见客户区（剔除 Win11 隐形 11px DWM 阴影框）判定光标是否停留在微签胶囊内
@@ -608,6 +618,12 @@ mod native {
     pub fn set_tool_window_style(_: isize, _: bool) {}
     pub fn set_click_through_no_activate_style(_: isize) {}
     pub fn is_left_mouse_button_down() -> bool {
+        false
+    }
+    pub fn is_escape_key_down() -> bool {
+        false
+    }
+    pub fn is_window_foreground(_: isize) -> bool {
         false
     }
     pub fn is_cursor_inside_window(_: isize) -> bool {

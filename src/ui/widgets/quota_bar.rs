@@ -53,14 +53,18 @@ pub fn render_quota_bar(
     } else {
         resolve_display_pct(&spec.window, view_mode)
     };
-    let animated_pct = spring(
-        (ElementId::from((id_prefix, element_idx)), "bar-fill"),
-        target_pct,
-        theme::gauge_spring(bar_style.motion_mode),
-        window,
-        cx,
-    )
-    .clamp(0.0, 100.0);
+    let animated_pct = if bar_style.motion_mode == MotionMode::Off {
+        target_pct.clamp(0.0, 100.0)
+    } else {
+        spring(
+            (ElementId::from((id_prefix, element_idx)), "bar-fill"),
+            target_pct,
+            theme::gauge_spring(bar_style.motion_mode),
+            window,
+            cx,
+        )
+        .clamp(0.0, 100.0)
+    };
 
     let bar_color = resolve_bar_color(&spec.window, spec.is_long_window);
     let pct_text = format_pct_label(&spec.window, view_mode);

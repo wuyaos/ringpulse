@@ -210,12 +210,19 @@ pub fn hit_test_slot_at_logical_point(
         if ly > h_metrics.bar_height_px {
             return None;
         }
+        let half_gap = HORIZONTAL_SLOT_GAP_PX * 0.5;
         let mut x = ROOT_BORDER_PX + HORIZONTAL_PAD_X_PX;
         for idx in 0..visible_quotas.len() {
             if idx > 0 {
                 x += HORIZONTAL_SLOT_GAP_PX;
             }
-            if lx >= x && lx <= x + h_metrics.slot_width_px {
+            let left = if idx > 0 { x - half_gap } else { x };
+            let right = if idx + 1 < visible_quotas.len() {
+                x + h_metrics.slot_width_px + half_gap
+            } else {
+                x + h_metrics.slot_width_px
+            };
+            if lx >= left && lx <= right {
                 return Some(idx);
             }
             x += h_metrics.slot_width_px;
@@ -226,13 +233,20 @@ pub fn hit_test_slot_at_logical_point(
         if lx > metrics.width_px {
             return None;
         }
+        let half_gap = VERTICAL_SLOT_GAP_PX * 0.5;
         let mut y = ROOT_BORDER_PX + VERTICAL_PAD_Y_PX;
         for (idx, quota) in visible_quotas.iter().enumerate() {
             if idx > 0 {
                 y += VERTICAL_SLOT_GAP_PX;
             }
             let h = slot_height_for_quota(quota, dock_size, countdown_mode, agy_pool_view);
-            if ly >= y && ly <= y + h {
+            let top = if idx > 0 { y - half_gap } else { y };
+            let bottom = if idx + 1 < visible_quotas.len() {
+                y + h + half_gap
+            } else {
+                y + h
+            };
+            if ly >= top && ly <= bottom {
                 return Some(idx);
             }
             y += h;
@@ -364,6 +378,7 @@ pub fn render_edge_dock(
     let metrics = dock_size.metrics();
     let h_metrics = horizontal_metrics(dock_size, countdown_mode);
     let hovered_idx = edge_win.hovered_slot_idx();
+    let is_dragging = edge_win.is_dragging();
 
     let mut items: Vec<AnyElement> = Vec::with_capacity(visible_quotas.len() + 1);
     for (idx, quota) in visible_quotas.iter().enumerate() {
@@ -399,26 +414,31 @@ pub fn render_edge_dock(
         } else {
             0.0_f32
         };
-        let ring_delta_px = spring(
-            (ElementId::from(("edge-ring-tactile", idx)), "scale"),
-            target_delta_px,
-            theme::tactile_spring(motion_mode),
-            window,
-            cx,
-        );
-        let lift_y_px = spring(
-            (ElementId::from(("edge-ring-tactile", idx)), "lift"),
-            if is_pressed {
-                press_lift
-            } else if is_hovered {
-                hover_lift
-            } else {
-                0.0_f32
-            },
-            theme::tactile_spring(motion_mode),
-            window,
-            cx,
-        );
+        let (ring_delta_px, lift_y_px) = if motion_mode == MotionMode::Off {
+            (0.0_f32, 0.0_f32)
+        } else {
+            let ring_delta = spring(
+                (ElementId::from(("edge-ring-tactile", idx)), "scale"),
+                target_delta_px,
+                theme::tactile_spring(motion_mode),
+                window,
+                cx,
+            );
+            let lift_y = spring(
+                (ElementId::from(("edge-ring-tactile", idx)), "lift"),
+                if is_pressed {
+                    press_lift
+                } else if is_hovered {
+                    hover_lift
+                } else {
+                    0.0_f32
+                },
+                theme::tactile_spring(motion_mode),
+                window,
+                cx,
+            );
+            (ring_delta, lift_y)
+        };
         let alias_color = if is_hovered {
             theme::accent_blue_text()
         } else {
@@ -479,7 +499,8 @@ pub fn render_edge_dock(
                     .h_full()
                     .flex_shrink_0()
                     .px(px(4.0))
-                    .cursor_pointer()
+                    .when(is_dragging, |el| el.cursor_grabbing())
+                    .when(!is_dragging, |el| el.cursor_pointer())
                     .flex()
                     .flex_row()
                     .items_center()
@@ -531,7 +552,7 @@ pub fn render_edge_dock(
         } else {
             let label_max_w = (metrics.width_px - 6.0).max(48.0);
             let slot_h = slot_height_for_quota(quota, dock_size, countdown_mode, agy_pool_view);
-            let ring_box = metrics.ring_size_px + 3.0;
+            let ring_box = metrics.ring_size_px + 5.0;
             let ring = div()
                 .w(px(ring_box))
                 .h(px(ring_box))
@@ -580,7 +601,8 @@ pub fn render_edge_dock(
                     .w_full()
                     .h(px(slot_h))
                     .px(px(2.0))
-                    .cursor_pointer()
+                    .when(is_dragging, |el| el.cursor_grabbing())
+                    .when(!is_dragging, |el| el.cursor_pointer())
                     .flex()
                     .flex_col()
                     .items_center()
@@ -640,7 +662,10 @@ pub fn render_edge_dock(
                 .text_color(theme::text_secondary())
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.on_slot_mouse_down(None, cx)),
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.on_collapsed_pill_click(cx);
+                    }),
                 )
                 .child(format!("+{collapsed_idle_count} 满额"))
                 .into_any_element(),
@@ -707,7 +732,8 @@ pub fn render_edge_dock(
         .bg(theme::edge_dock_surface(material, opacity_pct))
         .border_1()
         .border_color(theme::edge_dock_border(material, opacity_pct))
-        .cursor_grab()
+        .when(is_dragging, |el| el.cursor_grabbing())
+        .when(!is_dragging, |el| el.cursor_grab())
         .flex()
         .when(is_horizontal, |root| root.flex_row().items_center())
         .when(!is_horizontal, |root| {

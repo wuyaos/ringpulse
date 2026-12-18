@@ -19,7 +19,6 @@ const EDGE_TOOLTIP_GAP_PX: f32 = 12.0;
 pub enum PlatformEvent {
     FlyoutDeactivated,
     PanelMainDeactivated,
-    PanelDragEnded,
     GlobalHotkeyPressed,
     WakeExistingInstance,
 }
@@ -122,23 +121,6 @@ pub fn detect_dock_side_with_hysteresis(
     } else {
         current_side
     }
-}
-
-pub fn detect_near_edge(hwnd: isize, threshold_px: f32) -> Option<DockSide> {
-    let client = win32::get_client_screen_rect(hwnd)?;
-    let work = win32::get_work_area(hwnd)?;
-    let threshold = (threshold_px * win32::dpi_scale(hwnd)).round() as i32;
-    let distances = [
-        ((client.x - work.x).abs(), DockSide::Left),
-        ((work.right() - client.right()).abs(), DockSide::Right),
-        ((client.y - work.y).abs(), DockSide::Top),
-        ((work.bottom() - client.bottom()).abs(), DockSide::Bottom),
-    ];
-    distances
-        .into_iter()
-        .filter(|(dist, _)| *dist <= threshold)
-        .min_by_key(|(dist, _)| *dist)
-        .map(|(_, side)| side)
 }
 
 /// 纯几何：计算四边展开态微签栏矩形（含 `4px` 悬浮圆角边距，横竖自适应，严格钳制于 rcWork 内）

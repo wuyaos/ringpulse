@@ -1,7 +1,7 @@
 //! Win32 双独立窗口（`EdgeDockWindow` + `PanelWindow`）与悬浮卡片窗子类化、独立异步几何队列及全局热键模块。
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
 pub use super::edge_autohide::{
@@ -14,7 +14,6 @@ pub use super::{
     PhysicalRect, PlatformEvent, compute_centered_panel_rect, compute_edge_dock_rect,
     compute_edge_retracted_rect, compute_edge_tooltip_rect, compute_panel_beside_edge_rect,
     compute_settings_rect, compute_tray_flyout_rect, detect_dock_side_with_hysteresis,
-    detect_near_edge,
 };
 use crate::data::model::{DEFAULT_BACKDROP_OPACITY_PCT, DockSide, PanelMaterial};
 
@@ -107,10 +106,6 @@ static FLYOUT_GUARD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static FLYOUT_DEACTIVATED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static PANEL_BLUR_WATCH: AtomicBool = AtomicBool::new(false);
 static PANEL_GUARD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
-static DRAG_START_X: AtomicI32 = AtomicI32::new(0);
-static DRAG_START_Y: AtomicI32 = AtomicI32::new(0);
-static DRAG_START_WIDTH: AtomicI32 = AtomicI32::new(0);
-static DRAG_START_HEIGHT: AtomicI32 = AtomicI32::new(0);
 static PLATFORM_SENDER: OnceLock<async_channel::Sender<PlatformEvent>> = OnceLock::new();
 
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -427,11 +422,9 @@ mod subclass {
                         }
                     } else if PANEL_BLUR_WATCH.load(Ordering::SeqCst)
                         && now_ms >= PANEL_GUARD_UNTIL_MS.load(Ordering::SeqCst)
+                        && let Some(sender) = PLATFORM_SENDER.get()
                     {
-                        PANEL_BLUR_WATCH.store(false, Ordering::SeqCst);
-                        if let Some(sender) = PLATFORM_SENDER.get() {
-                            let _ = sender.try_send(PlatformEvent::PanelMainDeactivated);
-                        }
+                        let _ = sender.try_send(PlatformEvent::PanelMainDeactivated);
                     }
                 }
                 unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
@@ -441,12 +434,6 @@ mod subclass {
                 let mat = decode_material(PANEL_MATERIAL_CODE.load(Ordering::SeqCst));
                 let op = PANEL_OPACITY_PCT.load(Ordering::SeqCst);
                 apply_dwm_backdrop(raw_hwnd, mat, op, false, true);
-                if let Some(rect) = get_client_screen_rect(raw_hwnd) {
-                    DRAG_START_X.store(rect.x, Ordering::SeqCst);
-                    DRAG_START_Y.store(rect.y, Ordering::SeqCst);
-                    DRAG_START_WIDTH.store(rect.width, Ordering::SeqCst);
-                    DRAG_START_HEIGHT.store(rect.height, Ordering::SeqCst);
-                }
                 unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
             }
             WM_EXITSIZEMOVE => {
@@ -454,18 +441,6 @@ mod subclass {
                 let mat = decode_material(PANEL_MATERIAL_CODE.load(Ordering::SeqCst));
                 let op = PANEL_OPACITY_PCT.load(Ordering::SeqCst);
                 apply_dwm_backdrop(raw_hwnd, mat, op, false, false);
-                if let Some(rect) = get_client_screen_rect(raw_hwnd) {
-                    let same_size = rect.width == DRAG_START_WIDTH.load(Ordering::SeqCst)
-                        && rect.height == DRAG_START_HEIGHT.load(Ordering::SeqCst);
-                    let moved = (rect.x - DRAG_START_X.load(Ordering::SeqCst)).abs() > 1
-                        || (rect.y - DRAG_START_Y.load(Ordering::SeqCst)).abs() > 1;
-                    if same_size
-                        && moved
-                        && let Some(sender) = PLATFORM_SENDER.get()
-                    {
-                        let _ = sender.try_send(PlatformEvent::PanelDragEnded);
-                    }
-                }
                 result
             }
             WM_HOTKEY => {

@@ -71,7 +71,9 @@ pub fn motion_window_duration_ms(motion_mode: MotionMode, is_retracting: bool) -
     }
 }
 
-/// 按动效预设与进出方向采样曲线（所有贴边收回统一收紧为无过冲临界阻尼 `ζ >= 0.96`）
+/// 按动效预设与进出方向采样曲线：
+/// - 展开/入场：遵循 Fluent 2 Decelerate / Spring 物理回弹；
+/// - 贴边收回：遵循 Fluent 2 Accelerate 加速离场曲线（轻起、利落缩回边缘，消除后半段慢爬拖沓）。
 pub fn eval_motion_curve(progress: f32, motion_mode: MotionMode, is_retracting: bool) -> f32 {
     let t = progress.clamp(0.0, 1.0);
     if t <= 0.0 {
@@ -81,12 +83,12 @@ pub fn eval_motion_curve(progress: f32, motion_mode: MotionMode, is_retracting: 
         return 1.0;
     }
     if is_retracting {
-        let zeta = match motion_mode {
-            MotionMode::Crisp => 0.98,
-            MotionMode::Fluent | MotionMode::Spring => 0.97,
+        let power = match motion_mode {
+            MotionMode::Crisp => 1.8_f32,
+            MotionMode::Fluent | MotionMode::Spring => 2.2_f32,
             MotionMode::Off => unreachable!(),
         };
-        return eval_damped_spring(t, zeta).clamp(0.0, 1.0);
+        return t.powf(power).clamp(0.0, 1.0);
     }
     match motion_mode {
         MotionMode::Fluent => eval_fluent_curve(t),
@@ -393,10 +395,30 @@ mod native {
         let band = (approach_px * scale).round().max(48.0) as i32;
         let work = info.rcWork;
         match side {
-            DockSide::Left => cursor_x <= work.left + band,
-            DockSide::Right => cursor_x >= work.right - band,
-            DockSide::Top => cursor_y <= work.top + band,
-            DockSide::Bottom => cursor_y >= work.bottom - band,
+            DockSide::Left => {
+                cursor_x >= work.left - band
+                    && cursor_x <= work.left + band
+                    && cursor_y >= work.top - band
+                    && cursor_y <= work.bottom + band
+            }
+            DockSide::Right => {
+                cursor_x >= work.right - band
+                    && cursor_x <= work.right + band
+                    && cursor_y >= work.top - band
+                    && cursor_y <= work.bottom + band
+            }
+            DockSide::Top => {
+                cursor_y >= work.top - band
+                    && cursor_y <= work.top + band
+                    && cursor_x >= work.left - band
+                    && cursor_x <= work.right + band
+            }
+            DockSide::Bottom => {
+                cursor_y >= work.bottom - band
+                    && cursor_y <= work.bottom + band
+                    && cursor_x >= work.left - band
+                    && cursor_x <= work.right + band
+            }
         }
     }
 

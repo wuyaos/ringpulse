@@ -35,14 +35,19 @@ pub fn render_provider_filter_pill(
     cx: &mut App,
 ) -> Stateful<Div> {
     let label: SharedString = name.into();
-    let blend = spring(
-        (ElementId::from((id_prefix, idx)), "active"),
-        if active { 1.0_f32 } else { 0.0_f32 },
-        theme::slider_spring(motion_mode),
-        window,
-        cx,
-    )
-    .clamp(0.0, 1.0);
+    let target_blend = if active { 1.0_f32 } else { 0.0_f32 };
+    let blend = if motion_mode == MotionMode::Off {
+        target_blend
+    } else {
+        spring(
+            (ElementId::from((id_prefix, idx)), "active"),
+            target_blend,
+            theme::slider_spring(motion_mode),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0)
+    };
     let fill = if blend > 0.05 {
         theme::accent_blue().opacity(0.06 + blend * 0.16)
     } else {
@@ -252,13 +257,17 @@ pub fn render_view_mode_segment<F: Fn(ViewMode, &mut Window, &mut App) + Clone +
         ViewMode::Remaining => TRACK_PADDING_PX,
         ViewMode::Used => TRACK_PADDING_PX + SEGMENT_WIDTH_PX,
     };
-    let thumb_left_px = spring(
-        (id_namespace, "slider-thumb"),
-        target_offset_px,
-        theme::slider_spring(motion_mode),
-        window,
-        cx,
-    );
+    let thumb_left_px = if motion_mode == MotionMode::Off {
+        target_offset_px
+    } else {
+        spring(
+            (id_namespace, "slider-thumb"),
+            target_offset_px,
+            theme::slider_spring(motion_mode),
+            window,
+            cx,
+        )
+    };
 
     let on_remaining = on_select.clone();
     let on_used = on_select;
@@ -326,16 +335,19 @@ pub fn render_view_mode_segment<F: Fn(ViewMode, &mut Window, &mut App) + Clone +
         )
 }
 
-/// 单卡右上角 `26×26px`（`4px` 圆角）WinUI `SubtleButton` 独立刷新按钮（刷新中图标连续旋转）
+/// 单卡右上角 `26×26px`（`4px` 圆角）WinUI `SubtleButton` 独立刷新按钮（刷新中图标连续旋转，无动效模式下静态蓝标）
+#[allow(clippy::too_many_arguments)]
 pub fn render_card_refresh_button<F: Fn(&mut Window, &mut App) + 'static>(
     id_prefix: &'static str,
     idx: usize,
     refreshing: bool,
+    in_cooldown: bool,
+    motion_mode: MotionMode,
     on_refresh: F,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement + use<F> {
-    let angle_rad = if refreshing {
+    let angle_rad = if refreshing && motion_mode != MotionMode::Off {
         if let Ok(keyframes) =
             Keyframes::try_new([Keyframe::new(0.0, 0.0_f32), Keyframe::new(1.0, TAU)])
         {
@@ -374,6 +386,14 @@ pub fn render_card_refresh_button<F: Fn(&mut Window, &mut App) + 'static>(
             .justify_center()
             .child(icon)
             .into_any_element()
+    } else if in_cooldown {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(0.32)
+            .child(icon)
+            .into_any_element()
     } else {
         div()
             .flex()
@@ -387,6 +407,8 @@ pub fn render_card_refresh_button<F: Fn(&mut Window, &mut App) + 'static>(
 
     let tip_text = if refreshing {
         "正在刷新此订阅..."
+    } else if in_cooldown {
+        "刚刷新过，5 秒冷却中"
     } else {
         "独立刷新此订阅配额"
     };
@@ -413,15 +435,16 @@ pub fn render_card_refresh_button<F: Fn(&mut Window, &mut App) + 'static>(
         .child(icon_holder)
 }
 
-/// 顶栏刷新图标按钮（强制刷新期间按 850ms 无限周期平滑旋转，静止态零动画帧）
+/// 顶栏刷新图标按钮（强制刷新期间按 850ms 无限周期平滑旋转，静止态或无动效模式零动画帧）
 pub fn render_refresh_button<F: Fn(&mut Window, &mut App) + 'static>(
     id_name: &'static str,
     refreshing: bool,
+    motion_mode: MotionMode,
     on_refresh: F,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement + use<F> {
-    let angle_rad = if refreshing {
+    let angle_rad = if refreshing && motion_mode != MotionMode::Off {
         if let Ok(keyframes) =
             Keyframes::try_new([Keyframe::new(0.0, 0.0_f32), Keyframe::new(1.0, TAU)])
         {

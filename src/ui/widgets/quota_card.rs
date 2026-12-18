@@ -35,6 +35,7 @@ pub struct CardRenderParams {
     pub layout_mode: CardLayoutMode,
     pub highlighted: bool,
     pub is_refreshing: bool,
+    pub in_refresh_cooldown: bool,
     pub needs_retry_hint: bool,
     pub now_secs: i64,
     pub opacity: f32,
@@ -58,6 +59,7 @@ pub fn render_quota_card(
         layout_mode,
         highlighted,
         is_refreshing,
+        in_refresh_cooldown,
         needs_retry_hint,
         now_secs,
         opacity,
@@ -211,9 +213,12 @@ pub fn render_quota_card(
                             .child(short_pool_ring_label(pool.pool_name.as_deref(), pool_idx)),
                     )
                 });
+            let bar_base_key = theme::stable_id_hash(&quota.account_id)
+                .wrapping_mul(32)
+                .wrapping_add(pool_idx * 4);
             let bars_el = render_pool_quota_bars(
                 bar_id_prefix,
-                idx * 16 + pool_idx * 4,
+                bar_base_key,
                 pool,
                 view_mode,
                 material,
@@ -249,6 +254,8 @@ pub fn render_quota_card(
                 refresh_prefix,
                 idx,
                 is_refreshing,
+                in_refresh_cooldown,
+                motion_mode,
                 move |window, cx| handler(window, cx),
                 window,
                 cx,
@@ -259,14 +266,21 @@ pub fn render_quota_card(
         None
     };
 
-    let meta_text =
+    let mut meta_text =
         format_account_meta_line_with_state(quota, now_secs, is_refreshing, needs_retry_hint);
+    let popover_inline_err = is_popover && !quota.pools.is_empty() && quota.error.is_some();
+    if popover_inline_err && let Some(err) = quota.error.as_deref() {
+        let short_err: String = err.chars().take(26).collect();
+        meta_text = format!("{meta_text} · 异常: {short_err}");
+    }
     let meta_tooltip = match quota.raw_email.as_deref() {
         Some(full_email) => format!("账号：{full_email}\n{source_tooltip}"),
         None => source_tooltip,
     };
     let meta_color = if is_refreshing {
         theme::accent_blue_text()
+    } else if popover_inline_err {
+        theme::status_warning()
     } else {
         theme::text_muted()
     };

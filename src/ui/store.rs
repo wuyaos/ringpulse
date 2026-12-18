@@ -92,6 +92,7 @@ pub struct AppStore {
     pub highlight_until_ms: u64,
     pub panel_mode: PanelMode,
     pub panel_opened_from_edge: bool,
+    pub settings_return_target: Option<(PanelMode, bool)>,
     pub edge_user_hidden: bool,
     pub is_edge_retracted: bool,
     pub fullscreen_hidden: bool,
@@ -158,6 +159,7 @@ impl AppStore {
             highlight_until_ms: 0,
             panel_mode: initial_panel_mode,
             panel_opened_from_edge: false,
+            settings_return_target: None,
             edge_user_hidden: false,
             is_edge_retracted: initial_retracted,
             fullscreen_hidden: false,
@@ -190,6 +192,13 @@ impl AppStore {
     pub fn is_account_highlighted(&self, account_id: &str) -> bool {
         self.highlighted_account_id.as_deref() == Some(account_id)
             && win32::now_epoch_ms() < self.highlight_until_ms
+    }
+
+    pub fn is_account_in_refresh_cooldown(&self, account_id: &str) -> bool {
+        let now_ms = win32::now_epoch_ms();
+        self.single_refresh_cooldown_ms
+            .get(account_id)
+            .is_some_and(|&last_ms| now_ms.saturating_sub(last_ms) < SINGLE_REFRESH_COOLDOWN_MS)
     }
 
     pub fn resolve_next_refresh_in_secs(&self) -> u64 {
@@ -566,9 +575,23 @@ impl AppStore {
     pub fn hide_panel(&mut self, cx: &mut Context<Self>) {
         self.panel_mode = PanelMode::Hidden;
         self.panel_opened_from_edge = false;
+        self.settings_return_target = None;
         self.highlighted_account_id = None;
         self.focused_edge_account_id = None;
         self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
+        self.sync_clock_ticker(cx);
+        cx.notify();
+    }
+
+    pub fn open_tray_flyout(&mut self, cx: &mut Context<Self>) {
+        self.hide_edge_tooltip(cx);
+        self.panel_mode = PanelMode::TrayFlyout;
+        self.panel_opened_from_edge = false;
+        self.focused_edge_account_id = None;
+        self.set_highlighted_account(None, cx);
+        self.entrance_generation = self.entrance_generation.wrapping_add(1);
+        self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
+        self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
         self.sync_clock_ticker(cx);
         cx.notify();
     }
@@ -588,6 +611,13 @@ impl AppStore {
 
     pub fn open_settings_panel(&mut self, cx: &mut Context<Self>) {
         self.hide_edge_tooltip(cx);
+        if self.panel_mode != PanelMode::Settings {
+            self.settings_return_target = match self.panel_mode {
+                PanelMode::Main => Some((PanelMode::Main, self.panel_opened_from_edge)),
+                PanelMode::TrayFlyout => Some((PanelMode::TrayFlyout, false)),
+                PanelMode::Hidden | PanelMode::Settings => None,
+            };
+        }
         self.panel_mode = PanelMode::Settings;
         self.panel_opened_from_edge = false;
         self.focused_edge_account_id = None;
@@ -596,6 +626,15 @@ impl AppStore {
         self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
         self.sync_clock_ticker(cx);
         cx.notify();
+    }
+
+    /// 退出设置页时沿来源路径返回（主面板 / 托盘浮层 / 直接收起）
+    pub fn return_from_settings(&mut self, cx: &mut Context<Self>) {
+        match self.settings_return_target.take() {
+            Some((PanelMode::Main, from_edge)) => self.open_main_panel(from_edge, cx),
+            Some((PanelMode::TrayFlyout, _)) => self.open_tray_flyout(cx),
+            _ => self.hide_panel(cx),
+        }
     }
 
     /// 右键快捷菜单支持在已打开态于新位置立即重定位，并可选绑定贴边右键命中的单账号
@@ -842,16 +881,7 @@ impl AppStore {
                 if self.panel_mode == PanelMode::TrayFlyout {
                     self.hide_panel(cx);
                 } else {
-                    self.hide_edge_tooltip(cx);
-                    self.panel_mode = PanelMode::TrayFlyout;
-                    self.panel_opened_from_edge = false;
-                    self.focused_edge_account_id = None;
-                    self.set_highlighted_account(None, cx);
-                    self.entrance_generation = self.entrance_generation.wrapping_add(1);
-                    self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
-                    self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
-                    self.sync_clock_ticker(cx);
-                    cx.notify();
+                    self.open_tray_flyout(cx);
                 }
             }
             TrayAction::OpenContextMenu { x, y } => self.open_context_menu_at(x, y, None, cx),
@@ -863,7 +893,13 @@ impl AppStore {
                     app.agy_pool_view = app.agy_pool_view.toggle();
                 });
             }
-            TrayAction::ShowMainPanel => self.open_main_panel(false, cx),
+            TrayAction::ShowMainPanel => {
+                if self.panel_mode == PanelMode::Main {
+                    self.hide_panel(cx);
+                } else {
+                    self.open_main_panel(false, cx);
+                }
+            }
             TrayAction::ToggleEdgeDock => {
                 let next_is_edge = !(self.config.appearance.window_mode == WindowMode::EdgeDock
                     && !self.edge_user_hidden);
@@ -916,34 +952,20 @@ impl AppStore {
             }
             PlatformEvent::PanelMainDeactivated
                 if self.panel_mode == PanelMode::Main
-                    && self.panel_opened_from_edge
                     && self.config.appearance.panel_auto_collapse_on_blur
                     && !is_context_menu_open() =>
             {
                 self.hide_panel(cx);
             }
-            PlatformEvent::PanelDragEnded if self.panel_mode == PanelMode::Main => {
-                if let Some(hwnd) = win32::panel_hwnd()
-                    && let Some(side) = win32::detect_near_edge(hwnd, 18.0)
-                {
-                    let rect = win32::get_client_screen_rect(hwnd);
-                    self.edge_user_hidden = false;
-                    self.mutate_appearance(cx, |app| {
-                        app.window_mode = WindowMode::EdgeDock;
-                        app.dock_side = side;
-                        if side.is_horizontal() {
-                            app.dock_x = rect.map(|r| r.x);
-                        } else {
-                            app.dock_y = rect.map(|r| r.y);
-                        }
-                    });
-                    self.hide_panel(cx);
-                }
-            }
-            // Alt+Q 切换独立主面板显隐（绝不弹托盘浮层）
+            // Alt+Q：已在前台则收起，被其他窗口遮挡时先置前激活，隐藏态则打开主面板
             PlatformEvent::GlobalHotkeyPressed => {
                 if self.panel_mode == PanelMode::Main {
-                    self.hide_panel(cx);
+                    if win32::panel_hwnd().is_some_and(win32::is_window_foreground) {
+                        self.hide_panel(cx);
+                    } else {
+                        self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
+                        cx.notify();
+                    }
                 } else {
                     self.open_main_panel(self.edge_should_be_visible(), cx);
                 }

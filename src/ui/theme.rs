@@ -28,13 +28,27 @@ pub const ENTRANCE_DURATION_MS: u64 = 180;
 pub const STAGGER_INTERVAL_MS: u64 = 22;
 pub const REVEAL_DURATION_MS: u64 = 200;
 pub const SPINNER_CYCLE_MS: u64 = 850;
-pub const POPOVER_GLIDE_DURATION_MS: u64 = 135;
 
 pub const FONT_SANS: &str = "Segoe UI Variable Text";
 pub const FONT_MONO: &str = "Cascadia Mono";
 
-pub fn reveal_transition() -> Transition {
-    Transition::new(Duration::from_millis(REVEAL_DURATION_MS))
+/// FNV-1a 确定性字符串哈希，为账号圆环/进度条弹簧绑定稳定身份键（筛选或重排不串味）
+pub fn stable_id_hash(key: &str) -> usize {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in key.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash as usize
+}
+
+pub fn reveal_transition(motion_mode: MotionMode) -> Transition {
+    let ms = match motion_mode {
+        MotionMode::Off => 0,
+        MotionMode::Crisp => 110,
+        MotionMode::Fluent | MotionMode::Spring => REVEAL_DURATION_MS,
+    };
+    Transition::new(Duration::from_millis(ms))
 }
 
 /// 分段胶囊滑块、导航条与筛选胶囊弹簧（按四档 MotionMode 动态匹配阻尼与时长）

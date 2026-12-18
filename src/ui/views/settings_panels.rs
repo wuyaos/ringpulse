@@ -130,15 +130,6 @@ pub(super) fn render_network_section(
                                 None => "未检测到 Kettu 代理，将使用系统环境变量".to_string(),
                             }),
                     ),
-            )
-            .child(
-                Button::new("settings-apply-intervals")
-                    .ghost()
-                    .xsmall()
-                    .label("应用间隔")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.apply_network_interval_inputs(true, true, cx);
-                    })),
             );
 
     let poll_chips = div().flex().gap(px(4.0)).children(
@@ -190,8 +181,7 @@ pub(super) fn render_network_section(
                                 .label("测试通知")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     crate::platform::system_integration::send_test_notification();
-                                    this.toast = Some("✓ 已发送测试通知".to_string());
-                                    cx.notify();
+                                    this.show_toast("✓ 已发送测试通知", cx);
                                 })),
                         )
                         .child(

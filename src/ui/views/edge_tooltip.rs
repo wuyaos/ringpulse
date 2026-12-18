@@ -17,6 +17,15 @@ use crate::ui::widgets::quota_card::{CardLayoutMode, CardRenderParams, render_qu
 
 static TOOLTIP_GLIDE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn tooltip_glide_duration_ms(motion_mode: MotionMode) -> f32 {
+    match motion_mode {
+        MotionMode::Fluent => 135.0,
+        MotionMode::Spring => 175.0,
+        MotionMode::Crisp => 80.0,
+        MotionMode::Off => 0.0,
+    }
+}
+
 pub struct EdgeTooltipPopup {
     store: Entity<AppStore>,
     last_material_gen: u64,
@@ -140,15 +149,8 @@ impl EdgeTooltipPopup {
                 if need_backdrop_update {
                     win32::set_click_through_no_activate_style(tip_hwnd);
                     win32::set_always_on_top(tip_hwnd, true);
-                    // 若即将执行首次滑入动效，直接一次切入 BlurBehind 避免入场前反复切换 DWM 材质闪帧
-                    let enter_with_blur = animate && !was_already_visible;
-                    win32::apply_dwm_backdrop(
-                        tip_hwnd,
-                        material,
-                        opacity_pct,
-                        false,
-                        enter_with_blur,
-                    );
+                    // 首次仅 8px 轻柔滑出保持最终材质，避免结束后切回 Acrylic 产生亮度跳变
+                    win32::apply_dwm_backdrop(tip_hwnd, material, opacity_pct, false, false);
                 }
                 if let Some(target) = win32::compute_edge_tooltip_rect(
                     edge_hwnd,
@@ -181,7 +183,7 @@ impl EdgeTooltipPopup {
                         win32::apply_dwm_backdrop(tip_hwnd, material, opacity_pct, false, true);
                         win32::show_window_no_activate(tip_hwnd);
                         let started = Instant::now();
-                        let total_ms = theme::POPOVER_GLIDE_DURATION_MS as f32;
+                        let total_ms = tooltip_glide_duration_ms(motion_mode);
                         let mut last_pos = (cur.x, cur.y);
                         loop {
                             if TOOLTIP_GLIDE_SEQ.load(Ordering::SeqCst) != seq {
@@ -237,7 +239,7 @@ impl EdgeTooltipPopup {
                         }
                         win32::show_window_no_activate(tip_hwnd);
                         let started = Instant::now();
-                        let total_ms = theme::POPOVER_GLIDE_DURATION_MS as f32;
+                        let total_ms = tooltip_glide_duration_ms(motion_mode);
                         let mut last_pos = (start.x, start.y);
                         loop {
                             if TOOLTIP_GLIDE_SEQ.load(Ordering::SeqCst) != seq {
@@ -260,15 +262,6 @@ impl EdgeTooltipPopup {
                                 break;
                             }
                             bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
-                        }
-                        if TOOLTIP_GLIDE_SEQ.load(Ordering::SeqCst) == seq {
-                            win32::apply_dwm_backdrop(
-                                tip_hwnd,
-                                material,
-                                opacity_pct,
-                                false,
-                                false,
-                            );
                         }
                     } else {
                         win32::set_client_screen_rect(tip_hwnd, target);
@@ -376,6 +369,7 @@ impl Render for EdgeTooltipPopup {
                 layout_mode: CardLayoutMode::EdgePopover,
                 highlighted: false,
                 is_refreshing,
+                in_refresh_cooldown: false,
                 needs_retry_hint,
                 now_secs,
                 opacity: 1.0,

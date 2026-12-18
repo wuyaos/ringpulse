@@ -1293,3 +1293,97 @@ fn audit_regressions_parsers_cooldown_clock_rollback_and_reset_toast_unlock() {
         "stale reset key should clear once window drops below 80% remaining"
     );
 }
+
+#[test]
+fn ux_motion_invariants_retract_accelerate_gap_continuity_and_stable_keys() {
+    use crate::platform::edge_autohide::eval_motion_curve;
+    use crate::ui::theme::stable_id_hash;
+    use crate::ui::views::edge_dock::{
+        compute_slot_center_point_logical_px, hit_test_slot_at_logical_point,
+    };
+
+    // 1. 贴边收回曲线遵循 Fluent 2 Accelerate（前半段蓄力 < 0.35，单调递增且零过冲）
+    for mode in [MotionMode::Fluent, MotionMode::Spring, MotionMode::Crisp] {
+        let mid = eval_motion_curve(0.5, mode, true);
+        assert!(
+            mid < 0.35,
+            "retract midpoint for {mode:?} should accelerate (< 0.35), got {mid}"
+        );
+        let mut prev = 0.0_f32;
+        for step in 1..=10 {
+            let v = eval_motion_curve(step as f32 / 10.0, mode, true);
+            assert!(
+                v >= prev && v <= 1.0,
+                "retract curve must be monotonic [0,1]"
+            );
+            prev = v;
+        }
+        assert!((prev - 1.0).abs() < 1e-4);
+    }
+    // 展开入场保持 Decelerate（中点 > 0.70）
+    assert!(eval_motion_curve(0.5, MotionMode::Fluent, false) > 0.70);
+
+    // 2. 贴边微签槽间 4px 缝隙连续命中（横竖两向均无 None 闪烁空洞，两端外侧仍返回 None）
+    let mut q1 = sample_quota(vec![QuotaPool {
+        pool_name: None,
+        short_window: Some(make_window("5h", 20.0, Some(9_000))),
+        long_window: Some(make_window("7d", 10.0, Some(90_000))),
+    }]);
+    q1.account_id = "acc-a".into();
+    let mut q2 = q1.clone();
+    q2.account_id = "acc-b".into();
+    let visible = vec![&q1, &q2];
+
+    for side in [DockSide::Right, DockSide::Bottom] {
+        let c0 = compute_slot_center_point_logical_px(
+            &visible,
+            0,
+            side,
+            EdgeDockSize::Standard,
+            EdgeCountdownMode::DualStacked,
+            AgyPoolView::Claude,
+        );
+        let c1 = compute_slot_center_point_logical_px(
+            &visible,
+            1,
+            side,
+            EdgeDockSize::Standard,
+            EdgeCountdownMode::DualStacked,
+            AgyPoolView::Claude,
+        );
+        // 两槽中点正落于 4px 缝隙中心，必须连续命中 0 或 1 而不是 None
+        let mid_x = (c0.0 + c1.0) * 0.5;
+        let mid_y = (c0.1 + c1.1) * 0.5;
+        let hit_mid = hit_test_slot_at_logical_point(
+            &visible,
+            mid_x,
+            mid_y,
+            side,
+            EdgeDockSize::Standard,
+            EdgeCountdownMode::DualStacked,
+            AgyPoolView::Claude,
+        );
+        assert!(
+            matches!(hit_mid, Some(0 | 1)),
+            "inter-slot gap on {side:?} must not drop to None, got {hit_mid:?}"
+        );
+        // 首槽外侧边缘仍应返回 None
+        let hit_outside = hit_test_slot_at_logical_point(
+            &visible,
+            0.5,
+            0.5,
+            side,
+            EdgeDockSize::Standard,
+            EdgeCountdownMode::DualStacked,
+            AgyPoolView::Claude,
+        );
+        assert_eq!(hit_outside, None);
+    }
+
+    // 3. 账号动画身份哈希稳定且不碰撞
+    assert_eq!(
+        stable_id_hash("codex-primary"),
+        stable_id_hash("codex-primary")
+    );
+    assert_ne!(stable_id_hash("codex-primary"), stable_id_hash("agy-2077"));
+}

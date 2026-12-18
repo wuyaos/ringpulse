@@ -3,6 +3,8 @@
 //! - 所有账号显示类字段（别名、卡片标题、套餐档位、副标题备注）订阅 `InputEvent` 0ms 原地同步微签栏与主面板，
 //!   凭据与刷新周期字段按字防抖落盘并于回车/失焦自动重刷，后台 60s 轮询绝不打断光标与输入法。
 
+use std::time::Duration;
+
 use gpui_kit::base::motion::spring;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -10,8 +12,8 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::*;
 
-use crate::data::model::ProviderKind;
-use crate::ui::store::AppStore;
+use crate::data::model::{MotionMode, ProviderKind};
+use crate::ui::store::{AppStore, PanelMode};
 use crate::ui::theme;
 use crate::ui::widgets::provider_logo::render_app_brand_icon;
 
@@ -33,10 +35,13 @@ pub struct SettingsView {
     pub(super) selected_account_idx: Option<usize>,
     pub(super) selected_account_id: Option<String>,
     pub(super) last_expanded_idx: Option<usize>,
+    pub(super) pending_delete_account_id: Option<String>,
+    delete_confirm_task: Option<Task<()>>,
     pub(super) loading_inputs_guard: bool,
     pub(super) connection_inputs_dirty: bool,
     pub(super) network_inputs_dirty: bool,
     pub(super) toast: Option<String>,
+    toast_clear_task: Option<Task<()>>,
     pub(super) opacity_slider: Entity<SliderState>,
     // 显示与身份信息（0ms 原地同步 quotas 元数据）
     pub(super) alias_input: Entity<InputState>,
@@ -159,13 +164,18 @@ impl SettingsView {
         }
 
         for net_input in [&sub_mins_input, &cn_mins_input, &global_mins_input] {
-            cx.subscribe(net_input, |this, _, event: &InputEvent, cx| match event {
-                InputEvent::Change => this.apply_network_interval_inputs(false, false, cx),
-                InputEvent::PressEnter { .. } | InputEvent::Blur => {
-                    this.apply_network_interval_inputs(true, false, cx)
-                }
-                InputEvent::Focus => {}
-            })
+            cx.subscribe_in(
+                net_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => this.apply_network_interval_inputs(false, false, cx),
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        this.apply_network_interval_inputs(true, false, cx);
+                        this.normalize_network_interval_inputs(window, cx);
+                    }
+                    InputEvent::Focus => {}
+                },
+            )
             .detach();
         }
 
@@ -176,10 +186,13 @@ impl SettingsView {
             selected_account_idx: None,
             selected_account_id: None,
             last_expanded_idx: None,
+            pending_delete_account_id: None,
+            delete_confirm_task: None,
             loading_inputs_guard: false,
             connection_inputs_dirty: false,
             network_inputs_dirty: false,
             toast: None,
+            toast_clear_task: None,
             opacity_slider,
             alias_input,
             custom_title_input,
@@ -193,6 +206,82 @@ impl SettingsView {
             sub_mins_input,
             cn_mins_input,
             global_mins_input,
+        }
+    }
+
+    pub(super) fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast = Some(msg.into());
+        cx.notify();
+        self.toast_clear_task = Some(cx.spawn(async move |weak_view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2_600))
+                .await;
+            let _ = weak_view.update(cx, |this, cx| {
+                this.toast = None;
+                this.toast_clear_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn arm_delete_confirm(&mut self, account_id: String, cx: &mut Context<Self>) {
+        self.pending_delete_account_id = Some(account_id.clone());
+        cx.notify();
+        self.delete_confirm_task = Some(cx.spawn(async move |weak_view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(3_000))
+                .await;
+            let _ = weak_view.update(cx, |this, cx| {
+                if this.pending_delete_account_id.as_deref() == Some(account_id.as_str()) {
+                    this.pending_delete_account_id = None;
+                    this.delete_confirm_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn clear_delete_confirm(&mut self) {
+        self.pending_delete_account_id = None;
+        self.delete_confirm_task = None;
+    }
+
+    /// 分层 Esc 处理：先取消待确认删除，再折叠展开的账号抽屉，最后才允许外部关闭整个设置窗
+    pub fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pending_delete_account_id.is_some() {
+            self.clear_delete_confirm();
+            cx.notify();
+            return true;
+        }
+        if self.selected_account_idx.is_some() {
+            self.flush_selected_account_inputs(false, cx);
+            self.selected_account_idx = None;
+            self.selected_account_id = None;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn normalize_network_interval_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (sub_mins, cn_mins, global_mins) = {
+            let defaults = &self.store.read(cx).config.defaults;
+            (
+                (defaults.overseas_subscription.cache_ttl_secs / 60).max(1),
+                (defaults.cn_api_plan.refresh_interval_secs / 60).max(1),
+                (defaults.global_api_plan.refresh_interval_secs / 60).max(1),
+            )
+        };
+        for (input, valid_mins) in [
+            (&self.sub_mins_input, sub_mins),
+            (&self.cn_mins_input, cn_mins),
+            (&self.global_mins_input, global_mins),
+        ] {
+            let expected = valid_mins.to_string();
+            let cur = input.read(cx).value().to_string();
+            if cur.trim() != expected {
+                input.update(cx, |state, cx| state.set_value(expected, window, cx));
+            }
         }
     }
 
@@ -363,8 +452,7 @@ impl SettingsView {
             self.store.update(cx, |s, cx| s.trigger_account_refresh(cx));
         }
         if show_toast {
-            self.toast = Some("✓ 账号配置已保存并同步配额".to_string());
-            cx.notify();
+            self.show_toast("✓ 账号配置已保存并触发刷新", cx);
         }
     }
 
@@ -435,8 +523,7 @@ impl SettingsView {
             self.store.update(cx, |s, _| s.request_refresh(false));
         }
         if show_toast {
-            self.toast = Some("✓ 刷新间隔已即时生效".to_string());
-            cx.notify();
+            self.show_toast("✓ 刷新间隔已即时生效", cx);
         }
     }
 
@@ -446,22 +533,38 @@ impl SettingsView {
     }
 
     fn render_nav_rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (material, opacity_pct, motion_mode) = {
-            let app = &self.store.read(cx).config.appearance;
-            (app.material, app.backdrop_opacity_pct, app.motion_mode)
+        let (material, opacity_pct, motion_mode, return_target) = {
+            let s = self.store.read(cx);
+            let app = &s.config.appearance;
+            (
+                app.material,
+                app.backdrop_opacity_pct,
+                app.motion_mode,
+                s.settings_return_target,
+            )
         };
         let active_idx = match self.section {
             SettingsSection::Accounts => 0usize,
             SettingsSection::Appearance => 1,
             SettingsSection::Network => 2,
         };
-        let indicator_top_px = spring(
-            ("settings-nav-indicator", "top"),
-            (active_idx as f32) * 38.0 + 9.0,
-            theme::slider_spring(motion_mode),
-            window,
-            cx,
-        );
+        let target_indicator_top = (active_idx as f32) * 38.0 + 9.0;
+        let indicator_top_px = if motion_mode == MotionMode::Off {
+            target_indicator_top
+        } else {
+            spring(
+                ("settings-nav-indicator", "top"),
+                target_indicator_top,
+                theme::slider_spring(motion_mode),
+                window,
+                cx,
+            )
+        };
+        let back_label = match return_target {
+            Some((PanelMode::Main, _)) => "返回主面板",
+            Some((PanelMode::TrayFlyout, _)) => "返回浮层",
+            _ => "完成",
+        };
         let nav_items = [
             (SettingsSection::Accounts, IconName::CircleUser, "账户"),
             (SettingsSection::Appearance, IconName::Palette, "外观"),
@@ -547,8 +650,10 @@ impl SettingsView {
                                         .gap(px(8.0))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.flush_pending_text_inputs(cx);
+                                            this.clear_delete_confirm();
                                             this.section = section;
                                             this.toast = None;
+                                            this.toast_clear_task = None;
                                             cx.notify();
                                         }))
                                         .child(Icon::new(icon).xsmall().text_color(icon_color))
@@ -577,10 +682,10 @@ impl SettingsView {
                             .ghost()
                             .w_full()
                             .icon(IconName::ArrowLeft)
-                            .label("返回主面板")
+                            .label(back_label)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.flush_pending_text_inputs(cx);
-                                this.store.update(cx, |s, cx| s.open_main_panel(false, cx));
+                                this.store.update(cx, |s, cx| s.return_from_settings(cx));
                             })),
                     ),
             )

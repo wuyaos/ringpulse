@@ -3,9 +3,12 @@
 //! - 关闭本面板（`×`）仅隐藏 `PanelWindow`，屏幕边常驻的 `EdgeDockWindow` 保持不变。
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{IconName, Sizable};
+use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+
+const PIN_ACTIVE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>"#;
+const PIN_OFF_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M15 9.34V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89"/><path d="m2 2 20 20"/><path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11"/></svg>"#;
 
 use crate::data::model::{AccountQuota, MotionMode, PanelMaterial, ProviderKind, WindowMode};
 use crate::ui::format::format_status_bar;
@@ -21,6 +24,7 @@ use crate::ui::widgets::quota_card::{CardLayoutMode, CardRenderParams, render_qu
 
 pub fn render_floating_panel(
     store_entity: &Entity<AppStore>,
+    cards_scroll: &ScrollHandle,
     window: &mut Window,
     cx: &mut Context<PanelWindow>,
 ) -> impl IntoElement {
@@ -77,24 +81,31 @@ pub fn render_floating_panel(
         .collect();
 
     let total_visible = filtered.len();
+    let store_ref = store_entity.read(cx);
+    let cooldown_flags: Vec<bool> = filtered
+        .iter()
+        .map(|q| store_ref.is_account_in_refresh_cooldown(&q.account_id))
+        .collect();
     let cards: Vec<AnyElement> = filtered
         .iter()
         .enumerate()
         .map(|(idx, quota)| {
-            let (opacity, offset_y_px) = if motion_mode == MotionMode::Spring {
-                sample_stagger_entrance(
-                    "floating-card-enter",
-                    generation,
-                    idx,
-                    total_visible,
-                    window,
-                    cx,
-                )
-            } else {
-                (1.0, 0.0)
-            };
+            let (opacity, offset_y_px) =
+                if matches!(motion_mode, MotionMode::Fluent | MotionMode::Spring) {
+                    sample_stagger_entrance(
+                        "floating-card-enter",
+                        generation,
+                        idx,
+                        total_visible,
+                        window,
+                        cx,
+                    )
+                } else {
+                    (1.0, 0.0)
+                };
             let is_highlighted = highlighted_id.as_deref() == Some(quota.account_id.as_str());
             let is_card_refreshing = refreshing_ids.contains(&quota.account_id);
+            let in_refresh_cooldown = cooldown_flags.get(idx).copied().unwrap_or(false);
             let needs_retry_hint = retry_ids.contains(&quota.account_id);
             let weak_store = store_entity.downgrade();
             let acc_id = quota.account_id.clone();
@@ -110,6 +121,7 @@ pub fn render_floating_panel(
                     layout_mode: CardLayoutMode::PanelList,
                     highlighted: is_highlighted,
                     is_refreshing: is_card_refreshing,
+                    in_refresh_cooldown,
                     needs_retry_hint,
                     now_secs,
                     opacity,
@@ -160,11 +172,26 @@ pub fn render_floating_panel(
 
     let viewport_width: f32 = window.viewport_size().width.into();
     let use_two_cols = viewport_width >= 760.0 && cards.len() >= 2;
-    let cards_body: AnyElement = if cards.is_empty() {
-        render_empty_state(refreshing).into_any_element()
+    let cards_scroll_container: AnyElement = if cards.is_empty() {
+        div()
+            .id("floating-cards-scroll")
+            .flex_1()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(cards_scroll)
+            .px(px(12.0))
+            .py(px(8.0))
+            .child(render_empty_state(refreshing))
+            .into_any_element()
     } else if use_two_cols {
         div()
+            .id("floating-cards-scroll")
+            .flex_1()
             .w_full()
+            .overflow_y_scroll()
+            .track_scroll(cards_scroll)
+            .px(px(12.0))
+            .py(px(8.0))
             .grid()
             .grid_cols(2)
             .gap(px(10.0))
@@ -172,7 +199,13 @@ pub fn render_floating_panel(
             .into_any_element()
     } else {
         div()
+            .id("floating-cards-scroll")
+            .flex_1()
             .w_full()
+            .overflow_y_scroll()
+            .track_scroll(cards_scroll)
+            .px(px(12.0))
+            .py(px(8.0))
             .flex()
             .flex_col()
             .gap(px(9.0))
@@ -193,16 +226,7 @@ pub fn render_floating_panel(
         .border_color(theme::edge_dock_border(material, opacity_pct))
         .child(header)
         .child(filter_bar)
-        .child(
-            div()
-                .id("floating-cards-scroll")
-                .flex_1()
-                .w_full()
-                .overflow_y_scroll()
-                .px(px(12.0))
-                .py(px(8.0))
-                .child(cards_body),
-        )
+        .child(cards_scroll_container)
         .child(render_status_footer(
             material,
             opacity_pct,
@@ -243,6 +267,7 @@ fn render_header(
     let refresh_btn = render_refresh_button(
         "floating-refresh",
         refreshing,
+        motion_mode,
         move |_window, cx| {
             let _ = weak_refresh.update(cx, |s, cx| s.trigger_force_refresh(cx));
         },
@@ -315,9 +340,11 @@ fn render_header(
                         .ghost()
                         .xsmall()
                         .icon(if always_on_top {
-                            IconName::StarFill
+                            Icon::default()
+                                .data(PIN_ACTIVE_SVG)
+                                .text_color(theme::accent_blue())
                         } else {
-                            IconName::StarOff
+                            Icon::default().data(PIN_OFF_SVG)
                         })
                         .tooltip(if always_on_top {
                             "已始终置顶（点击取消）"

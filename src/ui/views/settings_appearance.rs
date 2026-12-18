@@ -8,7 +8,7 @@ use gpui_kit::*;
 
 use crate::data::model::{
     AgyPoolView, CenterPctMode, DockSide, EdgeCountdownMode, EdgeDockSize, MotionMode,
-    PanelMaterial, ViewMode, WindowMode,
+    PanelMaterial, ProviderKind, ViewMode, WindowMode,
 };
 use crate::ui::theme;
 
@@ -22,10 +22,19 @@ pub(super) fn render_appearance_section(
     view: &SettingsView,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
-    let appearance = view.store.read(cx).config.appearance.clone();
+    let (appearance, has_antigravity_account) = {
+        let cfg = &view.store.read(cx).config;
+        (
+            cfg.appearance.clone(),
+            cfg.accounts
+                .iter()
+                .any(|acc| acc.provider == ProviderKind::Antigravity),
+        )
+    };
     let material = appearance.material;
     let opacity_pct = appearance.backdrop_opacity_pct;
     let is_solid = material == PanelMaterial::Solid;
+    let is_edge_dock = appearance.window_mode == WindowMode::EdgeDock;
 
     let materials = [
         (PanelMaterial::Acrylic, "亚克力", "中性磨砂（推荐）"),
@@ -66,6 +75,13 @@ pub(super) fn render_appearance_section(
                             .bg(tile_bg)
                             .border_1()
                             .border_color(tile_border)
+                            .when(!active, |card| {
+                                card.hover(|style| {
+                                    style
+                                        .bg(theme::subtle_control_hover())
+                                        .border_color(theme::border_stroke_hover())
+                                })
+                            })
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -176,7 +192,7 @@ pub(super) fn render_appearance_section(
                     .disabled(is_solid),
             ),
         )
-        .child(opacity_presets);
+        .when(!is_solid, |col| col.child(opacity_presets));
 
     let dock_chips = div()
         .flex()
@@ -332,7 +348,7 @@ pub(super) fn render_appearance_section(
         .gap(px(4.0))
         .children(
             [
-                (MotionMode::Fluent, "Fluent"),
+                (MotionMode::Fluent, "流畅"),
                 (MotionMode::Spring, "弹簧"),
                 (MotionMode::Crisp, "疾速"),
                 (MotionMode::Off, "关闭"),
@@ -388,12 +404,16 @@ pub(super) fn render_appearance_section(
         .child(
             card_box(material, opacity_pct)
                 .child(setting_row("停靠位置", dock_chips))
-                .child(setting_divider())
-                .child(setting_row("微签尺寸", size_chips))
-                .child(setting_divider())
-                .child(setting_row("倒计时样式", countdown_chips))
-                .child(setting_divider())
-                .child(setting_row("微签模型池", agy_pool_chips))
+                .when(is_edge_dock, |card| {
+                    card.child(setting_divider())
+                        .child(setting_row("微签尺寸", size_chips))
+                        .child(setting_divider())
+                        .child(setting_row("倒计时样式", countdown_chips))
+                        .when(has_antigravity_account, |card| {
+                            card.child(setting_divider())
+                                .child(setting_row("Antigravity 微签池", agy_pool_chips))
+                        })
+                })
                 .child(setting_divider())
                 .child(setting_row("配额视图", view_chips))
                 .child(setting_divider())
@@ -404,23 +424,38 @@ pub(super) fn render_appearance_section(
         .child(section_label("交互与系统"))
         .child(
             card_box(material, opacity_pct)
-                .child(setting_row_desc(
-                    "贴边自动隐藏",
-                    "离开后缩为 8px 胶囊条，悬停呼出",
-                    Switch::new("settings-edge-autohide")
-                        .checked(appearance.edge_auto_hide)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            let val = *checked;
-                            this.store.update(cx, |s, cx| {
-                                s.mutate_appearance(cx, |app| app.edge_auto_hide = val);
-                            });
-                        })),
-                ))
-                .when(appearance.edge_auto_hide, |card| {
-                    card.child(setting_divider())
-                        .child(setting_row("隐藏延迟", autohide_delay_chips))
+                .when(is_edge_dock, |card| {
+                    card.child(setting_row_desc(
+                        "贴边自动隐藏",
+                        "离开后缩为 8px 胶囊条，悬停呼出",
+                        Switch::new("settings-edge-autohide")
+                            .checked(appearance.edge_auto_hide)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                let val = *checked;
+                                this.store.update(cx, |s, cx| {
+                                    s.mutate_appearance(cx, |app| app.edge_auto_hide = val);
+                                });
+                            })),
+                    ))
+                    .when(appearance.edge_auto_hide, |card| {
+                        card.child(setting_divider())
+                            .child(setting_row("隐藏延迟", autohide_delay_chips))
+                    })
+                    .child(setting_divider())
+                    .child(setting_row_desc(
+                        "折叠满额账号",
+                        "贴边栏隐藏 100% 闲置项",
+                        Switch::new("settings-collapse-idle")
+                            .checked(appearance.collapse_idle_in_dock)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                let val = *checked;
+                                this.store.update(cx, |s, cx| {
+                                    s.mutate_appearance(cx, |app| app.collapse_idle_in_dock = val);
+                                });
+                            })),
+                    ))
+                    .child(setting_divider())
                 })
-                .child(setting_divider())
                 .child(setting_row_desc(
                     "主面板失焦收起",
                     "点击外部区域自动关闭主面板",
@@ -432,19 +467,6 @@ pub(super) fn render_appearance_section(
                                 s.mutate_appearance(cx, |app| {
                                     app.panel_auto_collapse_on_blur = val
                                 });
-                            });
-                        })),
-                ))
-                .child(setting_divider())
-                .child(setting_row_desc(
-                    "折叠满额账号",
-                    "贴边栏隐藏 100% 闲置项",
-                    Switch::new("settings-collapse-idle")
-                        .checked(appearance.collapse_idle_in_dock)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            let val = *checked;
-                            this.store.update(cx, |s, cx| {
-                                s.mutate_appearance(cx, |app| app.collapse_idle_in_dock = val);
                             });
                         })),
                 ))

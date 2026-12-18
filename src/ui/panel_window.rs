@@ -18,6 +18,8 @@ use crate::ui::views::tray_flyout::{compute_tray_flyout_logical_height_px, rende
 pub struct PanelWindow {
     pub store: Entity<AppStore>,
     focus_handle: FocusHandle,
+    cards_scroll: ScrollHandle,
+    last_scrolled_focus_id: Option<String>,
     settings_view: Option<Entity<SettingsView>>,
     last_sync_gen: u64,
     last_focus_gen: u64,
@@ -58,6 +60,8 @@ impl PanelWindow {
         let mut view = Self {
             store,
             focus_handle,
+            cards_scroll: ScrollHandle::new(),
+            last_scrolled_focus_id: None,
             settings_view: None,
             last_sync_gen: 0,
             last_focus_gen: 0,
@@ -227,7 +231,7 @@ impl PanelWindow {
             PanelMode::Hidden => unreachable!(),
         };
 
-        let watch_main_blur = mode == PanelMode::Main && from_edge && blur_collapse;
+        let watch_main_blur = mode == PanelMode::Main && blur_collapse;
         let show_action = if mode_changed || focus_changed {
             window.focus(&self.focus_handle, cx);
             WindowShowAction::ShowAndFocus
@@ -258,17 +262,42 @@ impl PanelWindow {
 
 impl Render for PanelWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mode = self.store.read(cx).panel_mode;
+        let (mode, focused_id, focus_idx) = {
+            let s = self.store.read(cx);
+            let target_id = if s.panel_mode == PanelMode::Main {
+                s.focused_edge_account_id.clone()
+            } else {
+                None
+            };
+            let idx = target_id.as_deref().and_then(|id| {
+                s.quotas
+                    .iter()
+                    .filter(|q| {
+                        s.active_provider_filter
+                            .is_none_or(|provider| q.provider == provider)
+                    })
+                    .position(|q| q.account_id == id)
+            });
+            (s.panel_mode, target_id, idx)
+        };
+        if focused_id != self.last_scrolled_focus_id {
+            self.last_scrolled_focus_id = focused_id;
+            if let Some(ix) = focus_idx {
+                self.cards_scroll.scroll_to_item(ix);
+            }
+        }
         let content: AnyElement = match mode {
             PanelMode::Hidden => div().size_full().into_any_element(),
-            PanelMode::Main => render_floating_panel(&self.store, window, cx).into_any_element(),
+            PanelMode::Main => render_floating_panel(&self.store, &self.cards_scroll, window, cx)
+                .into_any_element(),
             PanelMode::TrayFlyout => render_tray_flyout(&self.store, window, cx).into_any_element(),
             PanelMode::Settings => self
                 .settings_view
                 .clone()
                 .map(IntoElement::into_any_element)
                 .unwrap_or_else(|| {
-                    render_floating_panel(&self.store, window, cx).into_any_element()
+                    render_floating_panel(&self.store, &self.cards_scroll, window, cx)
+                        .into_any_element()
                 }),
         };
 
@@ -278,8 +307,26 @@ impl Render for PanelWindow {
             .size_full()
             .overflow_hidden()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                if event.keystroke.key == "escape" {
+                let key = event.keystroke.key.as_str();
+                let ctrl = event.keystroke.modifiers.control;
+                let mode = this.store.read(cx).panel_mode;
+                if key == "escape" {
+                    if mode == PanelMode::Settings
+                        && let Some(sv) = &this.settings_view
+                        && sv.update(cx, |view, cx| view.handle_escape(cx))
+                    {
+                        return;
+                    }
                     this.store.update(cx, |s, cx| s.hide_panel(cx));
+                } else if (key == "f5" || (ctrl && key == "r"))
+                    && matches!(mode, PanelMode::Main | PanelMode::TrayFlyout)
+                {
+                    this.store.update(cx, |s, cx| s.trigger_force_refresh(cx));
+                } else if ctrl
+                    && key == ","
+                    && matches!(mode, PanelMode::Main | PanelMode::TrayFlyout)
+                {
+                    this.store.update(cx, |s, cx| s.open_settings_panel(cx));
                 }
             }))
             .child(content)

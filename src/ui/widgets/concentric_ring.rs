@@ -131,7 +131,7 @@ fn paint_ring_arc(center_x: f32, center_y: f32, spec: RingSpec, window: &mut Win
 /// 渲染三端统一的同心多圆环仪表（58px 主卡片 / 36-44-54px 贴边微签 / 36px 托盘浮层）
 pub fn render_concentric_ring(
     id_prefix: &'static str,
-    idx: usize,
+    _idx: usize,
     quota: &AccountQuota,
     view_mode: ViewMode,
     options: RingRenderOptions,
@@ -165,16 +165,28 @@ pub fn render_concentric_ring(
         None => (0.0, theme::text_muted()),
     };
 
+    let scope_salt = match options.pool_scope {
+        RingPoolScope::All => 0usize,
+        RingPoolScope::AgyPool(v) => 100usize + (v as usize),
+        RingPoolScope::PoolIndex(p) => 200usize + p,
+    };
+    let anim_key = theme::stable_id_hash(&quota.account_id)
+        .wrapping_mul(31)
+        .wrapping_add(scope_salt);
     let policy = theme::gauge_spring(options.motion_mode);
     let track_color = theme::ring_track_surface(options.material);
-    let animated_outer_pct = spring(
-        (ElementId::from((id_prefix, idx)), "outer-ring"),
-        target_outer_pct,
-        policy,
-        window,
-        cx,
-    )
-    .clamp(0.0, 100.0);
+    let animated_outer_pct = if options.motion_mode == MotionMode::Off {
+        target_outer_pct.clamp(0.0, 100.0)
+    } else {
+        spring(
+            (ElementId::from((id_prefix, anim_key)), "outer-ring"),
+            target_outer_pct,
+            policy,
+            window,
+            cx,
+        )
+        .clamp(0.0, 100.0)
+    };
     let outer_spec = RingSpec {
         pct: animated_outer_pct,
         color: outer_color,
@@ -186,14 +198,18 @@ pub fn render_concentric_ring(
     let inner_spec = inner_window.map(|win| {
         let target_inner_pct = resolve_ring_pct(win, view_mode);
         let inner_color = resolve_ring_color(win, true);
-        let animated_inner_pct = spring(
-            (ElementId::from((id_prefix, idx)), "inner-ring"),
-            target_inner_pct,
-            policy,
-            window,
-            cx,
-        )
-        .clamp(0.0, 100.0);
+        let animated_inner_pct = if options.motion_mode == MotionMode::Off {
+            target_inner_pct.clamp(0.0, 100.0)
+        } else {
+            spring(
+                (ElementId::from((id_prefix, anim_key)), "inner-ring"),
+                target_inner_pct,
+                policy,
+                window,
+                cx,
+            )
+            .clamp(0.0, 100.0)
+        };
         RingSpec {
             pct: animated_inner_pct,
             color: inner_color,
