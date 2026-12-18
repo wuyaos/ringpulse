@@ -614,7 +614,10 @@ edge_autohide_delay_ms = 400
     assert_eq!(cfg_default.appearance.config_version, 5);
     assert_eq!(cfg_default.appearance.backdrop_opacity_pct, 72);
     assert_eq!(cfg_default.appearance.material, PanelMaterial::Acrylic);
-    assert_eq!(cfg_default.appearance.edge_autohide_delay_ms, 320);
+    assert_eq!(
+        cfg_default.appearance.edge_autohide_delay_ms,
+        crate::data::model::DEFAULT_AUTOHIDE_DELAY_MS
+    );
 
     // 用户手动调高至 65% 且选择 MicaAlt、full(Spring) 与 600ms 延迟时，V4 -> V5 应完整保留用户偏好
     let v4_custom_toml = r#"

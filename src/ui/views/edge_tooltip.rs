@@ -26,6 +26,15 @@ fn tooltip_glide_duration_ms(motion_mode: MotionMode) -> f32 {
     }
 }
 
+fn tooltip_exit_duration_ms(motion_mode: MotionMode) -> f32 {
+    match motion_mode {
+        MotionMode::Fluent => 110.0,
+        MotionMode::Spring => 125.0,
+        MotionMode::Crisp => 70.0,
+        MotionMode::Off => 0.0,
+    }
+}
+
 pub struct EdgeTooltipPopup {
     store: Entity<AppStore>,
     last_material_gen: u64,
@@ -101,11 +110,57 @@ impl EdgeTooltipPopup {
         let was_already_visible = self.last_visible;
         if !should_show || quota_opt.is_none() {
             if self.last_visible {
+                let exit_side = self.last_side;
                 self.last_visible = false;
                 self.last_account_id = None;
                 let hide_seq = TOOLTIP_GLIDE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+                let bg_exec = cx.background_executor().clone();
+                let exit_ms = tooltip_exit_duration_ms(motion_mode);
                 cx.foreground_executor()
                     .spawn(async move {
+                        if animate
+                            && exit_ms > 0.0
+                            && let Some(cur) = win32::get_client_screen_rect(tip_hwnd)
+                        {
+                            let scale = win32::dpi_scale(tip_hwnd);
+                            let nudge = (8.0 * scale).round() as i32;
+                            let (dx, dy) = match exit_side {
+                                DockSide::Right => (nudge, 0),
+                                DockSide::Left => (-nudge, 0),
+                                DockSide::Bottom => (0, nudge),
+                                DockSide::Top => (0, -nudge),
+                            };
+                            let end_rect = win32::PhysicalRect {
+                                x: cur.x + dx,
+                                y: cur.y + dy,
+                                width: cur.width,
+                                height: cur.height,
+                            };
+                            let started = Instant::now();
+                            let mut last_pos = (cur.x, cur.y);
+                            loop {
+                                if TOOLTIP_GLIDE_SEQ.load(Ordering::SeqCst) != hide_seq {
+                                    return;
+                                }
+                                let progress =
+                                    (started.elapsed().as_secs_f32() * 1000.0 / exit_ms).min(1.0);
+                                let frame = win32::interpolate_rect_by_motion(
+                                    cur,
+                                    end_rect,
+                                    progress,
+                                    motion_mode,
+                                    true,
+                                );
+                                if (frame.x, frame.y) != last_pos {
+                                    win32::move_client_screen_pos(tip_hwnd, frame.x, frame.y);
+                                    last_pos = (frame.x, frame.y);
+                                }
+                                if progress >= 1.0 {
+                                    break;
+                                }
+                                bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+                            }
+                        }
                         if TOOLTIP_GLIDE_SEQ.load(Ordering::SeqCst) == hide_seq {
                             win32::hide_window(tip_hwnd);
                         }

@@ -24,7 +24,7 @@ const EDGE_SIDE_FLIP_COOLDOWN_MS: u64 = 180;
 const EDGE_WAKE_DWELL_MS: u64 = 110;
 const POST_RETRACT_WAKE_COOLDOWN_MS: u64 = 450;
 const HOVER_TOOLTIP_ENTER_DELAY_MS: u64 = 160;
-const HOVER_TOOLTIP_LEAVE_GRACE_MS: u64 = 120;
+const HOVER_TOOLTIP_LEAVE_GRACE_MS: u64 = 240;
 const AUTOHIDE_POLL_MS: u64 = 30;
 const AUTOHIDE_FAR_RETRACTED_POLL_MS: u64 = 120;
 const AUTOHIDE_APPROACH_RETRACTED_POLL_MS: u64 = 24;
@@ -228,6 +228,41 @@ impl EdgeDockWindow {
             }
             cx.notify();
         }
+    }
+
+    /// 鼠标离开微签槽位或单卡后，启动 240ms 从容缓冲延迟（期间若移回则无缝取消，否则交由单卡执行反向滑出动画）
+    fn schedule_hover_hide(&mut self, cx: &mut Context<Self>) {
+        self.hover_show_task = None;
+        if self.hovered_slot_idx.is_some() {
+            self.hovered_slot_idx = None;
+            cx.notify();
+        }
+        let (tip_visible, tip_pinned) = {
+            let tip = &self.store.read(cx).edge_tooltip;
+            (tip.visible, tip.pinned)
+        };
+        if !tip_visible || tip_pinned || self.hover_hide_task.is_some() {
+            return;
+        }
+        self.hover_hide_task = Some(cx.spawn(async move |weak_view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(HOVER_TOOLTIP_LEAVE_GRACE_MS))
+                .await;
+            let _ = weak_view.update(cx, |this, cx| {
+                this.hover_hide_task = None;
+                let still_inside = win32::edge_hwnd()
+                    .and_then(win32::get_client_screen_rect)
+                    .zip(win32::get_cursor_screen_pos())
+                    .is_some_and(|(er, (px, py))| {
+                        let on_edge =
+                            px >= er.x && px <= er.right() && py >= er.y && py <= er.bottom();
+                        on_edge || this.is_cursor_in_popover_or_bridge(er, px, py, cx)
+                    });
+                if !still_inside && !this.store.read(cx).edge_tooltip.pinned {
+                    this.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+                }
+            });
+        }));
     }
 
     /// 判定物理光标是否位于悬停单卡窗口内，或正在穿过贴边微签与单卡之间的 12px 过渡走廊
@@ -934,7 +969,7 @@ impl EdgeDockWindow {
         }
     }
 
-    /// 悬停第 idx 个账号圆环时，仅唤起单卡预览悬浮窗（首次 160ms 防划过抖动，同栏跨槽 0ms 跟手滑移，离开槽位 120ms 缓冲防缝隙闪烁）
+    /// 悬停第 idx 个账号圆环时，仅唤起单卡预览悬浮窗（首次 160ms 防划过抖动，同栏跨槽 0ms 跟手滑移，离开后 240ms 缓冲再动画收起）
     pub fn on_slot_hover(
         &mut self,
         idx: usize,
@@ -945,30 +980,7 @@ impl EdgeDockWindow {
     ) {
         if !hovered {
             if self.hovered_slot_idx == Some(idx) {
-                self.hover_show_task = None;
-                self.hover_hide_task = Some(cx.spawn(async move |weak_view, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(HOVER_TOOLTIP_LEAVE_GRACE_MS))
-                        .await;
-                    let _ = weak_view.update(cx, |this, cx| {
-                        this.hover_hide_task = None;
-                        if this.hovered_slot_idx == Some(idx) {
-                            let keep_for_popover = this.store.read(cx).edge_tooltip.pinned
-                                || win32::edge_hwnd()
-                                    .and_then(win32::get_client_screen_rect)
-                                    .zip(win32::get_cursor_screen_pos())
-                                    .is_some_and(|(er, (px, py))| {
-                                        this.is_cursor_in_popover_or_bridge(er, px, py, cx)
-                                    });
-                            if keep_for_popover {
-                                this.hovered_slot_idx = None;
-                                cx.notify();
-                            } else {
-                                this.clear_hover_immediately(cx);
-                            }
-                        }
-                    });
-                }));
+                self.schedule_hover_hide(cx);
             }
             return;
         }
@@ -1113,13 +1125,13 @@ impl EdgeDockWindow {
         }
 
         if !inside_edge || !win32::is_window_at_point_unobstructed(hwnd, cur_x, cur_y) {
-            self.clear_hover_immediately(cx);
+            self.schedule_hover_hide(cx);
             let near_pad = (48.0 * win32::dpi_scale(hwnd)).round() as i32;
             let near_dock = cur_x >= rect.x - near_pad
                 && cur_x <= rect.right() + near_pad
                 && cur_y >= rect.y - near_pad
                 && cur_y <= rect.bottom() + near_pad;
-            return near_dock || is_pinned;
+            return near_dock || is_pinned || self.hover_hide_task.is_some();
         }
         let scale = win32::dpi_scale(hwnd).max(0.5);
         let lx = (cur_x - rect.x) as f32 / scale;
@@ -1143,7 +1155,7 @@ impl EdgeDockWindow {
         if !needs_scroll {
             match hit {
                 Some((idx, acc_id)) => self.apply_hovered_slot(idx, acc_id, cx),
-                None => self.clear_hover_immediately(cx),
+                None => self.schedule_hover_hide(cx),
             }
         }
         true
@@ -1151,29 +1163,7 @@ impl EdgeDockWindow {
 
     pub fn on_root_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if !hovered {
-            if self.store.read(cx).edge_tooltip.pinned {
-                self.hovered_slot_idx = None;
-                cx.notify();
-                return;
-            }
-            self.hover_show_task = None;
-            self.hover_hide_task = Some(cx.spawn(async move |weak_view, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(HOVER_TOOLTIP_LEAVE_GRACE_MS))
-                    .await;
-                let _ = weak_view.update(cx, |this, cx| {
-                    this.hover_hide_task = None;
-                    let on_popover = win32::edge_hwnd()
-                        .and_then(win32::get_client_screen_rect)
-                        .zip(win32::get_cursor_screen_pos())
-                        .is_some_and(|(er, (px, py))| {
-                            this.is_cursor_in_popover_or_bridge(er, px, py, cx)
-                        });
-                    if !on_popover && !this.store.read(cx).edge_tooltip.pinned {
-                        this.clear_hover_immediately(cx);
-                    }
-                });
-            }));
+            self.schedule_hover_hide(cx);
         }
     }
 
@@ -1300,6 +1290,46 @@ impl EdgeDockWindow {
             }
             let animate = duration_ms > 0 && motion_mode != MotionMode::Off;
             if !to_retracted {
+                // 唤醒展开前先让 8px 胶囊短条轻滑隐入边缘，衔接大胶囊滑出，消除瞬间跳变感
+                if animate
+                    && let Some(cur_strip) = win32::get_client_screen_rect(hwnd)
+                    && cur_strip.width == strip_rect.width
+                    && cur_strip.height == strip_rect.height
+                {
+                    let tuck_ms = match motion_mode {
+                        MotionMode::Crisp => 45.0_f32,
+                        MotionMode::Fluent | MotionMode::Spring => 65.0_f32,
+                        MotionMode::Off => 0.0_f32,
+                    };
+                    if tuck_ms > 0.0 {
+                        let started = Instant::now();
+                        let mut last_pos = (cur_strip.x, cur_strip.y);
+                        loop {
+                            if win32::current_edge_geometry_seq() != seq {
+                                let _ = weak_view.update(cx, |this, _| {
+                                    this.retract_animating = false;
+                                });
+                                return;
+                            }
+                            let p = (started.elapsed().as_secs_f32() * 1000.0 / tuck_ms).min(1.0);
+                            let frame = win32::interpolate_rect_by_motion(
+                                cur_strip,
+                                offscreen_strip,
+                                p,
+                                motion_mode,
+                                true,
+                            );
+                            if (frame.x, frame.y) != last_pos {
+                                win32::move_client_screen_pos(hwnd, frame.x, frame.y);
+                                last_pos = (frame.x, frame.y);
+                            }
+                            if p >= 1.0 {
+                                break;
+                            }
+                            bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+                        }
+                    }
+                }
                 win32::set_retracted_strip_style(hwnd, false);
             }
             if animate {
@@ -1384,14 +1414,50 @@ impl EdgeDockWindow {
                 if commit_strip {
                     win32::set_retracted_strip_style(hwnd, true);
                     win32::apply_dwm_backdrop(hwnd, PanelMaterial::Solid, 100, true, false);
-                    // 先在屏外切为 5px 尺寸并等 1 个 VSync 让 GPUI 绘完分段长条，再切入屏幕边缘零闪帧
+                    // 先在屏外切为 8px 胶囊尺寸并等 1 个 VSync 让 GPUI 绘完分段长条，再轻柔滑入屏幕边缘
                     win32::set_client_screen_rect(hwnd, offscreen_strip);
                     bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
                     if win32::current_edge_geometry_seq() == seq {
-                        win32::move_client_screen_pos(hwnd, strip_rect.x, strip_rect.y);
-                        bg_exec
-                            .spawn(async { win32::trim_process_working_set() })
-                            .detach();
+                        let strip_enter_ms = match motion_mode {
+                            MotionMode::Fluent => 115.0_f32,
+                            MotionMode::Spring => 135.0_f32,
+                            MotionMode::Crisp => 75.0_f32,
+                            MotionMode::Off => 0.0_f32,
+                        };
+                        if strip_enter_ms > 0.0 {
+                            let started = Instant::now();
+                            let mut last_pos = (offscreen_strip.x, offscreen_strip.y);
+                            loop {
+                                if win32::current_edge_geometry_seq() != seq {
+                                    break;
+                                }
+                                let p = (started.elapsed().as_secs_f32() * 1000.0 / strip_enter_ms)
+                                    .min(1.0);
+                                let frame = win32::interpolate_rect_by_motion(
+                                    offscreen_strip,
+                                    strip_rect,
+                                    p,
+                                    motion_mode,
+                                    false,
+                                );
+                                if (frame.x, frame.y) != last_pos {
+                                    win32::move_client_screen_pos(hwnd, frame.x, frame.y);
+                                    last_pos = (frame.x, frame.y);
+                                }
+                                if p >= 1.0 {
+                                    break;
+                                }
+                                bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+                            }
+                        } else {
+                            win32::move_client_screen_pos(hwnd, strip_rect.x, strip_rect.y);
+                        }
+                        if win32::current_edge_geometry_seq() == seq {
+                            win32::move_client_screen_pos(hwnd, strip_rect.x, strip_rect.y);
+                            bg_exec
+                                .spawn(async { win32::trim_process_working_set() })
+                                .detach();
+                        }
                     }
                 } else if commit_expanded {
                     win32::move_client_screen_pos(hwnd, dock_rect.x, dock_rect.y);
@@ -1761,8 +1827,7 @@ impl EdgeDockWindow {
                                     win32::is_cursor_in_expanded_dock_zone(hwnd, side)
                                         || cursor_on_popover;
                                 if !cursor_inside && tip_visible && !tip_pinned {
-                                    this.hovered_slot_idx = None;
-                                    this.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+                                    this.schedule_hover_hide(cx);
                                 }
                                 if panel_locked
                                     || tip_pinned

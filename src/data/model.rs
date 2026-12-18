@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 pub const CURRENT_CONFIG_VERSION: u8 = 5;
 pub const DEFAULT_AUTO_POLL_SECS: u64 = 60;
-pub const DEFAULT_AUTOHIDE_DELAY_MS: u64 = 320;
+pub const DEFAULT_AUTOHIDE_DELAY_MS: u64 = 600;
 pub const DEFAULT_BACKDROP_OPACITY_PCT: u8 = 72;
 
 /// 仅覆盖具备周期配额的 Coding Plan 工具与 API Key 套餐

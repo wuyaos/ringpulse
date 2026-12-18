@@ -371,7 +371,7 @@ pub(super) fn render_appearance_section(
         );
 
     let autohide_delay_chips = div().flex().gap(px(4.0)).children(
-        [(200u64, "200ms"), (320, "320ms"), (600, "600ms")]
+        [(300u64, "300ms"), (600, "600ms"), (1000, "1.0s")]
             .into_iter()
             .enumerate()
             .map(|(idx, (ms, label))| {
