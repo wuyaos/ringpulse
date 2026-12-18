@@ -53,6 +53,7 @@ fn sample_quota(pools: Vec<QuotaPool>) -> AccountQuota {
         instance_tag: Some("2077".into()),
         provider: ProviderKind::Antigravity,
         plan_label: None,
+        plan_tier: None,
         tier_badge: Some("Ultra".into()),
         subtitle_override: None,
         masked_email: Some("abc***xy@gmail.com".into()),
@@ -386,20 +387,54 @@ fn four_edge_dock_and_retracted_geometry_clamps_within_work_area() {
     let scale = 1.5_f32;
     let gap = (4.0 * scale).round() as i32;
 
+    let box_at = |x: i32, y: i32, w: i32, h: i32| PhysicalRect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
     assert_eq!(
-        detect_dock_side_with_hysteresis(work, 12, 700, DockSide::Right, scale),
+        detect_dock_side_with_hysteresis(
+            work,
+            12,
+            700,
+            box_at(0, 500, 102, 420),
+            DockSide::Right,
+            scale
+        ),
         DockSide::Left
     );
     assert_eq!(
-        detect_dock_side_with_hysteresis(work, 2550, 700, DockSide::Left, scale),
+        detect_dock_side_with_hysteresis(
+            work,
+            2550,
+            700,
+            box_at(2458, 500, 102, 420),
+            DockSide::Left,
+            scale
+        ),
         DockSide::Right
     );
     assert_eq!(
-        detect_dock_side_with_hysteresis(work, 1280, 10, DockSide::Right, scale),
+        detect_dock_side_with_hysteresis(
+            work,
+            1280,
+            10,
+            box_at(1230, 0, 102, 420),
+            DockSide::Right,
+            scale
+        ),
         DockSide::Top
     );
     assert_eq!(
-        detect_dock_side_with_hysteresis(work, 1280, 1370, DockSide::Right, scale),
+        detect_dock_side_with_hysteresis(
+            work,
+            1280,
+            1370,
+            box_at(1230, 960, 102, 420),
+            DockSide::Right,
+            scale
+        ),
         DockSide::Bottom
     );
 
@@ -845,40 +880,111 @@ fn fluent_curve_and_asymmetric_motion_boundaries() {
         1.0
     ));
 
-    // 边缘吸附带切边验证（屏幕中央保持当前横/竖姿态不乱变，进入 96px 目标边吸附带才切换）：
-    // 1. 沿右边垂直调整 (1870, 200) 保持 Right；右上角贴右边 (1890, 35) 不抖动
+    // 物理外框 + 光标边缘吸附带切边验证：
+    let v_box = |x: i32, y: i32| PhysicalRect {
+        x,
+        y,
+        width: 68,
+        height: 420,
+    };
+    let h_box = |x: i32, y: i32| PhysicalRect {
+        x,
+        y,
+        width: 560,
+        height: 60,
+    };
+    // 1. 沿右边垂直调整（含右上角微调）保持 Right 不误切
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(work, 1870, 200, DockSide::Right, 1.0),
+        crate::platform::detect_dock_side_with_hysteresis(
+            work,
+            1880,
+            200,
+            v_box(1848, 4),
+            DockSide::Right,
+            1.0
+        ),
         DockSide::Right
     );
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(work, 1890, 35, DockSide::Right, 1.0),
+        crate::platform::detect_dock_side_with_hysteresis(
+            work,
+            1890,
+            35,
+            v_box(1848, 4),
+            DockSide::Right,
+            1.0
+        ),
         DockSide::Right
     );
-    // 2. 拖到屏幕中央任意位置（即使跨过中线或偏上）始终保持当前 Right 不横竖乱变
+    // 2. 拖到屏幕中央任意位置始终保持原方向不乱变
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(work, 1400, 220, DockSide::Right, 1.0),
+        crate::platform::detect_dock_side_with_hysteresis(
+            work,
+            960,
+            450,
+            v_box(926, 240),
+            DockSide::Right,
+            1.0
+        ),
         DockSide::Right
     );
+    // 3. 长竖条抓中段上拖，即使鼠标仍在 y=230，只要胶囊顶部进入顶边 36px 内即刻切为 Top
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(work, 1200, 520, DockSide::Right, 1.0),
+        crate::platform::detect_dock_side_with_hysteresis(
+            work,
+            960,
+            230,
+            v_box(926, 15),
+            DockSide::Right,
+            1.0
+        ),
+        DockSide::Top
+    );
+    // 4. 长横条抓中段右拖，即使鼠标仍在 x=1640，只要胶囊右边进入右边 36px 内即刻切为 Right
+    assert_eq!(
+        crate::platform::detect_dock_side_with_hysteresis(
+            work,
+            1640,
+            420,
+            h_box(1345, 390),
+            DockSide::Top,
+            1.0
+        ),
         DockSide::Right
     );
+    // 5. 贴右边时主动将竖条顶入顶边 >=28px，明确识别为切向 Top
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(work, 800, 520, DockSide::Right, 1.0),
-        DockSide::Right
+        crate::platform::detect_dock_side_with_hysteresis(
+            work,
+            1880,
+            180,
+            v_box(1848, -32),
+            DockSide::Right,
+            1.0
+        ),
+        DockSide::Top
     );
-    // 3. 明确拖入左边/顶边/底边 96px 吸附带时流畅切边
+    // 6. 明确拖入左/底边吸附带即流畅切换
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(work, 40, 520, DockSide::Right, 1.0),
+        crate::platform::detect_dock_side_with_hysteresis(
+            work,
+            40,
+            520,
+            v_box(4, 310),
+            DockSide::Right,
+            1.0
+        ),
         DockSide::Left
     );
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(work, 960, 40, DockSide::Right, 1.0),
-        DockSide::Top
-    );
-    assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(work, 960, 1000, DockSide::Right, 1.0),
+        crate::platform::detect_dock_side_with_hysteresis(
+            work,
+            960,
+            1000,
+            v_box(926, 610),
+            DockSide::Right,
+            1.0
+        ),
         DockSide::Bottom
     );
 }
@@ -1422,4 +1528,21 @@ fn ux_motion_invariants_retract_accelerate_gap_continuity_and_stable_keys() {
     let ids: Vec<&str> = list.iter().map(|a| a.id.as_str()).collect();
     assert_eq!(ids, vec!["a1", "a3", "a2"]);
     assert!(list[0].enabled);
+
+    // 5. Google AI Ultra + tier="5x" 完整保留为 "Ultra 5x"，直连合并与元数据重算不丢倍率
+    let badge = crate::data::cache::build_tier_badge(Some("Google AI Ultra"), Some("5x"));
+    assert_eq!(badge.as_deref(), Some("Ultra 5x"));
+    let mut direct_q = AccountQuota::empty(&list[0], "#4cc2ff".into(), None);
+    let mut kettu_q = AccountQuota::empty(&list[0], "#4cc2ff".into(), None);
+    kettu_q.plan_label = Some("Google AI Ultra".into());
+    kettu_q.plan_tier = Some("5x".into());
+    kettu_q.tier_badge = badge;
+    crate::data::fetch::merge_kettu_identity_fields(&mut direct_q, &kettu_q);
+    assert_eq!(direct_q.plan_label.as_deref(), Some("Google AI Ultra"));
+    assert_eq!(direct_q.plan_tier.as_deref(), Some("5x"));
+    let recomputed = crate::data::cache::build_tier_badge(
+        direct_q.plan_label.as_deref(),
+        direct_q.plan_tier.as_deref(),
+    );
+    assert_eq!(recomputed.as_deref(), Some("Ultra 5x"));
 }

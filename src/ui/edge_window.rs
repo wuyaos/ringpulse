@@ -20,6 +20,7 @@ use crate::ui::views::edge_dock::{
 };
 
 const EDGE_DRAG_DEADZONE_PX: f32 = 5.0;
+const EDGE_SIDE_FLIP_COOLDOWN_MS: u64 = 180;
 const EDGE_WAKE_DWELL_MS: u64 = 110;
 const POST_RETRACT_WAKE_COOLDOWN_MS: u64 = 450;
 const HOVER_TOOLTIP_ENTER_DELAY_MS: u64 = 160;
@@ -45,6 +46,7 @@ struct EdgeDragState {
     orig_dock_x: Option<i32>,
     orig_dock_y: Option<i32>,
     current_side: DockSide,
+    last_side_flip_at: Option<Instant>,
     dragging: bool,
 }
 
@@ -505,6 +507,7 @@ impl EdgeDockWindow {
                 orig_dock_x,
                 orig_dock_y,
                 current_side,
+                last_side_flip_at: None,
                 dragging: false,
             });
             self.drag_poll_task = Some(cx.spawn(async move |weak_view, cx| {
@@ -622,7 +625,30 @@ impl EdgeDockWindow {
         }
     }
 
-    /// 纯计算单帧四边拖拽几何（带 72px 边缘滞回防误切边，不直接调用 SetWindowPos，交由 VSync 泵在借用期外执行）
+    fn compute_physical_size_for_side(
+        &self,
+        side: DockSide,
+        work: PhysicalRect,
+        scale: f32,
+        cx: &App,
+    ) -> (i32, i32) {
+        let (logical_w, logical_h) = self.compute_geometry_for_side(side, cx);
+        if side.is_horizontal() {
+            let max_w = ((work.width as f32) * 0.88).round().max(120.0 * scale) as i32;
+            let w =
+                ((logical_w * scale).round() as i32).clamp((96.0 * scale).round() as i32, max_w);
+            let h = (logical_h * scale).round().max(40.0 * scale) as i32;
+            (w, h)
+        } else {
+            let w = (logical_w * scale).round() as i32;
+            let max_h = ((work.height as f32) * 0.84).round() as i32;
+            let min_h = (64.0 * scale).round() as i32;
+            let h = ((logical_h * scale).round() as i32).clamp(min_h, max_h.max(min_h));
+            (w, h)
+        }
+    }
+
+    /// 纯计算单帧四边拖拽几何（物理外框碰边 + 推边 + 光标吸附带，不直接调用 SetWindowPos，交由 VSync 泵在借用期外执行）
     fn step_drag_frame(&mut self, cur_x: i32, cur_y: i32, cx: &mut Context<Self>) -> DragWin32Op {
         let Some(mut drag) = self.drag else {
             return DragWin32Op::None;
@@ -664,40 +690,48 @@ impl EdgeDockWindow {
         if let Some(work) =
             win32::get_work_area_at_point(cur_x, cur_y).or_else(|| win32::get_work_area(hwnd))
         {
-            let nearest_side = win32::detect_dock_side_with_hysteresis(
-                work,
-                cur_x,
-                cur_y,
-                drag.current_side,
-                scale,
-            );
+            let (cur_w, cur_h) =
+                self.compute_physical_size_for_side(drag.current_side, work, scale, cx);
+            let raw_box = PhysicalRect {
+                x: drag.initial_dock_x + dx,
+                y: drag.initial_dock_y + dy,
+                width: cur_w,
+                height: cur_h,
+            };
+            let flip_cooling = drag
+                .last_side_flip_at
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(EDGE_SIDE_FLIP_COOLDOWN_MS));
+            let nearest_side = if flip_cooling {
+                drag.current_side
+            } else {
+                win32::detect_dock_side_with_hysteresis(
+                    work,
+                    cur_x,
+                    cur_y,
+                    raw_box,
+                    drag.current_side,
+                    scale,
+                )
+            };
             let side_changed = nearest_side != drag.current_side;
             if side_changed {
                 drag.current_side = nearest_side;
+                drag.last_side_flip_at = Some(Instant::now());
                 self.last_side = nearest_side;
                 self.store.update(cx, |s, cx| {
                     s.config.appearance.dock_side = nearest_side;
                     cx.notify();
                 });
             }
-            let (logical_w, logical_h) = self.compute_geometry_for_side(nearest_side, cx);
-            let (width, height) = if nearest_side.is_horizontal() {
-                let max_w = ((work.width as f32) * 0.88).round().max(120.0 * scale) as i32;
-                let w = ((logical_w * scale).round() as i32)
-                    .clamp((96.0 * scale).round() as i32, max_w);
-                let h = (logical_h * scale).round().max(40.0 * scale) as i32;
-                (w, h)
+            let (width, height) = if side_changed {
+                self.compute_physical_size_for_side(nearest_side, work, scale, cx)
             } else {
-                let w = (logical_w * scale).round() as i32;
-                let max_h = ((work.height as f32) * 0.84).round() as i32;
-                let min_h = (64.0 * scale).round() as i32;
-                let h = ((logical_h * scale).round() as i32).clamp(min_h, max_h.max(min_h));
-                (w, h)
+                (cur_w, cur_h)
             };
             let (raw_x, raw_y) = if side_changed {
                 (cur_x - width / 2, cur_y - height / 2)
             } else {
-                (drag.initial_dock_x + dx, drag.initial_dock_y + dy)
+                (raw_box.x, raw_box.y)
             };
             let target_rect = PhysicalRect {
                 x: raw_x.clamp(work.x, (work.right() - width).max(work.x)),

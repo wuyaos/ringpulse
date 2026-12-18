@@ -176,7 +176,7 @@ pub fn build_tier_badge(label: Option<&str>, tier: Option<&str>) -> Option<Strin
     };
     match (base, (!tier_text.is_empty()).then_some(tier_text)) {
         (Some(base_tier), Some(extra)) if !base_tier.eq_ignore_ascii_case(extra) => {
-            Some(format!("{base_tier} · {extra}"))
+            Some(format!("{base_tier} {extra}"))
         }
         (Some(base_tier), _) => Some(base_tier.to_string()),
         (None, Some(extra)) => Some(extra.to_string()),
@@ -286,10 +286,13 @@ pub fn read_l1_kettu_cache_from_snapshot(
     normalize_expired_pools(&mut pools, now_secs);
 
     let plan_label = entry.account.as_ref().and_then(|info| info.label.clone());
-    let detected_tier = entry
+    let plan_tier = entry
         .account
         .as_ref()
-        .and_then(|info| build_tier_badge(info.label.as_deref(), info.tier.as_deref()));
+        .and_then(|info| info.tier.clone())
+        .map(|val| val.trim().to_string())
+        .filter(|val| !val.is_empty());
+    let detected_tier = build_tier_badge(plan_label.as_deref(), plan_tier.as_deref());
     let raw_email = entry
         .account
         .as_ref()
@@ -299,6 +302,7 @@ pub fn read_l1_kettu_cache_from_snapshot(
 
     let mut quota = AccountQuota::empty(account, accent_hex.clone(), None);
     quota.plan_label = plan_label;
+    quota.plan_tier = plan_tier;
     quota.masked_email = masked_email;
     quota.raw_email = raw_email;
     quota.pools = pools;

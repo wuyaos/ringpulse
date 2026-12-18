@@ -403,6 +403,8 @@ fn short_pool_ring_label(pool_name: Option<&str>, pool_idx: usize) -> String {
 fn render_tier_chip(badge: &str) -> AnyElement {
     let (pill_bg, pill_border, pill_fg) = theme::resolve_tier_pill_palette(badge);
     div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(6.0))
         .py(px(1.5))
         .rounded(px(theme::CONTROL_RADIUS_PX))

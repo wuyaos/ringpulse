@@ -109,6 +109,8 @@ pub struct AccountQuota {
     pub instance_tag: Option<String>,
     pub provider: ProviderKind,
     pub plan_label: Option<String>,
+    #[serde(default)]
+    pub plan_tier: Option<String>,
     pub tier_badge: Option<String>,
     #[serde(default)]
     pub subtitle_override: Option<String>,
@@ -136,6 +138,7 @@ impl AccountQuota {
             instance_tag: None,
             provider: account.provider,
             plan_label: None,
+            plan_tier: None,
             tier_badge: None,
             subtitle_override: None,
             masked_email: None,

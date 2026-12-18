@@ -369,7 +369,8 @@ impl AppStore {
                 .find(|item| item.id == quota.account_id)
             {
                 let accent = resolve_account_accent(&self.config, account);
-                let detected_tier = build_tier_badge(quota.plan_label.as_deref(), None);
+                let detected_tier =
+                    build_tier_badge(quota.plan_label.as_deref(), quota.plan_tier.as_deref());
                 if cleared_tier_account_id == Some(account.id.as_str()) {
                     quota.tier_badge = detected_tier.clone();
                 }
@@ -419,7 +420,8 @@ impl AppStore {
                 .find(|item| item.id == quota.account_id)
             {
                 let accent = resolve_account_accent(&self.config, account);
-                let detected_tier = build_tier_badge(quota.plan_label.as_deref(), None);
+                let detected_tier =
+                    build_tier_badge(quota.plan_label.as_deref(), quota.plan_tier.as_deref());
                 let has_custom_tier = account
                     .tier_override
                     .as_deref()
@@ -840,7 +842,8 @@ impl AppStore {
                 };
                 let prepared_quota = quota.map(|mut boxed| {
                     let accent = resolve_account_accent(&self.config, &account);
-                    let detected_tier = build_tier_badge(boxed.plan_label.as_deref(), None);
+                    let detected_tier =
+                        build_tier_badge(boxed.plan_label.as_deref(), boxed.plan_tier.as_deref());
                     boxed.apply_account_metadata(&account, accent, detected_tier);
                     *boxed
                 });

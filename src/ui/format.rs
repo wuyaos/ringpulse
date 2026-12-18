@@ -473,6 +473,7 @@ mod tests {
             instance_tag: tag.map(ToString::to_string),
             provider,
             plan_label: None,
+            plan_tier: None,
             tier_badge: None,
             subtitle_override: None,
             masked_email: None,

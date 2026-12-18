@@ -41,52 +41,87 @@ impl PhysicalRect {
     }
 }
 
-/// 边缘吸附带切边判定（拖经屏幕中央始终保持当前横/竖姿态不乱变，仅进入目标屏幕边 `96px` 吸附区时才切换变形）
+/// 物理外框 + 光标边缘吸附带切边判定：
+/// 1. 在屏幕中央拖动始终保持当前横/竖姿态不乱变；
+/// 2. 脱离原贴边后，只要微签胶囊自身外框接近目标边 `36px` 内即可顺滑切换（解决长条拖中段顶死屏边却因光标距边过远无法切边的痛点）；
+/// 3. 贴原边微调接近角落时保持原边不误跳；主动将胶囊顶入邻边/对边 `>= 28px` 或光标明确进入目标边 `84px` 吸附带即触发切边。
 pub fn detect_dock_side_with_hysteresis(
     work: PhysicalRect,
     cur_x: i32,
     cur_y: i32,
+    raw_dock: PhysicalRect,
     current_side: DockSide,
     scale: f32,
 ) -> DockSide {
-    let dist_left = (cur_x - work.x).max(0);
-    let dist_right = (work.right() - cur_x).max(0);
-    let dist_top = (cur_y - work.y).max(0);
-    let dist_bottom = (work.bottom() - cur_y).max(0);
-
-    let dist_for = |side: DockSide| -> i32 {
+    let cur_dist = |side: DockSide| -> i32 {
         match side {
-            DockSide::Left => dist_left,
-            DockSide::Right => dist_right,
-            DockSide::Top => dist_top,
-            DockSide::Bottom => dist_bottom,
+            DockSide::Left => (cur_x - work.x).max(0),
+            DockSide::Right => (work.right() - cur_x).max(0),
+            DockSide::Top => (cur_y - work.y).max(0),
+            DockSide::Bottom => (work.bottom() - cur_y).max(0),
+        }
+    };
+    let box_dist = |side: DockSide| -> i32 {
+        match side {
+            DockSide::Left => (raw_dock.x - work.x).max(0),
+            DockSide::Right => (work.right() - raw_dock.right()).max(0),
+            DockSide::Top => (raw_dock.y - work.y).max(0),
+            DockSide::Bottom => (work.bottom() - raw_dock.bottom()).max(0),
+        }
+    };
+    let push_past = |side: DockSide| -> i32 {
+        match side {
+            DockSide::Left => (work.x - raw_dock.x).max(0),
+            DockSide::Right => (raw_dock.right() - work.right()).max(0),
+            DockSide::Top => (work.y - raw_dock.y).max(0),
+            DockSide::Bottom => (raw_dock.bottom() - work.bottom()).max(0),
         }
     };
 
-    let (nearest_dist, nearest) = [
-        (dist_left, DockSide::Left),
-        (dist_right, DockSide::Right),
-        (dist_top, DockSide::Top),
-        (dist_bottom, DockSide::Bottom),
-    ]
-    .into_iter()
-    .min_by_key(|(dist, _)| *dist)
-    .unwrap_or((0, current_side));
+    let cur_band = (84.0 * scale).round().clamp(56.0, 140.0) as i32;
+    let box_band = (36.0 * scale).round().clamp(24.0, 64.0) as i32;
+    let leave_box_band = (48.0 * scale).round().clamp(32.0, 84.0) as i32;
+    let leave_cur_band = (96.0 * scale).round().clamp(64.0, 160.0) as i32;
+    let push_trigger = (28.0 * scale).round().clamp(18.0, 56.0) as i32;
+    let corner_margin = (20.0 * scale).round().max(12.0) as i32;
 
-    if nearest == current_side {
-        return current_side;
+    let cur_current = cur_dist(current_side);
+    let box_current = box_dist(current_side);
+    let push_current = push_past(current_side);
+    let left_current_edge = box_current >= leave_box_band && cur_current >= leave_cur_band;
+
+    let mut best: Option<(i32, DockSide)> = None;
+    for candidate in [
+        DockSide::Left,
+        DockSide::Right,
+        DockSide::Top,
+        DockSide::Bottom,
+    ] {
+        if candidate == current_side {
+            continue;
+        }
+        let cd = cur_dist(candidate);
+        let bd = box_dist(candidate);
+        let pp = push_past(candidate);
+
+        let score = if pp >= push_trigger && pp > push_current + corner_margin {
+            Some(-1_000 - pp)
+        } else if cd <= cur_band && cd + corner_margin < cur_current {
+            Some(cd)
+        } else if left_current_edge && bd <= box_band && bd + corner_margin < box_current {
+            Some(200 + bd)
+        } else {
+            None
+        };
+
+        if let Some(s) = score
+            && best.is_none_or(|(best_score, _)| s < best_score)
+        {
+            best = Some((s, candidate));
+        }
     }
 
-    let edge_capture_band = (96.0 * scale).round().clamp(68.0, 160.0) as i32;
-    let corner_margin = (16.0 * scale).round().max(10.0) as i32;
-    let current_dist = dist_for(current_side);
-
-    // 仅在真正拖入目标边吸附带且明显比当前边更近时才切边，彻底杜绝屏幕中央横竖反复跳变
-    if nearest_dist <= edge_capture_band && nearest_dist + corner_margin < current_dist {
-        nearest
-    } else {
-        current_side
-    }
+    best.map(|(_, side)| side).unwrap_or(current_side)
 }
 
 /// 纯几何：计算四边展开态微签栏矩形（含 `4px` 悬浮圆角边距，横竖自适应，严格钳制于 rcWork 内）

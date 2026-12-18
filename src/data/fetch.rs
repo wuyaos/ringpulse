@@ -119,7 +119,7 @@ fn prepare_cached_quota(
     now_secs: i64,
 ) -> AccountQuota {
     normalize_expired_pools(&mut quota.pools, now_secs);
-    let detected_tier = build_tier_badge(quota.plan_label.as_deref(), None);
+    let detected_tier = build_tier_badge(quota.plan_label.as_deref(), quota.plan_tier.as_deref());
     let has_custom_tier = account
         .tier_override
         .as_deref()
@@ -438,6 +438,12 @@ pub fn merge_kettu_identity_fields(target: &mut AccountQuota, kettu_fallback: &A
     }
     if target.raw_email.is_none() {
         target.raw_email = kettu_fallback.raw_email.clone();
+    }
+    if target.plan_label.is_none() {
+        target.plan_label = kettu_fallback.plan_label.clone();
+    }
+    if target.plan_tier.is_none() {
+        target.plan_tier = kettu_fallback.plan_tier.clone();
     }
     if target.tier_badge.is_none() {
         target.tier_badge = kettu_fallback.tier_badge.clone();
