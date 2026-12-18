@@ -208,11 +208,93 @@ fn l1_cache_policy_prevents_oauth_penetration_and_preserves_kettu_email() {
         proxy_url: Some("http://127.0.0.1:7890".into()),
     };
 
-    assert_eq!(
-        resolve_l1_kettu_ttl_secs(&oauth_account, &policy),
-        u64::MAX / 2
-    );
+    assert_eq!(resolve_l1_kettu_ttl_secs(&oauth_account, &policy), 300);
     assert_eq!(resolve_l1_kettu_ttl_secs(&api_account, &policy), 300);
+
+    // 验证 API Key 分类策略节流、reset_at 跨点穿透、变更 Key 自动失效、失败退避以及 L1/L2 新鲜度择优
+    crate::data::fetch::clear_direct_quota_cache_for_test();
+    let mut zai = api_account.clone();
+    zai.id = "zai-throttle-test".into();
+    zai.api_key = Some("1111aaaa.secret9999".into());
+    let mut cached_quota = sample_quota(vec![QuotaPool {
+        pool_name: None,
+        short_window: Some(make_window("5h", 12.0, Some(10_500))),
+        long_window: Some(make_window("7d", 4.0, Some(90_000))),
+    }]);
+    cached_quota.account_id = zai.id.clone();
+    cached_quota.provider = ProviderKind::ZaiGlobal;
+    cached_quota.plan_label = Some("Coding Max".into());
+    cached_quota.raw_email = None;
+    crate::data::fetch::seed_direct_quota_cache_for_test(&zai, &policy, cached_quota, 10_000);
+
+    // 1. 60s / 240s 内命中分类策略 300s 节流缓存，不重复直连
+    assert!(
+        crate::data::fetch::read_fresh_direct_cache_for_test(
+            &zai,
+            "#22d3ee".into(),
+            &policy,
+            10_060
+        )
+        .is_some()
+    );
+    assert!(
+        crate::data::fetch::read_fresh_direct_cache_for_test(
+            &zai,
+            "#22d3ee".into(),
+            &policy,
+            10_240
+        )
+        .is_some()
+    );
+    // 2. 超过 300s 刷新间隔后缓存过期，允许再次拉取
+    assert!(
+        crate::data::fetch::read_fresh_direct_cache_for_test(
+            &zai,
+            "#22d3ee".into(),
+            &policy,
+            10_300
+        )
+        .is_none()
+    );
+    // 3. 即使在 300s 间隔内，若窗口跨过 reset_at (10_500)，也立即穿透获取新周期
+    let mut soon_reset = sample_quota(vec![QuotaPool {
+        pool_name: None,
+        short_window: Some(make_window("5h", 40.0, Some(10_120))),
+        long_window: None,
+    }]);
+    soon_reset.account_id = zai.id.clone();
+    assert!(!crate::data::fetch::is_direct_cache_fresh(
+        10_000,
+        10_120,
+        300,
+        &soon_reset
+    ));
+    // 4. 修改 API Key 或代理后指纹变更，缓存立即失效
+    let mut rotated_zai = zai.clone();
+    rotated_zai.api_key = Some("2222bbbb.secret8888".into());
+    assert!(
+        crate::data::fetch::read_fresh_direct_cache_for_test(
+            &rotated_zai,
+            "#22d3ee".into(),
+            &policy,
+            10_060
+        )
+        .is_none()
+    );
+    // 5. 失败冷却退避（60..300s）与 L1/L2 新鲜度择优
+    assert!(crate::data::fetch::is_direct_retry_cooling_down(
+        10_000, 10_120, 300
+    ));
+    assert!(!crate::data::fetch::is_direct_retry_cooling_down(
+        10_000, 10_300, 300
+    ));
+    let mut l1 = sample_quota(Vec::new());
+    l1.synced_at = 10_000;
+    let mut l2 = sample_quota(Vec::new());
+    l2.synced_at = 10_180;
+    l2.source = DataSourceTier::LocalAgentCache;
+    let picked = crate::data::fetch::pick_fresher_cache(Some(l1), Some(l2)).expect("picked");
+    assert_eq!(picked.source, DataSourceTier::LocalAgentCache);
 
     let mut direct_quota = AccountQuota::empty(&oauth_account, "#10b981".into(), None);
     direct_quota.source = DataSourceTier::DirectApi;

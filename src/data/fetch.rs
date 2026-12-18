@@ -21,6 +21,237 @@ use crate::data::model::{
 };
 
 static HTTP_CLIENTS: OnceLock<Mutex<HashMap<Option<String>, Client>>> = OnceLock::new();
+static DIRECT_QUOTA_CACHE: OnceLock<Mutex<HashMap<String, DirectCacheEntry>>> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirectCacheFingerprint {
+    provider: ProviderKind,
+    api_key: Option<String>,
+    custom_endpoint: Option<String>,
+    proxy_url: Option<String>,
+}
+
+impl DirectCacheFingerprint {
+    fn from_account(account: &AccountConfig, policy: &EffectivePolicy) -> Self {
+        Self {
+            provider: account.provider,
+            api_key: account
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string),
+            custom_endpoint: account
+                .custom_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string),
+            proxy_url: policy.proxy_url.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DirectCacheEntry {
+    fingerprint: DirectCacheFingerprint,
+    quota: Option<AccountQuota>,
+    fetched_at: i64,
+    last_attempt_at: i64,
+}
+
+/// 检查缓存配额中是否有活跃窗口已跨过 reset_at 重置点（跨点后提前穿透拉取新周期数据）
+pub(crate) fn has_window_crossed_reset(quota: &AccountQuota, now_secs: i64) -> bool {
+    quota.pools.iter().any(|pool| {
+        [&pool.short_window, &pool.long_window]
+            .into_iter()
+            .flatten()
+            .any(|win| {
+                win.reset_at
+                    .is_some_and(|reset_secs| reset_secs <= now_secs)
+            })
+    })
+}
+
+/// 判断内存直连快照在当前分类策略/单账号刷新间隔内是否仍新鲜可复用
+pub(crate) fn is_direct_cache_fresh(
+    fetched_at: i64,
+    now_secs: i64,
+    refresh_interval_secs: u64,
+    quota: &AccountQuota,
+) -> bool {
+    let interval = refresh_interval_secs.max(15) as i64;
+    now_secs.saturating_sub(fetched_at) < interval && !has_window_crossed_reset(quota, now_secs)
+}
+
+/// 直连失败后的自动退避冷却（避免 60s 后台轮询持续轰炸 401/超时接口；手动刷新始终绕过冷却）
+pub(crate) fn is_direct_retry_cooling_down(
+    last_attempt_at: i64,
+    now_secs: i64,
+    refresh_interval_secs: u64,
+) -> bool {
+    let backoff = refresh_interval_secs.clamp(60, 300) as i64;
+    now_secs.saturating_sub(last_attempt_at) < backoff
+}
+
+fn prepare_cached_quota(
+    mut quota: AccountQuota,
+    account: &AccountConfig,
+    accent_hex: String,
+    now_secs: i64,
+) -> AccountQuota {
+    normalize_expired_pools(&mut quota.pools, now_secs);
+    let detected_tier = build_tier_badge(quota.plan_label.as_deref(), None);
+    quota.apply_account_metadata(account, accent_hex, detected_tier);
+    quota
+}
+
+fn read_direct_cache(
+    account: &AccountConfig,
+    accent_hex: String,
+    policy: &EffectivePolicy,
+    now_secs: i64,
+    require_fresh: bool,
+) -> Option<AccountQuota> {
+    let cache = DIRECT_QUOTA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let fp = DirectCacheFingerprint::from_account(account, policy);
+    let guard = cache.lock().ok()?;
+    let entry = guard.get(&account.id)?;
+    if entry.fingerprint != fp {
+        return None;
+    }
+    let quota = entry.quota.as_ref()?;
+    if require_fresh
+        && !is_direct_cache_fresh(
+            entry.fetched_at,
+            now_secs,
+            policy.refresh_interval_secs,
+            quota,
+        )
+    {
+        return None;
+    }
+    Some(prepare_cached_quota(
+        quota.clone(),
+        account,
+        accent_hex,
+        now_secs,
+    ))
+}
+
+fn is_direct_in_failure_cooldown(
+    account: &AccountConfig,
+    policy: &EffectivePolicy,
+    now_secs: i64,
+) -> bool {
+    let cache = DIRECT_QUOTA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let fp = DirectCacheFingerprint::from_account(account, policy);
+    let Ok(guard) = cache.lock() else {
+        return false;
+    };
+    let Some(entry) = guard.get(&account.id) else {
+        return false;
+    };
+    entry.fingerprint == fp
+        && entry.last_attempt_at > entry.fetched_at
+        && is_direct_retry_cooling_down(
+            entry.last_attempt_at,
+            now_secs,
+            policy.refresh_interval_secs,
+        )
+}
+
+fn store_direct_cache_success(
+    account: &AccountConfig,
+    policy: &EffectivePolicy,
+    quota: &AccountQuota,
+    now_secs: i64,
+) {
+    let cache = DIRECT_QUOTA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let fp = DirectCacheFingerprint::from_account(account, policy);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            account.id.clone(),
+            DirectCacheEntry {
+                fingerprint: fp,
+                quota: Some(quota.clone()),
+                fetched_at: now_secs,
+                last_attempt_at: now_secs,
+            },
+        );
+    }
+}
+
+fn record_direct_cache_failure(account: &AccountConfig, policy: &EffectivePolicy, now_secs: i64) {
+    let cache = DIRECT_QUOTA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let fp = DirectCacheFingerprint::from_account(account, policy);
+    if let Ok(mut guard) = cache.lock() {
+        match guard.get_mut(&account.id) {
+            Some(existing) if existing.fingerprint == fp => {
+                existing.last_attempt_at = now_secs;
+            }
+            _ => {
+                guard.insert(
+                    account.id.clone(),
+                    DirectCacheEntry {
+                        fingerprint: fp,
+                        quota: None,
+                        fetched_at: 0,
+                        last_attempt_at: now_secs,
+                    },
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_direct_quota_cache_for_test() {
+    if let Some(cache) = DIRECT_QUOTA_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.clear();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_direct_quota_cache_for_test(
+    account: &AccountConfig,
+    policy: &EffectivePolicy,
+    quota: AccountQuota,
+    fetched_at: i64,
+) {
+    store_direct_cache_success(account, policy, &quota, fetched_at);
+}
+
+#[cfg(test)]
+pub(crate) fn read_fresh_direct_cache_for_test(
+    account: &AccountConfig,
+    accent_hex: String,
+    policy: &EffectivePolicy,
+    now_secs: i64,
+) -> Option<AccountQuota> {
+    read_direct_cache(account, accent_hex, policy, now_secs, true)
+}
+
+/// 比较 L1 Kettu 与 L2 本地 CLI 两份新鲜缓存，优先采用更新鲜的一份
+pub(crate) fn pick_fresher_cache(
+    l1: Option<AccountQuota>,
+    l2: Option<AccountQuota>,
+) -> Option<AccountQuota> {
+    match (l1, l2) {
+        (Some(a), Some(b)) => {
+            if b.synced_at > a.synced_at {
+                Some(b)
+            } else {
+                Some(a)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
 
 /// 按代理地址缓存复用 reqwest::Client 连接池，避免每轮刷新重复初始化 TLS
 fn resolve_http_client(policy: &EffectivePolicy) -> Result<Client, String> {
@@ -100,6 +331,7 @@ pub async fn fetch_single_account(
         .ok_or_else(|| "未找到目标订阅账号".to_string())?;
     let policy = resolve_effective_policy(config, account);
     let accent = resolve_account_accent(config, account);
+    let now_secs = Utc::now().timestamp();
 
     match fetch_l3_direct(account, accent.clone(), &policy).await {
         Ok(mut quota) => {
@@ -110,13 +342,13 @@ pub async fn fetch_single_account(
             {
                 merge_kettu_identity_fields(&mut quota, &kettu_meta);
             }
+            store_direct_cache_success(account, &policy, &quota, now_secs);
             Ok(quota)
         }
         Err(DirectFetchError::MissingToken) => {
-            if let Some(quota) = read_l1_kettu_cache(account, accent.clone(), u64::MAX / 2) {
-                return Ok(quota);
-            }
-            if let Some(quota) = read_l2_local_agent_cache(account, accent, u64::MAX / 2) {
+            let l1 = read_l1_kettu_cache(account, accent.clone(), u64::MAX / 2);
+            let l2 = read_l2_local_agent_cache(account, accent, u64::MAX / 2);
+            if let Some(quota) = pick_fresher_cache(l1, l2) {
                 return Ok(quota);
             }
             let hint = if account.provider.is_api_key_provider() {
@@ -130,13 +362,9 @@ pub async fn fetch_single_account(
     }
 }
 
-pub fn resolve_l1_kettu_ttl_secs(account: &AccountConfig, policy: &EffectivePolicy) -> u64 {
-    if account.provider.is_api_key_provider() {
-        policy.cache_ttl_secs
-    } else {
-        // 本地 OAuth 订阅由 Kettu 对话刷新 observed_at，常规轮询只要有非空池即直接复用，不因短 TTL 无故穿透远程接口
-        u64::MAX / 2
-    }
+/// 统一按分类策略/单账号 `cache_ttl_secs` 控制 L1 本地快照有效期（过期后由 L2/受节流 L3 兜底，无 Token 则平滑回退旧快照）
+pub fn resolve_l1_kettu_ttl_secs(_account: &AccountConfig, policy: &EffectivePolicy) -> u64 {
+    policy.cache_ttl_secs.max(15)
 }
 
 pub fn merge_kettu_identity_fields(target: &mut AccountQuota, kettu_fallback: &AccountQuota) {
@@ -158,6 +386,7 @@ async fn fetch_account_quota_with_snapshot(
     force_direct: bool,
     kettu_snapshot: Option<&KettuAgentsSnapshot>,
 ) -> AccountQuota {
+    let now_secs = Utc::now().timestamp();
     let read_l1 = |ttl_secs: u64| -> Option<AccountQuota> {
         kettu_snapshot.and_then(|snap| {
             read_l1_kettu_cache_from_snapshot(snap, account, accent_hex.clone(), ttl_secs)
@@ -165,14 +394,40 @@ async fn fetch_account_quota_with_snapshot(
     };
 
     if !force_direct {
+        // 1. 优先读取未过期的 L1 Kettu 与 L2 本地 CLI 缓存，两者皆命中时择更新鲜的一份（零网络请求）
         let l1_ttl = resolve_l1_kettu_ttl_secs(account, policy);
-        if let Some(quota) = read_l1(l1_ttl) {
-            return quota;
+        let fresh_l1 = read_l1(l1_ttl);
+        let fresh_l2 =
+            read_l2_local_agent_cache(account, accent_hex.clone(), policy.cache_ttl_secs.max(15));
+        if let Some(local_fresh) = pick_fresher_cache(fresh_l1, fresh_l2) {
+            return local_fresh;
         }
-        if let Some(quota) =
-            read_l2_local_agent_cache(account, accent_hex.clone(), policy.cache_ttl_secs)
+
+        // 2. 本地缓存未命中或已过期时，优先复用分类策略刷新间隔内的内存直连快照（避免每 60s 重复直连 API）
+        if let Some(mut cached_direct) =
+            read_direct_cache(account, accent_hex.clone(), policy, now_secs, true)
         {
-            return quota;
+            if (cached_direct.masked_email.is_none()
+                || cached_direct.raw_email.is_none()
+                || cached_direct.tier_badge.is_none())
+                && let Some(kettu_meta) = read_l1(u64::MAX / 2)
+            {
+                merge_kettu_identity_fields(&mut cached_direct, &kettu_meta);
+            }
+            return cached_direct;
+        }
+
+        // 3. 若上次后台直连刚失败处于冷却期，先平滑返回已有旧快照（L1/L2/上次直连），避免每 60s 重复轰炸故障接口
+        if is_direct_in_failure_cooldown(account, policy, now_secs) {
+            let stale_local = pick_fresher_cache(
+                read_l1(u64::MAX / 2),
+                read_l2_local_agent_cache(account, accent_hex.clone(), u64::MAX / 2),
+            );
+            if let Some(stale) = stale_local
+                .or_else(|| read_direct_cache(account, accent_hex.clone(), policy, now_secs, false))
+            {
+                return stale;
+            }
         }
     }
 
@@ -185,16 +440,16 @@ async fn fetch_account_quota_with_snapshot(
             {
                 merge_kettu_identity_fields(&mut quota, &kettu_meta);
             }
+            store_direct_cache_success(account, policy, &quota, now_secs);
             quota
         }
         Err(DirectFetchError::MissingToken) => {
-            if let Some(stale) = read_l1(u64::MAX / 2) {
+            let stale_local = pick_fresher_cache(
+                read_l1(u64::MAX / 2),
+                read_l2_local_agent_cache(account, accent_hex.clone(), u64::MAX / 2),
+            );
+            if let Some(stale) = stale_local {
                 return stale;
-            }
-            if let Some(stale_l2) =
-                read_l2_local_agent_cache(account, accent_hex.clone(), u64::MAX / 2)
-            {
-                return stale_l2;
             }
             let hint = if account.provider.is_api_key_provider() {
                 "请在设置中填写 API Key".to_string()
@@ -204,8 +459,15 @@ async fn fetch_account_quota_with_snapshot(
             AccountQuota::empty(account, accent_hex, Some(hint))
         }
         Err(DirectFetchError::Failed(err)) => {
-            if let Some(mut stale) = read_l1(u64::MAX / 2) {
-                stale.error = Some(format!("接口刷新失败，展示本地缓存: {err}"));
+            record_direct_cache_failure(account, policy, now_secs);
+            let stale_local = pick_fresher_cache(
+                read_l1(u64::MAX / 2),
+                read_l2_local_agent_cache(account, accent_hex.clone(), u64::MAX / 2),
+            );
+            if let Some(mut stale) = stale_local
+                .or_else(|| read_direct_cache(account, accent_hex.clone(), policy, now_secs, false))
+            {
+                stale.error = Some(format!("接口刷新失败，展示上次缓存: {err}"));
                 return stale;
             }
             AccountQuota::empty(account, accent_hex, Some(err))
