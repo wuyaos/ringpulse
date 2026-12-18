@@ -1,61 +1,21 @@
 //! 贴边自动隐藏（全宽唤醒带 + 非对称物理曲线引擎）、同显示器全屏应用避让检测、屏幕光标读取与右键菜单防越界坐标计算。
 
+use gpui_kit::base::motion::Easing;
+
 use crate::data::model::{DockSide, MotionMode};
 
 use super::PhysicalRect;
 
-/// Fluent 平滑减速贝塞尔曲线 `cubic-bezier(0.16, 1.0, 0.3, 1.0)`（前段均匀提速、后段丝滑落位，消除过陡起跳顿挫感）
+/// Fluent 平滑减速贝塞尔曲线 `cubic-bezier(0.16, 1.0, 0.3, 1.0)`（直接复用 `gpui_kit::base::motion::Easing`）
 pub fn eval_fluent_curve(progress: f32) -> f32 {
-    let t = progress.clamp(0.0, 1.0);
-    if t <= 0.0 {
-        return 0.0;
+    Easing::CubicBezier {
+        x1: 0.16,
+        y1: 1.0,
+        x2: 0.3,
+        y2: 1.0,
     }
-    if t >= 1.0 {
-        return 1.0;
-    }
-    const X1: f32 = 0.16;
-    const Y1: f32 = 1.0;
-    const X2: f32 = 0.3;
-    const Y2: f32 = 1.0;
-
-    let sample_x = |u: f32| -> f32 {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * u * X1 + 3.0 * inv * u * u * X2 + u * u * u
-    };
-    let sample_dx = |u: f32| -> f32 {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * X1 + 6.0 * inv * u * (X2 - X1) + 3.0 * u * u * (1.0 - X2)
-    };
-    let sample_y = |u: f32| -> f32 {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * u * Y1 + 3.0 * inv * u * u * Y2 + u * u * u
-    };
-
-    let mut u = t;
-    let mut low = 0.0_f32;
-    let mut high = 1.0_f32;
-    for _ in 0..8 {
-        let x = sample_x(u);
-        let err = x - t;
-        if err.abs() < 1e-6 {
-            break;
-        }
-        if err < 0.0 {
-            low = u;
-        } else {
-            high = u;
-        }
-        let dx = sample_dx(u);
-        if dx.abs() > 1e-6 {
-            let candidate = u - err / dx;
-            if candidate > low && candidate < high {
-                u = candidate;
-                continue;
-            }
-        }
-        u = 0.5 * (low + high);
-    }
-    sample_y(u).clamp(0.0, 1.0)
+    .sample(progress)
+    .clamp(0.0, 1.0)
 }
 
 /// 四档动效与非对称收回窗口动画时长（毫秒）
@@ -83,12 +43,22 @@ pub fn eval_motion_curve(progress: f32, motion_mode: MotionMode, is_retracting: 
         return 1.0;
     }
     if is_retracting {
-        let power = match motion_mode {
-            MotionMode::Crisp => 1.8_f32,
-            MotionMode::Fluent | MotionMode::Spring => 2.2_f32,
+        let curve = match motion_mode {
+            MotionMode::Crisp => Easing::CubicBezier {
+                x1: 0.55,
+                y1: 0.0,
+                x2: 1.0,
+                y2: 0.65,
+            },
+            MotionMode::Fluent | MotionMode::Spring => Easing::CubicBezier {
+                x1: 0.7,
+                y1: 0.0,
+                x2: 1.0,
+                y2: 0.5,
+            },
             MotionMode::Off => unreachable!(),
         };
-        return t.powf(power).clamp(0.0, 1.0);
+        return curve.sample(t).clamp(0.0, 1.0);
     }
     match motion_mode {
         MotionMode::Fluent => eval_fluent_curve(t),

@@ -41,31 +41,7 @@ impl PhysicalRect {
     }
 }
 
-/// 按屏幕宽高比归一化四象限对角线距离选择最近吸附边（16:9/21:9 宽屏下横穿中线绝不误跳顶/底边，拖向上方立刻识别顶边）
-pub fn detect_nearest_side_in_work_area(work: PhysicalRect, cur_x: i32, cur_y: i32) -> DockSide {
-    let w = (work.width.max(1)) as f32;
-    let h = (work.height.max(1)) as f32;
-    let frac_left = ((cur_x - work.x).max(0) as f32) / w;
-    let frac_right = ((work.right() - cur_x).max(0) as f32) / w;
-    let frac_top = ((cur_y - work.y).max(0) as f32) / h;
-    let frac_bottom = ((work.bottom() - cur_y).max(0) as f32) / h;
-
-    let mut best = (frac_left, DockSide::Left);
-    for candidate in [
-        (frac_right, DockSide::Right),
-        (frac_top, DockSide::Top),
-        (frac_bottom, DockSide::Bottom),
-    ] {
-        if candidate.0 < best.0 {
-            best = candidate;
-        }
-    }
-    best.1
-}
-
-/// 归一化四象限 + 滞回防抖拖拽切边判定：
-/// - 屏幕按真实对角线划分为上/下/左/右四个直观象限，拖到上方区域即刻自然识别为顶边（不再必须贴死最顶 64px 才切换）；
-/// - 贴边微调（靠近当前边）与跨对角线边界保留温和滞回（归一化净差 `0.032` 或贴边 `<= 56px` 且物理近 `12px`），既跟手又不抖动。
+/// 边缘吸附带切边判定（拖经屏幕中央始终保持当前横/竖姿态不乱变，仅进入目标屏幕边 `96px` 吸附区时才切换变形）
 pub fn detect_dock_side_with_hysteresis(
     work: PhysicalRect,
     cur_x: i32,
@@ -73,22 +49,11 @@ pub fn detect_dock_side_with_hysteresis(
     current_side: DockSide,
     scale: f32,
 ) -> DockSide {
-    let w = (work.width.max(1)) as f32;
-    let h = (work.height.max(1)) as f32;
-
     let dist_left = (cur_x - work.x).max(0);
     let dist_right = (work.right() - cur_x).max(0);
     let dist_top = (cur_y - work.y).max(0);
     let dist_bottom = (work.bottom() - cur_y).max(0);
 
-    let frac_for = |side: DockSide| -> f32 {
-        match side {
-            DockSide::Left => dist_left as f32 / w,
-            DockSide::Right => dist_right as f32 / w,
-            DockSide::Top => dist_top as f32 / h,
-            DockSide::Bottom => dist_bottom as f32 / h,
-        }
-    };
     let dist_for = |side: DockSide| -> i32 {
         match side {
             DockSide::Left => dist_left,
@@ -98,25 +63,26 @@ pub fn detect_dock_side_with_hysteresis(
         }
     };
 
-    let nearest = detect_nearest_side_in_work_area(work, cur_x, cur_y);
+    let (nearest_dist, nearest) = [
+        (dist_left, DockSide::Left),
+        (dist_right, DockSide::Right),
+        (dist_top, DockSide::Top),
+        (dist_bottom, DockSide::Bottom),
+    ]
+    .into_iter()
+    .min_by_key(|(dist, _)| *dist)
+    .unwrap_or((0, current_side));
+
     if nearest == current_side {
         return current_side;
     }
 
-    let nearest_dist = dist_for(nearest);
+    let edge_capture_band = (96.0 * scale).round().clamp(68.0, 160.0) as i32;
+    let corner_margin = (16.0 * scale).round().max(10.0) as i32;
     let current_dist = dist_for(current_side);
-    let bezel_band = (56.0 * scale).round().max(40.0) as i32;
-    let bezel_margin = (12.0 * scale).round().max(8.0) as i32;
-    // 1. 明确贴近某条目标屏幕边缘时直接响应
-    if nearest_dist <= bezel_band && nearest_dist + bezel_margin < current_dist {
-        return nearest;
-    }
 
-    // 2. 在工作区四象限内拖动：新象限归一化距离明显优于当前边（过对角线缓冲 0.032）即流畅切换
-    let current_frac = frac_for(current_side);
-    let nearest_frac = frac_for(nearest);
-    const QUADRANT_HYSTERESIS: f32 = 0.032;
-    if nearest_frac + QUADRANT_HYSTERESIS < current_frac {
+    // 仅在真正拖入目标边吸附带且明显比当前边更近时才切边，彻底杜绝屏幕中央横竖反复跳变
+    if nearest_dist <= edge_capture_band && nearest_dist + corner_margin < current_dist {
         nearest
     } else {
         current_side

@@ -17,7 +17,7 @@ use crate::platform::edge_autohide::{
 };
 use crate::platform::{
     PhysicalRect, compute_edge_dock_rect_in_work, compute_edge_retracted_rect_in_work,
-    compute_edge_tooltip_rect_in_work, detect_nearest_side_in_work_area,
+    compute_edge_tooltip_rect_in_work, detect_dock_side_with_hysteresis,
 };
 use crate::ui::color_ladder::resolve_slot_ambient_strip_color;
 use crate::ui::format::{format_account_meta_line, format_account_meta_line_with_state};
@@ -387,19 +387,19 @@ fn four_edge_dock_and_retracted_geometry_clamps_within_work_area() {
     let gap = (4.0 * scale).round() as i32;
 
     assert_eq!(
-        detect_nearest_side_in_work_area(work, 12, 700),
+        detect_dock_side_with_hysteresis(work, 12, 700, DockSide::Right, scale),
         DockSide::Left
     );
     assert_eq!(
-        detect_nearest_side_in_work_area(work, 2550, 700),
+        detect_dock_side_with_hysteresis(work, 2550, 700, DockSide::Left, scale),
         DockSide::Right
     );
     assert_eq!(
-        detect_nearest_side_in_work_area(work, 1280, 10),
+        detect_dock_side_with_hysteresis(work, 1280, 10, DockSide::Right, scale),
         DockSide::Top
     );
     assert_eq!(
-        detect_nearest_side_in_work_area(work, 1280, 1370),
+        detect_dock_side_with_hysteresis(work, 1280, 1370, DockSide::Right, scale),
         DockSide::Bottom
     );
 
@@ -845,7 +845,7 @@ fn fluent_curve_and_asymmetric_motion_boundaries() {
         1.0
     ));
 
-    // 归一化四象限 + 滞回防抖拖拽切边验证：
+    // 边缘吸附带切边验证（屏幕中央保持当前横/竖姿态不乱变，进入 96px 目标边吸附带才切换）：
     // 1. 沿右边垂直调整 (1870, 200) 保持 Right；右上角贴右边 (1890, 35) 不抖动
     assert_eq!(
         crate::platform::detect_dock_side_with_hysteresis(work, 1870, 200, DockSide::Right, 1.0),
@@ -855,24 +855,31 @@ fn fluent_curve_and_asymmetric_motion_boundaries() {
         crate::platform::detect_dock_side_with_hysteresis(work, 1890, 35, DockSide::Right, 1.0),
         DockSide::Right
     );
-    // 2. 拖到屏幕上方象限 (1400, 140) 无需贴死最顶 64px 即刻识别为 Top
+    // 2. 拖到屏幕中央任意位置（即使跨过中线或偏上）始终保持当前 Right 不横竖乱变
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(work, 1400, 140, DockSide::Right, 1.0),
-        DockSide::Top
+        crate::platform::detect_dock_side_with_hysteresis(work, 1400, 220, DockSide::Right, 1.0),
+        DockSide::Right
     );
-    // 3. 16:9 宽屏横向从右拖向左经过中线 (1200, 520) 保持 Right，越过中线后 (800, 520) 直接切 Left 不误跳顶/底
     assert_eq!(
         crate::platform::detect_dock_side_with_hysteresis(work, 1200, 520, DockSide::Right, 1.0),
         DockSide::Right
     );
     assert_eq!(
         crate::platform::detect_dock_side_with_hysteresis(work, 800, 520, DockSide::Right, 1.0),
+        DockSide::Right
+    );
+    // 3. 明确拖入左边/顶边/底边 96px 吸附带时流畅切边
+    assert_eq!(
+        crate::platform::detect_dock_side_with_hysteresis(work, 40, 520, DockSide::Right, 1.0),
         DockSide::Left
     );
-    // 4. 明确贴近顶边 (1850, 20) 立即切换 Top
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(work, 1850, 20, DockSide::Right, 1.0),
+        crate::platform::detect_dock_side_with_hysteresis(work, 960, 40, DockSide::Right, 1.0),
         DockSide::Top
+    );
+    assert_eq!(
+        crate::platform::detect_dock_side_with_hysteresis(work, 960, 1000, DockSide::Right, 1.0),
+        DockSide::Bottom
     );
 }
 
@@ -1386,4 +1393,33 @@ fn ux_motion_invariants_retract_accelerate_gap_continuity_and_stable_keys() {
         stable_id_hash("codex-primary")
     );
     assert_ne!(stable_id_hash("codex-primary"), stable_id_hash("agy-2077"));
+
+    // 4. 设置页账号稳定置顶（已启用在前、已停用在后）与拖拽重排（含跨组自动启停）
+    use crate::ui::views::settings_accounts::{
+        reorder_accounts_by_id, sort_accounts_enabled_first,
+    };
+    let mut a1 = AccountConfig::new_blank(1);
+    a1.id = "a1".into();
+    a1.enabled = false;
+    let mut a2 = AccountConfig::new_blank(2);
+    a2.id = "a2".into();
+    a2.enabled = true;
+    let mut a3 = AccountConfig::new_blank(3);
+    a3.id = "a3".into();
+    a3.enabled = true;
+    let mut list = vec![a1, a2, a3];
+    sort_accounts_enabled_first(&mut list);
+    let ids: Vec<&str> = list.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, vec!["a2", "a3", "a1"]);
+
+    // 同组内拖动：a2 拖到 a3 位置 -> [a3, a2, a1]
+    assert!(reorder_accounts_by_id(&mut list, "a2", "a3"));
+    let ids: Vec<&str> = list.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, vec!["a3", "a2", "a1"]);
+
+    // 跨组拖动：停用的 a1 拖到启用的 a3 上 -> 自动启用并置顶
+    assert!(reorder_accounts_by_id(&mut list, "a1", "a3"));
+    let ids: Vec<&str> = list.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, vec!["a1", "a3", "a2"]);
+    assert!(list[0].enabled);
 }

@@ -71,6 +71,7 @@ pub enum PanelMode {
 #[derive(Debug, Clone, Default)]
 pub struct EdgeTooltipState {
     pub visible: bool,
+    pub pinned: bool,
     pub account_id: Option<String>,
     pub slot_center_x: i32,
     pub slot_center_y: i32,
@@ -479,37 +480,6 @@ impl AppStore {
         }
     }
 
-    /// 左键单击贴边微签栏圆环：明确负责切换整个主面板的展开/收起（不受 1.8s 视觉高亮过期影响！）
-    pub fn on_edge_slot_clicked(&mut self, account_id: Option<String>, cx: &mut Context<Self>) {
-        self.hide_edge_tooltip(cx);
-        if self.panel_mode == PanelMode::Main {
-            if let Some(next_id) = account_id.as_deref()
-                && let Some(prev_id) = self.focused_edge_account_id.as_deref()
-                && prev_id != next_id
-            {
-                self.active_provider_filter = None;
-                self.focused_edge_account_id = Some(next_id.to_string());
-                self.set_highlighted_account(Some(next_id.to_string()), cx);
-                self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
-                self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
-                cx.notify();
-                return;
-            }
-            self.hide_panel(cx);
-            return;
-        }
-        self.active_provider_filter = None;
-        self.panel_mode = PanelMode::Main;
-        self.panel_opened_from_edge = true;
-        self.entrance_generation = self.entrance_generation.wrapping_add(1);
-        self.focused_edge_account_id = account_id.clone();
-        self.set_highlighted_account(account_id, cx);
-        self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
-        self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
-        self.sync_clock_ticker(cx);
-        cx.notify();
-    }
-
     fn set_highlighted_account(&mut self, account_id: Option<String>, cx: &mut Context<Self>) {
         self.highlighted_account_id = account_id;
         if self.highlighted_account_id.is_some() {
@@ -531,7 +501,7 @@ impl AppStore {
         }
     }
 
-    /// 悬停圆环仅在完整主面板/设置未展开时显示独立单卡小弹窗，杜绝双窗叠弹混乱
+    /// 悬停圆环仅在完整主面板/设置未展开且未固定单卡时显示独立单卡小弹窗，杜绝双窗叠弹混乱
     pub fn show_edge_tooltip(
         &mut self,
         account_id: String,
@@ -542,6 +512,7 @@ impl AppStore {
         if is_context_menu_open()
             || self.is_edge_retracted
             || self.fullscreen_hidden
+            || self.edge_tooltip.pinned
             || matches!(self.panel_mode, PanelMode::Main | PanelMode::Settings)
         {
             return;
@@ -555,6 +526,40 @@ impl AppStore {
         }
         self.edge_tooltip = EdgeTooltipState {
             visible: true,
+            pinned: false,
+            account_id: Some(account_id),
+            slot_center_x,
+            slot_center_y,
+        };
+        self.sync_clock_ticker(cx);
+        cx.notify();
+    }
+
+    /// 左键单击贴边微签圆环：固定或取消固定该账号的紧凑单卡（不弹整个主面板）
+    pub fn toggle_pin_edge_tooltip(
+        &mut self,
+        account_id: String,
+        slot_center_x: i32,
+        slot_center_y: i32,
+        cx: &mut Context<Self>,
+    ) {
+        if is_context_menu_open()
+            || self.is_edge_retracted
+            || self.fullscreen_hidden
+            || matches!(self.panel_mode, PanelMode::Main | PanelMode::Settings)
+        {
+            return;
+        }
+        if self.edge_tooltip.visible
+            && self.edge_tooltip.pinned
+            && self.edge_tooltip.account_id.as_deref() == Some(account_id.as_str())
+        {
+            self.hide_edge_tooltip(cx);
+            return;
+        }
+        self.edge_tooltip = EdgeTooltipState {
+            visible: true,
+            pinned: true,
             account_id: Some(account_id),
             slot_center_x,
             slot_center_y,
@@ -564,8 +569,9 @@ impl AppStore {
     }
 
     pub fn hide_edge_tooltip(&mut self, cx: &mut Context<Self>) {
-        if self.edge_tooltip.visible {
+        if self.edge_tooltip.visible || self.edge_tooltip.pinned {
             self.edge_tooltip.visible = false;
+            self.edge_tooltip.pinned = false;
             self.sync_clock_ticker(cx);
             cx.notify();
         }
@@ -717,6 +723,7 @@ impl AppStore {
             self.is_edge_retracted = retracted;
             if retracted {
                 self.edge_tooltip.visible = false;
+                self.edge_tooltip.pinned = false;
             }
             self.sync_clock_ticker(cx);
             cx.notify();
@@ -728,6 +735,7 @@ impl AppStore {
             self.fullscreen_hidden = hidden;
             if hidden {
                 self.edge_tooltip.visible = false;
+                self.edge_tooltip.pinned = false;
             }
             self.sync_clock_ticker(cx);
             cx.notify();

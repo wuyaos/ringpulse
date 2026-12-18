@@ -147,7 +147,7 @@ impl EdgeTooltipPopup {
                     return;
                 };
                 if need_backdrop_update {
-                    win32::set_click_through_no_activate_style(tip_hwnd);
+                    win32::set_popover_no_activate_style(tip_hwnd);
                     win32::set_always_on_top(tip_hwnd, true);
                     // 首次仅 8px 轻柔滑出保持最终材质，避免结束后切回 Acrylic 产生亮度跳变
                     win32::apply_dwm_backdrop(tip_hwnd, material, opacity_pct, false, false);
@@ -303,8 +303,8 @@ pub fn estimate_popover_card_height_px(quota: &AccountQuota) -> f32 {
             bars_h.max(ring_h)
         })
         .sum();
-    let dividers_h = (quota.pools.len().saturating_sub(1) as f32) * 15.0;
-    (HEADER_CHROME_PX + pools_h + dividers_h + 4.0).max(106.0)
+    let pool_gaps_h = (quota.pools.len().saturating_sub(1) as f32) * 8.0;
+    (HEADER_CHROME_PX + pools_h + pool_gaps_h + 4.0).max(106.0)
 }
 
 impl Render for EdgeTooltipPopup {
@@ -316,7 +316,9 @@ impl Render for EdgeTooltipPopup {
             view_mode,
             center_pct_mode,
             now_secs,
+            is_pinned,
             is_refreshing,
+            in_refresh_cooldown,
             needs_retry_hint,
             quota_opt,
         ) = {
@@ -327,15 +329,16 @@ impl Render for EdgeTooltipPopup {
                 .as_deref()
                 .and_then(|id| store.quotas.iter().find(|q| q.account_id == id))
                 .cloned();
-            let (is_refreshing, needs_retry_hint) = quota
+            let (is_refreshing, in_cooldown, needs_retry_hint) = quota
                 .as_ref()
                 .map(|q| {
                     (
                         store.refreshing_account_ids.contains(&q.account_id),
+                        store.is_account_in_refresh_cooldown(&q.account_id),
                         store.transient_retry_account_ids.contains(&q.account_id),
                     )
                 })
-                .unwrap_or((false, false));
+                .unwrap_or((false, false, false));
             (
                 store.config.appearance.material,
                 store.config.appearance.backdrop_opacity_pct,
@@ -343,7 +346,9 @@ impl Render for EdgeTooltipPopup {
                 store.config.appearance.view_mode,
                 store.config.appearance.center_pct_mode,
                 store.clock_now_secs,
+                store.edge_tooltip.pinned,
                 is_refreshing,
+                in_cooldown,
                 needs_retry_hint,
                 quota,
             )
@@ -357,6 +362,8 @@ impl Render for EdgeTooltipPopup {
                 .into_any_element();
         };
 
+        let weak_store = self.store.downgrade();
+        let acc_id = quota.account_id.clone();
         render_quota_card(
             0,
             &quota,
@@ -367,14 +374,18 @@ impl Render for EdgeTooltipPopup {
                 backdrop_opacity_pct: opacity_pct,
                 motion_mode,
                 layout_mode: CardLayoutMode::EdgePopover,
-                highlighted: false,
+                highlighted: is_pinned,
                 is_refreshing,
-                in_refresh_cooldown: false,
+                in_refresh_cooldown,
                 needs_retry_hint,
                 now_secs,
                 opacity: 1.0,
                 offset_y_px: 0.0,
-                on_refresh: None,
+                on_refresh: Some(Box::new(move |_window, cx| {
+                    let _ = weak_store.update(cx, |s, cx| {
+                        s.trigger_single_account_refresh(acc_id.clone(), cx)
+                    });
+                })),
             },
             window,
             cx,
@@ -420,7 +431,7 @@ pub fn spawn_edge_tooltip_window(
             cx.foreground_executor()
                 .spawn(async move {
                     let scale = win32::dpi_scale(hwnd);
-                    win32::set_click_through_no_activate_style(hwnd);
+                    win32::set_popover_no_activate_style(hwnd);
                     win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
                     win32::set_client_screen_rect(
                         hwnd,

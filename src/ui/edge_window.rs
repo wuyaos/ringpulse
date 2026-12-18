@@ -216,11 +216,80 @@ impl EdgeDockWindow {
 
     fn clear_hover_immediately(&mut self, cx: &mut Context<Self>) {
         self.cancel_hover_tasks();
-        if self.hovered_slot_idx.is_some() || self.store.read(cx).edge_tooltip.visible {
+        let is_pinned = self.store.read(cx).edge_tooltip.pinned;
+        if self.hovered_slot_idx.is_some()
+            || (!is_pinned && self.store.read(cx).edge_tooltip.visible)
+        {
             self.hovered_slot_idx = None;
-            self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+            if !is_pinned {
+                self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+            }
             cx.notify();
         }
+    }
+
+    /// 判定物理光标是否位于悬停单卡窗口内，或正在穿过贴边微签与单卡之间的 12px 过渡走廊
+    fn is_cursor_in_popover_or_bridge(
+        &self,
+        edge_rect: PhysicalRect,
+        cur_x: i32,
+        cur_y: i32,
+        cx: &App,
+    ) -> bool {
+        if !self.store.read(cx).edge_tooltip.visible {
+            return false;
+        }
+        let Some(tip_hwnd) = win32::tooltip_hwnd() else {
+            return false;
+        };
+        let Some(tip_rect) = win32::get_client_screen_rect(tip_hwnd) else {
+            return false;
+        };
+        let pad = (6.0 * win32::dpi_scale(tip_hwnd)).round().max(4.0) as i32;
+        let inside_tip = cur_x >= tip_rect.x - pad
+            && cur_x <= tip_rect.right() + pad
+            && cur_y >= tip_rect.y - pad
+            && cur_y <= tip_rect.bottom() + pad;
+        if inside_tip {
+            return true;
+        }
+        let side = self.store.read(cx).config.appearance.dock_side;
+        if side.is_horizontal() {
+            let min_y = edge_rect.y.min(tip_rect.y);
+            let max_y = edge_rect.bottom().max(tip_rect.bottom());
+            cur_y >= min_y
+                && cur_y <= max_y
+                && cur_x >= tip_rect.x - pad
+                && cur_x <= tip_rect.right() + pad
+        } else {
+            let min_x = edge_rect.x.min(tip_rect.x);
+            let max_x = edge_rect.right().max(tip_rect.right());
+            cur_x >= min_x
+                && cur_x <= max_x
+                && cur_y >= tip_rect.y - pad
+                && cur_y <= tip_rect.bottom() + pad
+        }
+    }
+
+    fn compute_slot_screen_center(&self, idx: usize, cx: &App) -> Option<(i32, i32)> {
+        let hwnd = win32::edge_hwnd()?;
+        let edge_rect = win32::get_client_screen_rect(hwnd)?;
+        let scale = win32::dpi_scale(hwnd);
+        let s = self.store.read(cx);
+        let (visible, _) =
+            filter_edge_dock_accounts(&s.quotas, s.config.appearance.collapse_idle_in_dock);
+        let (offset_x, offset_y) = compute_slot_center_point_logical_px(
+            &visible,
+            idx,
+            s.config.appearance.dock_side,
+            s.config.appearance.dock_size,
+            s.config.appearance.edge_countdown_mode,
+            s.config.appearance.agy_pool_view,
+        );
+        Some((
+            edge_rect.x + (offset_x * scale).round() as i32,
+            edge_rect.y + (offset_y * scale).round() as i32,
+        ))
     }
 
     fn compute_geometry_for_side(&self, side: DockSide, cx: &App) -> (f32, f32) {
@@ -412,7 +481,6 @@ impl EdgeDockWindow {
     /// （严格在 `weak_view.update` 借用期外执行 `SetWindowPos`，杜绝重入 `WM_MOVE/WM_SIZE` 丢帧与跨边变形裁剪！）
     pub fn on_slot_mouse_down(&mut self, account_id: Option<String>, cx: &mut Context<Self>) {
         self.cancel_hover_tasks();
-        self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
         if self.store.read(cx).is_edge_retracted || self.retract_animating || self.drag.is_some() {
             return;
         }
@@ -670,8 +738,25 @@ impl EdgeDockWindow {
         let pressed_id = self.pressed_account_id.take();
         cx.notify();
         if !drag.dragging {
-            self.store
-                .update(cx, |s, cx| s.on_edge_slot_clicked(pressed_id, cx));
+            if let Some(acc_id) = pressed_id {
+                let slot_idx = {
+                    let s = self.store.read(cx);
+                    let (visible, _) = filter_edge_dock_accounts(
+                        &s.quotas,
+                        s.config.appearance.collapse_idle_in_dock,
+                    );
+                    visible.iter().position(|q| q.account_id == acc_id)
+                };
+                if let Some(idx) = slot_idx
+                    && let Some((cx_pos, cy_pos)) = self.compute_slot_screen_center(idx, cx)
+                {
+                    self.store.update(cx, |s, cx| {
+                        s.toggle_pin_edge_tooltip(acc_id, cx_pos, cy_pos, cx);
+                    });
+                }
+            } else if self.store.read(cx).edge_tooltip.pinned {
+                self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+            }
             return;
         }
         if let Some(hwnd) = win32::edge_hwnd() {
@@ -819,9 +904,19 @@ impl EdgeDockWindow {
                     let _ = weak_view.update(cx, |this, cx| {
                         this.hover_hide_task = None;
                         if this.hovered_slot_idx == Some(idx) {
-                            this.hovered_slot_idx = None;
-                            this.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
-                            cx.notify();
+                            let keep_for_popover = this.store.read(cx).edge_tooltip.pinned
+                                || win32::edge_hwnd()
+                                    .and_then(win32::get_client_screen_rect)
+                                    .zip(win32::get_cursor_screen_pos())
+                                    .is_some_and(|(er, (px, py))| {
+                                        this.is_cursor_in_popover_or_bridge(er, px, py, cx)
+                                    });
+                            if keep_for_popover {
+                                this.hovered_slot_idx = None;
+                                cx.notify();
+                            } else {
+                                this.clear_hover_immediately(cx);
+                            }
                         }
                     });
                 }));
@@ -848,28 +943,9 @@ impl EdgeDockWindow {
         account_id: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(hwnd) = win32::edge_hwnd() else {
+        let Some((slot_center_x, slot_center_y)) = self.compute_slot_screen_center(idx, cx) else {
             return;
         };
-        let Some(edge_rect) = win32::get_client_screen_rect(hwnd) else {
-            return;
-        };
-        let scale = win32::dpi_scale(hwnd);
-        let (offset_x, offset_y) = {
-            let s = self.store.read(cx);
-            let (visible, _) =
-                filter_edge_dock_accounts(&s.quotas, s.config.appearance.collapse_idle_in_dock);
-            compute_slot_center_point_logical_px(
-                &visible,
-                idx,
-                s.config.appearance.dock_side,
-                s.config.appearance.dock_size,
-                s.config.appearance.edge_countdown_mode,
-                s.config.appearance.agy_pool_view,
-            )
-        };
-        let slot_center_x = edge_rect.x + (offset_x * scale).round() as i32;
-        let slot_center_y = edge_rect.y + (offset_y * scale).round() as i32;
         self.store.update(cx, |s, cx| {
             s.show_edge_tooltip(account_id, slot_center_x, slot_center_y, cx)
         });
@@ -878,19 +954,24 @@ impl EdgeDockWindow {
     fn apply_hovered_slot(&mut self, idx: usize, account_id: String, cx: &mut Context<Self>) {
         self.hover_hide_task = None;
         let slot_changed = self.hovered_slot_idx != Some(idx);
-        let (tooltip_already_visible, same_tooltip_account) = {
+        let (tooltip_already_visible, tooltip_pinned, same_tooltip_account) = {
             let tip = &self.store.read(cx).edge_tooltip;
             (
                 tip.visible,
+                tip.pinned,
                 tip.account_id.as_deref() == Some(account_id.as_str()),
             )
         };
-        if !slot_changed && tooltip_already_visible && same_tooltip_account {
-            return;
-        }
         if slot_changed {
             self.hovered_slot_idx = Some(idx);
             cx.notify();
+        }
+        // 单卡已固定时，悬停其他圆环不强行抢占，需再次单击切换或点击外部解除固定
+        if tooltip_pinned {
+            return;
+        }
+        if !slot_changed && tooltip_already_visible && same_tooltip_account {
+            return;
         }
         if tooltip_already_visible {
             self.hover_show_task = None;
@@ -953,16 +1034,43 @@ impl EdgeDockWindow {
         let Some(rect) = win32::get_client_screen_rect(hwnd) else {
             return false;
         };
-        let inside =
+        let inside_edge =
             cur_x >= rect.x && cur_x <= rect.right() && cur_y >= rect.y && cur_y <= rect.bottom();
-        if !inside || !win32::is_window_at_point_unobstructed(hwnd, cur_x, cur_y) {
+        let in_popover = self.is_cursor_in_popover_or_bridge(rect, cur_x, cur_y, cx);
+        let is_pinned = self.store.read(cx).edge_tooltip.pinned;
+
+        // 固定单卡态：按 Esc 或在微签栏+单卡外部点击鼠标任意键立即收起单卡
+        if is_pinned {
+            if win32::is_escape_key_down() {
+                self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+                return false;
+            }
+            if !inside_edge
+                && !in_popover
+                && (win32::is_left_mouse_button_down() || win32::is_right_mouse_button_down())
+            {
+                self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+                return false;
+            }
+        }
+
+        if in_popover && !inside_edge {
+            self.hover_hide_task = None;
+            if self.hovered_slot_idx.is_some() {
+                self.hovered_slot_idx = None;
+                cx.notify();
+            }
+            return true;
+        }
+
+        if !inside_edge || !win32::is_window_at_point_unobstructed(hwnd, cur_x, cur_y) {
             self.clear_hover_immediately(cx);
             let near_pad = (48.0 * win32::dpi_scale(hwnd)).round() as i32;
             let near_dock = cur_x >= rect.x - near_pad
                 && cur_x <= rect.right() + near_pad
                 && cur_y >= rect.y - near_pad
                 && cur_y <= rect.bottom() + near_pad;
-            return near_dock;
+            return near_dock || is_pinned;
         }
         let scale = win32::dpi_scale(hwnd).max(0.5);
         let lx = (cur_x - rect.x) as f32 / scale;
@@ -994,7 +1102,29 @@ impl EdgeDockWindow {
 
     pub fn on_root_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if !hovered {
-            self.clear_hover_immediately(cx);
+            if self.store.read(cx).edge_tooltip.pinned {
+                self.hovered_slot_idx = None;
+                cx.notify();
+                return;
+            }
+            self.hover_show_task = None;
+            self.hover_hide_task = Some(cx.spawn(async move |weak_view, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(HOVER_TOOLTIP_LEAVE_GRACE_MS))
+                    .await;
+                let _ = weak_view.update(cx, |this, cx| {
+                    this.hover_hide_task = None;
+                    let on_popover = win32::edge_hwnd()
+                        .and_then(win32::get_client_screen_rect)
+                        .zip(win32::get_cursor_screen_pos())
+                        .is_some_and(|(er, (px, py))| {
+                            this.is_cursor_in_popover_or_bridge(er, px, py, cx)
+                        });
+                    if !on_popover && !this.store.read(cx).edge_tooltip.pinned {
+                        this.clear_hover_immediately(cx);
+                    }
+                });
+            }));
         }
     }
 
@@ -1570,13 +1700,23 @@ impl EdgeDockWindow {
                             } else {
                                 this.edge_wake_dwell_since = None;
                                 this.require_leave_wake_band = false;
+                                let tip_pinned = this.store.read(cx).edge_tooltip.pinned;
+                                let tip_visible = this.store.read(cx).edge_tooltip.visible;
+                                let cursor_on_popover = tip_visible
+                                    && win32::get_client_screen_rect(hwnd)
+                                        .zip(win32::get_cursor_screen_pos())
+                                        .is_some_and(|(er, (px, py))| {
+                                            this.is_cursor_in_popover_or_bridge(er, px, py, cx)
+                                        });
                                 let cursor_inside =
-                                    win32::is_cursor_in_expanded_dock_zone(hwnd, side);
-                                if !cursor_inside && this.store.read(cx).edge_tooltip.visible {
+                                    win32::is_cursor_in_expanded_dock_zone(hwnd, side)
+                                        || cursor_on_popover;
+                                if !cursor_inside && tip_visible && !tip_pinned {
                                     this.hovered_slot_idx = None;
                                     this.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
                                 }
                                 if panel_locked
+                                    || tip_pinned
                                     || cursor_inside
                                     || this.drag.is_some()
                                     || is_context_menu_open()

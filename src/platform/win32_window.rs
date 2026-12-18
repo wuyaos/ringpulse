@@ -190,17 +190,16 @@ mod native {
         }
     }
 
-    /// 独立悬浮卡片窗样式（WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT），
-    /// 保证鼠标 100% 穿透、绝不抢夺焦点、绝不打断贴边栏自身 hover 状态。
-    pub fn set_click_through_no_activate_style(raw: isize) {
+    /// 独立可交互单卡弹窗样式（`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，显式清除 `WS_EX_TRANSPARENT`）：
+    /// 允许鼠标直接移入点击单卡刷新按钮，同时绝不抢夺前台应用焦点、绝不占用任务栏。
+    pub fn set_popover_no_activate_style(raw: isize) {
         strip_native_caption_buttons(raw);
         let hwnd = to_hwnd(raw);
         unsafe {
             let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let add_flags =
-                (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) as isize;
-            let app_flag = WS_EX_APPWINDOW.0 as isize;
-            let next = (current | add_flags) & !app_flag;
+            let add_flags = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
+            let clear_flags = (WS_EX_APPWINDOW.0 | WS_EX_TRANSPARENT.0) as isize;
+            let next = (current | add_flags) & !clear_flags;
             if next != current {
                 let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
                 let _ = SetWindowPos(
@@ -223,6 +222,15 @@ mod native {
             VK_LBUTTON.0 as i32
         };
         unsafe { (GetAsyncKeyState(primary_vk) as u16 & 0x8000) != 0 }
+    }
+
+    pub fn is_right_mouse_button_down() -> bool {
+        let secondary_vk = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+            VK_LBUTTON.0 as i32
+        } else {
+            VK_RBUTTON.0 as i32
+        };
+        unsafe { (GetAsyncKeyState(secondary_vk) as u16 & 0x8000) != 0 }
     }
 
     pub fn is_escape_key_down() -> bool {
@@ -616,8 +624,11 @@ mod native {
     pub fn strip_native_caption_buttons(_: isize) {}
     pub fn set_retracted_strip_style(_: isize, _: bool) {}
     pub fn set_tool_window_style(_: isize, _: bool) {}
-    pub fn set_click_through_no_activate_style(_: isize) {}
+    pub fn set_popover_no_activate_style(_: isize) {}
     pub fn is_left_mouse_button_down() -> bool {
+        false
+    }
+    pub fn is_right_mouse_button_down() -> bool {
         false
     }
     pub fn is_escape_key_down() -> bool {

@@ -151,15 +151,6 @@ pub fn render_quota_card(
         );
     } else {
         for (pool_idx, pool) in quota.pools.iter().enumerate() {
-            if pool_idx > 0 {
-                pool_rows.push(
-                    div()
-                        .w_full()
-                        .h(px(1.0))
-                        .bg(theme::border_stroke())
-                        .into_any_element(),
-                );
-            }
             let ring_el = render_concentric_ring(
                 ring_id_prefix,
                 idx * 8 + pool_idx,
@@ -243,28 +234,24 @@ pub fn render_quota_card(
     }
 
     let tier_chip = quota.tier_badge.as_deref().map(render_tier_chip);
-    let refresh_btn: Option<AnyElement> = if !is_popover {
-        let refresh_prefix = if layout_mode == CardLayoutMode::TrayFlyout {
-            "flyout-single-refresh"
-        } else {
-            "card-single-refresh"
-        };
-        on_refresh.map(|handler| {
-            render_card_refresh_button(
-                refresh_prefix,
-                idx,
-                is_refreshing,
-                in_refresh_cooldown,
-                motion_mode,
-                move |window, cx| handler(window, cx),
-                window,
-                cx,
-            )
-            .into_any_element()
-        })
-    } else {
-        None
+    let refresh_prefix = match layout_mode {
+        CardLayoutMode::EdgePopover => "popover-single-refresh",
+        CardLayoutMode::TrayFlyout => "flyout-single-refresh",
+        CardLayoutMode::PanelList => "card-single-refresh",
     };
+    let refresh_btn: Option<AnyElement> = on_refresh.map(|handler| {
+        render_card_refresh_button(
+            refresh_prefix,
+            idx,
+            is_refreshing,
+            in_refresh_cooldown,
+            motion_mode,
+            move |window, cx| handler(window, cx),
+            window,
+            cx,
+        )
+        .into_any_element()
+    });
 
     let mut meta_text =
         format_account_meta_line_with_state(quota, now_secs, is_refreshing, needs_retry_hint);
@@ -320,7 +307,9 @@ pub fn render_quota_card(
         theme::card_surface(material, backdrop_opacity_pct)
     };
     let card_border = if is_popover {
-        if is_exhausted {
+        if highlighted {
+            theme::card_highlight_border()
+        } else if is_exhausted {
             theme::border_stroke_exhausted()
         } else {
             theme::edge_dock_border(material, backdrop_opacity_pct)
@@ -387,7 +376,14 @@ pub fn render_quota_card(
             enable_tooltips,
         ))
         .child(div().w_full().h(px(1.0)).bg(theme::border_stroke()))
-        .children(pool_rows)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(if is_compact_card { 8.0 } else { 9.0 }))
+                .children(pool_rows),
+        )
 }
 
 fn short_pool_ring_label(pool_name: Option<&str>, pool_idx: usize) -> String {
