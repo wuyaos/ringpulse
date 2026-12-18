@@ -480,8 +480,13 @@ impl EdgeDockWindow {
     }
 
     /// 左键按下记录起点物理坐标，并启动唯一 DWM 硬件 VSync 光标拖拽泵
-    /// （严格在 `weak_view.update` 借用期外执行 `SetWindowPos`，杜绝重入 `WM_MOVE/WM_SIZE` 丢帧与跨边变形裁剪！）
-    pub fn on_slot_mouse_down(&mut self, account_id: Option<String>, cx: &mut Context<Self>) {
+    /// （严格在 `weak_view.update` 借用期外执行 `SetWindowPos`，换边变形后立即 `window.refresh()` 保证横竖排版零错帧！）
+    pub fn on_slot_mouse_down(
+        &mut self,
+        account_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_hover_tasks();
         if self.store.read(cx).is_edge_retracted || self.retract_animating || self.drag.is_some() {
             return;
@@ -510,7 +515,7 @@ impl EdgeDockWindow {
                 last_side_flip_at: None,
                 dragging: false,
             });
-            self.drag_poll_task = Some(cx.spawn(async move |weak_view, cx| {
+            self.drag_poll_task = Some(cx.spawn_in(window, async move |weak_view, cx| {
                 let bg_exec = cx.background_executor().clone();
                 loop {
                     bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
@@ -540,6 +545,7 @@ impl EdgeDockWindow {
                         break;
                     }
                     // 在完全退出 App/Window 借用后再执行 Win32 移位/变形，GPUI 可同步无损处理 WM_SIZE/WM_MOVE
+                    let mut resized = false;
                     match win32_op {
                         DragWin32Op::None => {}
                         DragWin32Op::MovePos {
@@ -562,6 +568,7 @@ impl EdgeDockWindow {
                                 win32::apply_dwm_backdrop(hwnd, mat, op, false, true);
                             }
                             win32::set_client_screen_rect(hwnd, rect);
+                            resized = true;
                         }
                         DragWin32Op::RestoreCancelled {
                             hwnd,
@@ -571,9 +578,16 @@ impl EdgeDockWindow {
                         } => {
                             if let Some(r) = rect {
                                 win32::set_client_screen_rect(hwnd, r);
+                                resized = true;
                             }
                             win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
                         }
+                    }
+                    if resized {
+                        let _ = weak_view.update_in(cx, |_this, window, cx| {
+                            window.refresh();
+                            cx.notify();
+                        });
                     }
                     if !keep_polling {
                         break;
@@ -690,30 +704,17 @@ impl EdgeDockWindow {
         if let Some(work) =
             win32::get_work_area_at_point(cur_x, cur_y).or_else(|| win32::get_work_area(hwnd))
         {
-            let (cur_w, cur_h) =
-                self.compute_physical_size_for_side(drag.current_side, work, scale, cx);
-            let raw_box = PhysicalRect {
-                x: drag.initial_dock_x + dx,
-                y: drag.initial_dock_y + dy,
-                width: cur_w,
-                height: cur_h,
-            };
             let flip_cooling = drag
                 .last_side_flip_at
                 .is_some_and(|at| at.elapsed() < Duration::from_millis(EDGE_SIDE_FLIP_COOLDOWN_MS));
             let nearest_side = if flip_cooling {
                 drag.current_side
             } else {
-                win32::detect_dock_side_with_hysteresis(
-                    work,
-                    cur_x,
-                    cur_y,
-                    raw_box,
-                    drag.current_side,
-                    scale,
-                )
+                win32::detect_dock_side_with_hysteresis(work, cur_x, cur_y, drag.current_side)
             };
             let side_changed = nearest_side != drag.current_side;
+            let orientation_changed =
+                side_changed && nearest_side.is_horizontal() != drag.current_side.is_horizontal();
             if side_changed {
                 drag.current_side = nearest_side;
                 drag.last_side_flip_at = Some(Instant::now());
@@ -723,28 +724,34 @@ impl EdgeDockWindow {
                     cx.notify();
                 });
             }
-            let (width, height) = if side_changed {
-                self.compute_physical_size_for_side(nearest_side, work, scale, cx)
-            } else {
-                (cur_w, cur_h)
-            };
-            let (raw_x, raw_y) = if side_changed {
+            let (width, height) =
+                self.compute_physical_size_for_side(nearest_side, work, scale, cx);
+            let (raw_x, raw_y) = if orientation_changed {
                 (cur_x - width / 2, cur_y - height / 2)
             } else {
-                (raw_box.x, raw_box.y)
+                (drag.initial_dock_x + dx, drag.initial_dock_y + dy)
             };
+            let max_x = (work.right() - width).max(work.x);
+            let max_y = (work.bottom() - height).max(work.y);
+            let clamped_x = raw_x.clamp(work.x, max_x);
+            let clamped_y = raw_y.clamp(work.y, max_y);
             let target_rect = PhysicalRect {
-                x: raw_x.clamp(work.x, (work.right() - width).max(work.x)),
-                y: raw_y.clamp(work.y, (work.bottom() - height).max(work.y)),
+                x: clamped_x,
+                y: clamped_y,
                 width,
                 height,
             };
             let _ = win32::next_edge_geometry_seq();
-            if side_changed {
-                drag.initial_dock_x = target_rect.x;
-                drag.initial_dock_y = target_rect.y;
+            // 换向或顶墙钳制时立即重锚基准坐标，彻底消除贴边回拉空程
+            if orientation_changed || clamped_x != raw_x {
+                drag.initial_dock_x = clamped_x;
                 drag.press_screen_x = cur_x;
+            }
+            if orientation_changed || clamped_y != raw_y {
+                drag.initial_dock_y = clamped_y;
                 drag.press_screen_y = cur_y;
+            }
+            if orientation_changed {
                 op = DragWin32Op::ResizeRect {
                     hwnd,
                     rect: target_rect,
@@ -802,13 +809,21 @@ impl EdgeDockWindow {
                     s.config.appearance.motion_mode,
                 )
             };
-            // 所见即所得：严格采用拖拽期滞回预览锁定的 `drag.current_side`，杜绝松手瞬间跳边反悔
-            let side = drag.current_side;
             let current_rect = win32::get_client_screen_rect(hwnd);
             let release_cursor = win32::get_cursor_screen_pos();
             let target_work = release_cursor
                 .and_then(|(cur_x, cur_y)| win32::get_work_area_at_point(cur_x, cur_y))
                 .or_else(|| win32::get_work_area(hwnd));
+            // 保持当前横/竖姿态所见即所得，若跨中线松手则就近吸附至同方向对边（左↔右 / 上↔下）
+            let side = match (target_work, release_cursor) {
+                (Some(work), Some((cx_pos, cy_pos))) => crate::platform::resolve_release_dock_side(
+                    work,
+                    cx_pos,
+                    cy_pos,
+                    drag.current_side,
+                ),
+                _ => drag.current_side,
+            };
             self.last_side = side;
             let (edge_w, edge_h) = self.compute_geometry_for_side(side, cx);
             let scale = release_cursor

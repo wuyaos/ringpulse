@@ -311,9 +311,9 @@ mod subclass {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-        HTTOPRIGHT, HTTRANSPARENT, MINMAXINFO, SET_WINDOW_POS_FLAGS, SWP_NOSIZE, WA_INACTIVE,
-        WINDOWPOS, WM_ACTIVATE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY,
-        WM_NCDESTROY, WM_NCHITTEST, WM_WINDOWPOSCHANGING,
+        HTTOPRIGHT, MINMAXINFO, SET_WINDOW_POS_FLAGS, SWP_NOSIZE, WA_INACTIVE, WINDOWPOS,
+        WM_ACTIVATE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_NCDESTROY,
+        WM_NCHITTEST, WM_WINDOWPOSCHANGING,
     };
 
     const EDGE_SUBCLASS_UID: usize = 0x5250_0501;
@@ -369,10 +369,7 @@ mod subclass {
                 unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
             }
             WM_NCHITTEST => {
-                // 独立悬浮单卡窗强制返回 HTTRANSPARENT，确保同线程窗口间与 WindowFromPoint 均 100% 穿透
-                if raw_hwnd == TOOLTIP_HWND.load(Ordering::SeqCst) {
-                    return LRESULT(HTTRANSPARENT as isize);
-                }
+                // 单卡弹窗与贴边微签栏均按客户区响应点击/拖动，同时屏蔽边缘误拉伸命中
                 let hit = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
                 if matches!(
                     hit.0 as u32,

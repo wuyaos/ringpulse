@@ -387,54 +387,20 @@ fn four_edge_dock_and_retracted_geometry_clamps_within_work_area() {
     let scale = 1.5_f32;
     let gap = (4.0 * scale).round() as i32;
 
-    let box_at = |x: i32, y: i32, w: i32, h: i32| PhysicalRect {
-        x,
-        y,
-        width: w,
-        height: h,
-    };
     assert_eq!(
-        detect_dock_side_with_hysteresis(
-            work,
-            12,
-            700,
-            box_at(0, 500, 102, 420),
-            DockSide::Right,
-            scale
-        ),
+        detect_dock_side_with_hysteresis(work, 12, 700, DockSide::Right),
         DockSide::Left
     );
     assert_eq!(
-        detect_dock_side_with_hysteresis(
-            work,
-            2550,
-            700,
-            box_at(2458, 500, 102, 420),
-            DockSide::Left,
-            scale
-        ),
+        detect_dock_side_with_hysteresis(work, 2550, 700, DockSide::Left),
         DockSide::Right
     );
     assert_eq!(
-        detect_dock_side_with_hysteresis(
-            work,
-            1280,
-            10,
-            box_at(1230, 0, 102, 420),
-            DockSide::Right,
-            scale
-        ),
+        detect_dock_side_with_hysteresis(work, 1280, 10, DockSide::Right),
         DockSide::Top
     );
     assert_eq!(
-        detect_dock_side_with_hysteresis(
-            work,
-            1280,
-            1370,
-            box_at(1230, 960, 102, 420),
-            DockSide::Right,
-            scale
-        ),
+        detect_dock_side_with_hysteresis(work, 1280, 1370, DockSide::Right),
         DockSide::Bottom
     );
 
@@ -880,111 +846,49 @@ fn fluent_curve_and_asymmetric_motion_boundaries() {
         1.0
     ));
 
-    // 物理外框 + 光标边缘吸附带切边验证：
-    let v_box = |x: i32, y: i32| PhysicalRect {
-        x,
-        y,
-        width: 68,
-        height: 420,
-    };
-    let h_box = |x: i32, y: i32| PhysicalRect {
-        x,
-        y,
-        width: 560,
-        height: 60,
-    };
-    // 1. 沿右边垂直调整（含右上角微调）保持 Right 不误切
+    // 纯光标归一化 5 区贴边判定验证（中央 60%×60% 绝对稳态、四边 20% 吸附带、角落 3% 防抖）：
+    // 1. 沿右边微调（含右上角）保持 Right 不误切
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(
-            work,
-            1880,
-            200,
-            v_box(1848, 4),
-            DockSide::Right,
-            1.0
-        ),
+        crate::platform::detect_dock_side_with_hysteresis(work, 1880, 200, DockSide::Right),
         DockSide::Right
     );
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(
-            work,
-            1890,
-            35,
-            v_box(1848, 4),
-            DockSide::Right,
-            1.0
-        ),
+        crate::platform::detect_dock_side_with_hysteresis(work, 1890, 35, DockSide::Right),
         DockSide::Right
     );
-    // 2. 拖到屏幕中央任意位置始终保持原方向不乱变
+    // 2. 拖经屏幕中央 60%×60% 稳态区，绝不横竖乱翻
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(
-            work,
-            960,
-            450,
-            v_box(926, 240),
-            DockSide::Right,
-            1.0
-        ),
+        crate::platform::detect_dock_side_with_hysteresis(work, 960, 520, DockSide::Right),
         DockSide::Right
     );
-    // 3. 长竖条抓中段上拖，即使鼠标仍在 y=230，只要胶囊顶部进入顶边 36px 内即刻切为 Top
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(
-            work,
-            960,
-            230,
-            v_box(926, 15),
-            DockSide::Right,
-            1.0
-        ),
+        crate::platform::detect_dock_side_with_hysteresis(work, 500, 350, DockSide::Right),
+        DockSide::Right
+    );
+    // 3. 进入顶/底/左/右 20% 吸附带即刻自然切换横竖姿态
+    assert_eq!(
+        crate::platform::detect_dock_side_with_hysteresis(work, 960, 160, DockSide::Right),
         DockSide::Top
     );
-    // 4. 长横条抓中段右拖，即使鼠标仍在 x=1640，只要胶囊右边进入右边 36px 内即刻切为 Right
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(
-            work,
-            1640,
-            420,
-            h_box(1345, 390),
-            DockSide::Top,
-            1.0
-        ),
-        DockSide::Right
+        crate::platform::detect_dock_side_with_hysteresis(work, 960, 900, DockSide::Right),
+        DockSide::Bottom
     );
-    // 5. 贴右边时主动将竖条顶入顶边 >=28px，明确识别为切向 Top
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(
-            work,
-            1880,
-            180,
-            v_box(1848, -32),
-            DockSide::Right,
-            1.0
-        ),
-        DockSide::Top
-    );
-    // 6. 明确拖入左/底边吸附带即流畅切换
-    assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(
-            work,
-            40,
-            520,
-            v_box(4, 310),
-            DockSide::Right,
-            1.0
-        ),
+        crate::platform::detect_dock_side_with_hysteresis(work, 260, 520, DockSide::Right),
         DockSide::Left
     );
     assert_eq!(
-        crate::platform::detect_dock_side_with_hysteresis(
-            work,
-            960,
-            1000,
-            v_box(926, 610),
-            DockSide::Right,
-            1.0
-        ),
+        crate::platform::detect_dock_side_with_hysteresis(work, 1700, 520, DockSide::Top),
+        DockSide::Right
+    );
+    // 4. 松手跨中线时允许同方向对边就近吸附（不意外翻转横竖）
+    assert_eq!(
+        crate::platform::resolve_release_dock_side(work, 500, 520, DockSide::Right),
+        DockSide::Left
+    );
+    assert_eq!(
+        crate::platform::resolve_release_dock_side(work, 960, 800, DockSide::Top),
         DockSide::Bottom
     );
 }

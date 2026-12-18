@@ -41,87 +41,77 @@ impl PhysicalRect {
     }
 }
 
-/// 物理外框 + 光标边缘吸附带切边判定：
-/// 1. 在屏幕中央拖动始终保持当前横/竖姿态不乱变；
-/// 2. 脱离原贴边后，只要微签胶囊自身外框接近目标边 `36px` 内即可顺滑切换（解决长条拖中段顶死屏边却因光标距边过远无法切边的痛点）；
-/// 3. 贴原边微调接近角落时保持原边不误跳；主动将胶囊顶入邻边/对边 `>= 28px` 或光标明确进入目标边 `84px` 吸附带即触发切边。
+/// 纯光标归一化 5 区贴边判定（与窗口尺寸彻底解耦，数学上杜绝变形后反向触发振荡）：
+/// - 四边各 `20%` 为自然吸附带，中央 `60% × 60%` 为绝对稳态区（拖经中央绝不横竖乱翻）；
+/// - 四角重叠区带 `3%` 归一化滞回，贴原边上下/左右微调至角落绝不误切邻边。
 pub fn detect_dock_side_with_hysteresis(
     work: PhysicalRect,
     cur_x: i32,
     cur_y: i32,
-    raw_dock: PhysicalRect,
     current_side: DockSide,
-    scale: f32,
 ) -> DockSide {
-    let cur_dist = |side: DockSide| -> i32 {
+    const EDGE_ZONE_FRAC: f32 = 0.20;
+    const CORNER_HYSTERESIS_FRAC: f32 = 0.03;
+
+    let w = (work.width.max(1)) as f32;
+    let h = (work.height.max(1)) as f32;
+    let frac_left = ((cur_x - work.x).clamp(0, work.width) as f32) / w;
+    let frac_right = ((work.right() - cur_x).clamp(0, work.width) as f32) / w;
+    let frac_top = ((cur_y - work.y).clamp(0, work.height) as f32) / h;
+    let frac_bottom = ((work.bottom() - cur_y).clamp(0, work.height) as f32) / h;
+
+    let frac_for = |side: DockSide| -> f32 {
         match side {
-            DockSide::Left => (cur_x - work.x).max(0),
-            DockSide::Right => (work.right() - cur_x).max(0),
-            DockSide::Top => (cur_y - work.y).max(0),
-            DockSide::Bottom => (work.bottom() - cur_y).max(0),
-        }
-    };
-    let box_dist = |side: DockSide| -> i32 {
-        match side {
-            DockSide::Left => (raw_dock.x - work.x).max(0),
-            DockSide::Right => (work.right() - raw_dock.right()).max(0),
-            DockSide::Top => (raw_dock.y - work.y).max(0),
-            DockSide::Bottom => (work.bottom() - raw_dock.bottom()).max(0),
-        }
-    };
-    let push_past = |side: DockSide| -> i32 {
-        match side {
-            DockSide::Left => (work.x - raw_dock.x).max(0),
-            DockSide::Right => (raw_dock.right() - work.right()).max(0),
-            DockSide::Top => (work.y - raw_dock.y).max(0),
-            DockSide::Bottom => (raw_dock.bottom() - work.bottom()).max(0),
+            DockSide::Left => frac_left,
+            DockSide::Right => frac_right,
+            DockSide::Top => frac_top,
+            DockSide::Bottom => frac_bottom,
         }
     };
 
-    let cur_band = (84.0 * scale).round().clamp(56.0, 140.0) as i32;
-    let box_band = (36.0 * scale).round().clamp(24.0, 64.0) as i32;
-    let leave_box_band = (48.0 * scale).round().clamp(32.0, 84.0) as i32;
-    let leave_cur_band = (96.0 * scale).round().clamp(64.0, 160.0) as i32;
-    let push_trigger = (28.0 * scale).round().clamp(18.0, 56.0) as i32;
-    let corner_margin = (20.0 * scale).round().max(12.0) as i32;
-
-    let cur_current = cur_dist(current_side);
-    let box_current = box_dist(current_side);
-    let push_current = push_past(current_side);
-    let left_current_edge = box_current >= leave_box_band && cur_current >= leave_cur_band;
-
-    let mut best: Option<(i32, DockSide)> = None;
+    let mut nearest = (frac_left, DockSide::Left);
     for candidate in [
-        DockSide::Left,
-        DockSide::Right,
-        DockSide::Top,
-        DockSide::Bottom,
+        (frac_right, DockSide::Right),
+        (frac_top, DockSide::Top),
+        (frac_bottom, DockSide::Bottom),
     ] {
-        if candidate == current_side {
-            continue;
-        }
-        let cd = cur_dist(candidate);
-        let bd = box_dist(candidate);
-        let pp = push_past(candidate);
-
-        let score = if pp >= push_trigger && pp > push_current + corner_margin {
-            Some(-1_000 - pp)
-        } else if cd <= cur_band && cd + corner_margin < cur_current {
-            Some(cd)
-        } else if left_current_edge && bd <= box_band && bd + corner_margin < box_current {
-            Some(200 + bd)
-        } else {
-            None
-        };
-
-        if let Some(s) = score
-            && best.is_none_or(|(best_score, _)| s < best_score)
-        {
-            best = Some((s, candidate));
+        if candidate.0 < nearest.0 {
+            nearest = candidate;
         }
     }
 
-    best.map(|(_, side)| side).unwrap_or(current_side)
+    let (nearest_frac, nearest_side) = nearest;
+    // 中央 60% × 60% 区域始终保持原横/竖姿态
+    if nearest_frac > EDGE_ZONE_FRAC || nearest_side == current_side {
+        return current_side;
+    }
+
+    let current_frac = frac_for(current_side);
+    if nearest_frac + CORNER_HYSTERESIS_FRAC < current_frac {
+        nearest_side
+    } else {
+        current_side
+    }
+}
+
+/// 松手时若仍处于中央稳态区且跨过屏幕中线，允许在同方向对边间就近吸附（左↔右或上↔下，绝不意外翻转横竖）
+pub fn resolve_release_dock_side(
+    work: PhysicalRect,
+    cur_x: i32,
+    cur_y: i32,
+    drag_side: DockSide,
+) -> DockSide {
+    let mid_x = work.x + work.width / 2;
+    let mid_y = work.y + work.height / 2;
+    let margin_x = (work.width as f32 * 0.05).round() as i32;
+    let margin_y = (work.height as f32 * 0.05).round() as i32;
+    match drag_side {
+        DockSide::Right if cur_x < mid_x - margin_x => DockSide::Left,
+        DockSide::Left if cur_x > mid_x + margin_x => DockSide::Right,
+        DockSide::Top if cur_y > mid_y + margin_y => DockSide::Bottom,
+        DockSide::Bottom if cur_y < mid_y - margin_y => DockSide::Top,
+        other => other,
+    }
 }
 
 /// 纯几何：计算四边展开态微签栏矩形（含 `4px` 悬浮圆角边距，横竖自适应，严格钳制于 rcWork 内）

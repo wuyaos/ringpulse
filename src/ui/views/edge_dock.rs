@@ -508,8 +508,8 @@ pub fn render_edge_dock(
                     .gap(px(5.0))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.on_slot_mouse_down(Some(account_id_for_press.clone()), cx);
+                        cx.listener(move |this, _, window, cx| {
+                            this.on_slot_mouse_down(Some(account_id_for_press.clone()), window, cx);
                         }),
                     )
                     .on_mouse_down(
@@ -610,8 +610,8 @@ pub fn render_edge_dock(
                     .gap(px(1.5))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.on_slot_mouse_down(Some(account_id_for_press.clone()), cx);
+                        cx.listener(move |this, _, window, cx| {
+                            this.on_slot_mouse_down(Some(account_id_for_press.clone()), window, cx);
                         }),
                     )
                     .on_mouse_down(
@@ -745,7 +745,7 @@ pub fn render_edge_dock(
         // 整条微签栏任意位置（含槽间缝隙与边缘留白）按下左键均可顺畅拖动
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| this.on_slot_mouse_down(None, cx)),
+            cx.listener(|this, _, window, cx| this.on_slot_mouse_down(None, window, cx)),
         )
         .on_mouse_up(
             MouseButton::Left,
