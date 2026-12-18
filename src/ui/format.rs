@@ -129,28 +129,6 @@ pub fn format_ultra_short_unit(quota_window: &QuotaWindow, now_secs: i64) -> Str
     }
 }
 
-/// 单卡穿透悬浮窗内联精确重置时刻短后缀（当天显示 `(16:30)`，跨天显示 `(周日 15:00)`）
-pub fn format_inline_bar_reset_suffix(quota_window: &QuotaWindow, now_secs: i64) -> Option<String> {
-    if quota_window.reset_elapsed_in_cache {
-        return None;
-    }
-    let reset_secs = quota_window.reset_at?;
-    if reset_secs <= now_secs {
-        return None;
-    }
-    let reset_local = DateTime::from_timestamp(reset_secs, 0)?.with_timezone(&Local);
-    let now_local = DateTime::from_timestamp(now_secs, 0)?.with_timezone(&Local);
-    if reset_local.date_naive() == now_local.date_naive() {
-        Some(format!("({})", reset_local.format("%H:%M")))
-    } else {
-        Some(format!(
-            "({} {})",
-            format_weekday_cn(reset_local.weekday()),
-            reset_local.format("%H:%M")
-        ))
-    }
-}
-
 fn format_weekday_cn(weekday: Weekday) -> &'static str {
     match weekday {
         Weekday::Mon => "周一",

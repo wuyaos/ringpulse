@@ -450,12 +450,6 @@ impl AccountQuota {
         }
     }
 
-    /// 贴边微签栏环下主倒计时窗口（默认瓶颈优先，兼容测试）
-    pub fn resolve_primary_countdown_window(&self, now_secs: i64) -> Option<&QuotaWindow> {
-        self.resolve_display_focus_window(CenterPctMode::Bottleneck, now_secs)
-            .map(|(_, win)| win)
-    }
-
     fn resolve_soonest_reset_window_with_pool(
         &self,
         now_secs: i64,

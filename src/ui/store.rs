@@ -219,6 +219,17 @@ impl AppStore {
     pub fn request_refresh(&self, force_direct: bool) {
         let _ = self.channels.cmd_tx.try_send(RefreshCommand {
             force_direct,
+            config_only: false,
+            target_account_id: None,
+            config: self.config.clone(),
+        });
+    }
+
+    /// 将最新配置静默同步给后台采集协程（不触发网络请求，防止 60s 轮询用旧配置覆盖用户元数据修改）
+    pub fn sync_config_to_worker(&self) {
+        let _ = self.channels.cmd_tx.try_send(RefreshCommand {
+            force_direct: false,
+            config_only: true,
             target_account_id: None,
             config: self.config.clone(),
         });
@@ -247,6 +258,7 @@ impl AppStore {
         self.transient_retry_account_ids.remove(&account_id);
         let _ = self.channels.cmd_tx.try_send(RefreshCommand {
             force_direct: true,
+            config_only: false,
             target_account_id: Some(account_id),
             config: self.config.clone(),
         });
@@ -367,8 +379,47 @@ impl AppStore {
         if prev_len != self.quotas.len() && self.panel_mode == PanelMode::TrayFlyout {
             self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
         }
+        self.sync_config_to_worker();
         self.schedule_debounced_save(cx);
         cx.notify();
+    }
+
+    /// 异步刷新回传时按当前 `self.config.accounts` 过滤停用/已删账号、保持最新排序并重施最新元数据
+    fn reconcile_incoming_quotas(&self, list: &mut Vec<AccountQuota>) {
+        let enabled_order: HashMap<&str, usize> = self
+            .config
+            .accounts
+            .iter()
+            .filter(|item| item.enabled)
+            .enumerate()
+            .map(|(idx, item)| (item.id.as_str(), idx))
+            .collect();
+        list.retain(|quota| enabled_order.contains_key(quota.account_id.as_str()));
+        list.sort_by_key(|quota| {
+            enabled_order
+                .get(quota.account_id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        for quota in list.iter_mut() {
+            if let Some(account) = self
+                .config
+                .accounts
+                .iter()
+                .find(|item| item.id == quota.account_id)
+            {
+                let accent = resolve_account_accent(&self.config, account);
+                let detected_tier = build_tier_badge(quota.plan_label.as_deref(), None);
+                let has_custom_tier = account
+                    .tier_override
+                    .as_deref()
+                    .is_some_and(|val| !val.trim().is_empty());
+                if !has_custom_tier && detected_tier.is_none() {
+                    quota.tier_badge = None;
+                }
+                quota.apply_account_metadata(account, accent, detected_tier);
+            }
+        }
     }
 
     pub fn trigger_account_refresh(&mut self, cx: &mut Context<Self>) {
@@ -617,6 +668,7 @@ impl AppStore {
             self.config.appearance.dock_y = Some(y);
         }
         self.edge_sync_gen = self.edge_sync_gen.wrapping_add(1);
+        self.sync_config_to_worker();
         self.schedule_debounced_save(cx);
         cx.notify();
     }
@@ -692,7 +744,19 @@ impl AppStore {
         let prev_len = self.quotas.len();
         let prev_edge_sig = self.compute_edge_geometry_signature();
         match payload {
-            QuotaUpdatePayload::Full(list) => {
+            QuotaUpdatePayload::BootWarmup(mut list) => {
+                // 冷启动预热仅用于首屏点亮既有本地快照，不置 has_initial_quota_snapshot、不停止刷新动画
+                if !self.has_initial_quota_snapshot && self.quotas.is_empty() {
+                    self.reconcile_incoming_quotas(&mut list);
+                    update_tray_indicator(
+                        &list,
+                        &format_tray_tooltip(&list, self.config.appearance.view_mode),
+                    );
+                    self.quotas = Arc::new(list);
+                }
+            }
+            QuotaUpdatePayload::Full(mut list) => {
+                self.reconcile_incoming_quotas(&mut list);
                 if self.has_initial_quota_snapshot && self.config.appearance.quota_notifications {
                     dispatch_quota_toasts(&self.quotas, &list, &mut self.notified_keys);
                 }
@@ -717,12 +781,28 @@ impl AppStore {
                 error,
             } => {
                 self.refreshing_account_ids.remove(&account_id);
+                let active_account = self
+                    .config
+                    .accounts
+                    .iter()
+                    .find(|item| item.id == account_id && item.enabled)
+                    .cloned();
+                let Some(account) = active_account else {
+                    cx.notify();
+                    return;
+                };
+                let prepared_quota = quota.map(|mut boxed| {
+                    let accent = resolve_account_accent(&self.config, &account);
+                    let detected_tier = build_tier_badge(boxed.plan_label.as_deref(), None);
+                    boxed.apply_account_metadata(&account, accent, detected_tier);
+                    *boxed
+                });
                 let prev_snapshot = Arc::clone(&self.quotas);
                 let updated = merge_single_account_quota_update(
                     Arc::make_mut(&mut self.quotas),
                     &mut self.transient_retry_account_ids,
                     &account_id,
-                    quota.map(|boxed| *boxed),
+                    prepared_quota,
                     error,
                 );
                 self.clock_now_secs = now_unix_secs();

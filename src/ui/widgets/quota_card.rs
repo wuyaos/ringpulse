@@ -220,6 +220,7 @@ pub fn render_quota_card(
                 motion_mode,
                 now_secs,
                 is_compact_card,
+                enable_tooltips,
                 window,
                 cx,
             );

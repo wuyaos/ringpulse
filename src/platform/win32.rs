@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 pub use super::edge_autohide::{
     compute_context_menu_rect, get_cursor_screen_pos, get_work_area_at_point,
@@ -113,11 +113,14 @@ static DRAG_START_WIDTH: AtomicI32 = AtomicI32::new(0);
 static DRAG_START_HEIGHT: AtomicI32 = AtomicI32::new(0);
 static PLATFORM_SENDER: OnceLock<async_channel::Sender<PlatformEvent>> = OnceLock::new();
 
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
 pub fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur| dur.as_millis() as u64)
-        .unwrap_or(0)
+    MONOTONIC_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1
 }
 
 pub fn store_edge_hwnd(hwnd: isize) {

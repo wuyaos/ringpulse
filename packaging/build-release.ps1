@@ -61,9 +61,10 @@ if (-not (Test-Path $ReleaseExe)) {
     throw "Release binary not found: $ReleaseExe"
 }
 
-# 4. 产出单文件便携版 EXE
+# 4. 产出单文件便携版 EXE（先清理旧版本残留产物，避免 dist\ 中混杂过期版本）
 $DistDir = Join-Path $RepoRoot 'dist'
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
+Get-ChildItem -Path $DistDir -Filter 'ringpulse-v*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
 $PortableName = "ringpulse-v$Version-win64-portable.exe"
 $PortablePath = Join-Path $DistDir $PortableName

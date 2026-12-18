@@ -254,7 +254,7 @@ impl EdgeDockWindow {
             )
         };
 
-        if material_gen != self.last_material_gen {
+        if material_gen != self.last_material_gen || is_retracted != self.last_retracted {
             self.last_material_gen = material_gen;
             let bg_mat = if is_retracted {
                 PanelMaterial::Solid
@@ -579,10 +579,10 @@ impl EdgeDockWindow {
             let current_rect = win32::get_client_screen_rect(hwnd);
             // 松手时按光标最终所在的归一化四象限重新判定目标贴边，即使快速甩拖尚未触发横竖变形也能精准吸附到对应边
             let release_cursor = win32::get_cursor_screen_pos();
-            if let Some((cur_x, cur_y)) = release_cursor
-                && let Some(work) = win32::get_work_area_at_point(cur_x, cur_y)
-                    .or_else(|| win32::get_work_area(hwnd))
-            {
+            let target_work = release_cursor
+                .and_then(|(cur_x, cur_y)| win32::get_work_area_at_point(cur_x, cur_y))
+                .or_else(|| win32::get_work_area(hwnd));
+            if let (Some((cur_x, cur_y)), Some(work)) = (release_cursor, target_work) {
                 side = crate::platform::detect_nearest_side_in_work_area(work, cur_x, cur_y);
             }
             let flipped_on_release = side != prev_side;
@@ -617,12 +617,19 @@ impl EdgeDockWindow {
                 self.last_sync_gen = s.edge_sync_gen;
             });
 
-            if let Some(target) =
-                win32::compute_edge_dock_rect(hwnd, side, edge_w, edge_h, dock_x, dock_y)
-            {
+            let target = target_work
+                .map(|work| {
+                    crate::platform::compute_edge_dock_rect_in_work(
+                        work, scale, side, edge_w, edge_h, dock_x, dock_y,
+                    )
+                })
+                .or_else(|| {
+                    win32::compute_edge_dock_rect(hwnd, side, edge_w, edge_h, dock_x, dock_y)
+                });
+            if let Some(target) = target {
                 self.last_expanded_rect = Some(target);
                 self.retract_animating = true;
-                let work_bounds = win32::get_work_area(hwnd);
+                let work_bounds = target_work.or_else(|| win32::get_work_area(hwnd));
                 let start = current_rect.unwrap_or(target);
                 let seq = win32::next_edge_geometry_seq();
                 let snap_ms = win32::motion_window_duration_ms(motion_mode, false);
@@ -1377,18 +1384,18 @@ impl EdgeDockWindow {
                                         hwnd, side, edge_w, edge_h, dock_x, dock_y,
                                     )
                                 });
-                                let in_wake_band = !win32::is_left_mouse_button_down()
-                                    && win32::is_cursor_near_dock_edge(
-                                        hwnd,
-                                        side,
-                                        expanded_rect,
-                                        crate::platform::EDGE_RETRACTED_THICKNESS_PX,
-                                    );
-                                if in_wake_band {
+                                let cursor_in_wake_band = win32::is_cursor_near_dock_edge(
+                                    hwnd,
+                                    side,
+                                    expanded_rect,
+                                    crate::platform::EDGE_RETRACTED_THICKNESS_PX,
+                                );
+                                if cursor_in_wake_band {
+                                    let lmb_down = win32::is_left_mouse_button_down();
                                     let cooling_down = this
                                         .retract_cooldown_until
                                         .is_some_and(|until| Instant::now() < until);
-                                    if this.require_leave_wake_band || cooling_down {
+                                    if lmb_down || this.require_leave_wake_band || cooling_down {
                                         this.edge_wake_dwell_since = None;
                                         next_poll_ms = AUTOHIDE_APPROACH_RETRACTED_POLL_MS;
                                     } else {
@@ -1404,7 +1411,7 @@ impl EdgeDockWindow {
                                         }
                                     }
                                 } else {
-                                    // 光标明确离开唤醒带后解除“需离开再武装”门锁，下次主动碰触横条即可正常弹出
+                                    // 仅当光标明确离开唤醒带后才解除“需离开再武装”门锁（带内按左键绝不误清）
                                     this.require_leave_wake_band = false;
                                     // 三级距边自适应降频：远离贴边 120ms 极低唤醒，进入 120px 接近带提速至 24ms 保证一碰即出
                                     next_poll_ms = if win32::is_cursor_approaching_dock_edge(

@@ -1,16 +1,17 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use reqwest::Client;
 use serde_json::Value;
 
 use crate::data::cache::{
     KettuAgentsSnapshot, build_tier_badge, load_kettu_agents_snapshot, normalize_expired_pools,
-    normalize_unix_secs, parse_generic_quota_json, read_l1_kettu_cache,
+    parse_generic_quota_json, parse_reset_timestamp, read_l1_kettu_cache,
     read_l1_kettu_cache_from_snapshot, read_l2_local_agent_cache, read_local_agent_auth,
     resolve_agent_home_dirs,
 };
@@ -68,6 +69,7 @@ struct DirectCacheEntry {
     quota: Option<AccountQuota>,
     fetched_at: i64,
     last_attempt_at: i64,
+    last_error: Option<String>,
 }
 
 /// 检查缓存配额中是否有活跃窗口已跨过 reset_at 重置点（跨点后提前穿透拉取新周期数据）
@@ -83,25 +85,31 @@ pub(crate) fn has_window_crossed_reset(quota: &AccountQuota, now_secs: i64) -> b
     })
 }
 
-/// 判断内存直连快照在当前分类策略/单账号刷新间隔内是否仍新鲜可复用
+/// 判断内存直连快照在当前分类策略/单账号刷新间隔内是否仍新鲜可复用（时钟回拨时按失效处理）
 pub(crate) fn is_direct_cache_fresh(
     fetched_at: i64,
     now_secs: i64,
     refresh_interval_secs: u64,
     quota: &AccountQuota,
 ) -> bool {
+    if now_secs < fetched_at {
+        return false;
+    }
     let interval = refresh_interval_secs.max(15) as i64;
-    now_secs.saturating_sub(fetched_at) < interval && !has_window_crossed_reset(quota, now_secs)
+    (now_secs - fetched_at) < interval && !has_window_crossed_reset(quota, now_secs)
 }
 
-/// 直连失败后的自动退避冷却（避免 60s 后台轮询持续轰炸 401/超时接口；手动刷新始终绕过冷却）
+/// 直连失败后的自动退避冷却（时钟回拨时立即解除冷却，手动刷新始终绕过冷却）
 pub(crate) fn is_direct_retry_cooling_down(
     last_attempt_at: i64,
     now_secs: i64,
     refresh_interval_secs: u64,
 ) -> bool {
+    if now_secs < last_attempt_at {
+        return false;
+    }
     let backoff = refresh_interval_secs.clamp(60, 300) as i64;
-    now_secs.saturating_sub(last_attempt_at) < backoff
+    (now_secs - last_attempt_at) < backoff
 }
 
 fn prepare_cached_quota(
@@ -112,6 +120,13 @@ fn prepare_cached_quota(
 ) -> AccountQuota {
     normalize_expired_pools(&mut quota.pools, now_secs);
     let detected_tier = build_tier_badge(quota.plan_label.as_deref(), None);
+    let has_custom_tier = account
+        .tier_override
+        .as_deref()
+        .is_some_and(|val| !val.trim().is_empty());
+    if !has_custom_tier && detected_tier.is_none() {
+        quota.tier_badge = None;
+    }
     quota.apply_account_metadata(account, accent_hex, detected_tier);
     quota
 }
@@ -149,26 +164,27 @@ fn read_direct_cache(
     ))
 }
 
-fn is_direct_in_failure_cooldown(
+fn read_direct_failure_cooldown(
     account: &AccountConfig,
     policy: &EffectivePolicy,
     now_secs: i64,
-) -> bool {
+) -> Option<Option<String>> {
     let cache = DIRECT_QUOTA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let fp = DirectCacheFingerprint::from_account(account, policy);
-    let Ok(guard) = cache.lock() else {
-        return false;
-    };
-    let Some(entry) = guard.get(&account.id) else {
-        return false;
-    };
-    entry.fingerprint == fp
+    let guard = cache.lock().ok()?;
+    let entry = guard.get(&account.id)?;
+    if entry.fingerprint == fp
         && entry.last_attempt_at > entry.fetched_at
         && is_direct_retry_cooling_down(
             entry.last_attempt_at,
             now_secs,
             policy.refresh_interval_secs,
         )
+    {
+        Some(entry.last_error.clone())
+    } else {
+        None
+    }
 }
 
 fn store_direct_cache_success(
@@ -187,18 +203,25 @@ fn store_direct_cache_success(
                 quota: Some(quota.clone()),
                 fetched_at: now_secs,
                 last_attempt_at: now_secs,
+                last_error: None,
             },
         );
     }
 }
 
-fn record_direct_cache_failure(account: &AccountConfig, policy: &EffectivePolicy, now_secs: i64) {
+fn record_direct_cache_failure(
+    account: &AccountConfig,
+    policy: &EffectivePolicy,
+    err: &str,
+    now_secs: i64,
+) {
     let cache = DIRECT_QUOTA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let fp = DirectCacheFingerprint::from_account(account, policy);
     if let Ok(mut guard) = cache.lock() {
         match guard.get_mut(&account.id) {
             Some(existing) if existing.fingerprint == fp => {
                 existing.last_attempt_at = now_secs;
+                existing.last_error = Some(err.to_string());
             }
             _ => {
                 guard.insert(
@@ -208,6 +231,7 @@ fn record_direct_cache_failure(account: &AccountConfig, policy: &EffectivePolicy
                         quota: None,
                         fetched_at: 0,
                         last_attempt_at: now_secs,
+                        last_error: Some(err.to_string()),
                     },
                 );
             }
@@ -216,12 +240,22 @@ fn record_direct_cache_failure(account: &AccountConfig, policy: &EffectivePolicy
 }
 
 #[cfg(test)]
-pub(crate) fn clear_direct_quota_cache_for_test() {
-    if let Some(cache) = DIRECT_QUOTA_CACHE.get()
-        && let Ok(mut guard) = cache.lock()
-    {
-        guard.clear();
-    }
+pub(crate) fn record_direct_failure_for_test(
+    account: &AccountConfig,
+    policy: &EffectivePolicy,
+    err: &str,
+    now_secs: i64,
+) {
+    record_direct_cache_failure(account, policy, err, now_secs);
+}
+
+#[cfg(test)]
+pub(crate) fn read_direct_failure_cooldown_for_test(
+    account: &AccountConfig,
+    policy: &EffectivePolicy,
+    now_secs: i64,
+) -> Option<Option<String>> {
+    read_direct_failure_cooldown(account, policy, now_secs)
 }
 
 #[cfg(test)]
@@ -362,7 +396,6 @@ pub async fn fetch_single_account(
         .ok_or_else(|| "未找到目标订阅账号".to_string())?;
     let policy = resolve_effective_policy(config, account);
     let accent = resolve_account_accent(config, account);
-    let now_secs = Utc::now().timestamp();
 
     match fetch_l3_direct(account, accent.clone(), &policy).await {
         Ok(mut quota) => {
@@ -373,7 +406,8 @@ pub async fn fetch_single_account(
             {
                 merge_kettu_identity_fields(&mut quota, &kettu_meta);
             }
-            store_direct_cache_success(account, &policy, &quota, now_secs);
+            let finished_secs = Utc::now().timestamp();
+            store_direct_cache_success(account, &policy, &quota, finished_secs);
             Ok(quota)
         }
         Err(DirectFetchError::MissingToken) => {
@@ -448,8 +482,8 @@ async fn fetch_account_quota_with_snapshot(
             return cached_direct;
         }
 
-        // 3. 若上次后台直连刚失败处于冷却期，先平滑返回已有旧快照（L1/L2/上次直连），避免每 60s 重复轰炸故障接口
-        if is_direct_in_failure_cooldown(account, policy, now_secs) {
+        // 3. 若上次后台直连刚失败处于冷却期，直接返回旧快照或上次错误提示，绝不穿透轰炸故障接口
+        if let Some(last_err) = read_direct_failure_cooldown(account, policy, now_secs) {
             let stale_local = pick_fresher_cache(
                 read_l1(u64::MAX / 2),
                 read_l2_local_agent_cache(account, accent_hex.clone(), u64::MAX / 2),
@@ -459,6 +493,7 @@ async fn fetch_account_quota_with_snapshot(
             {
                 return stale;
             }
+            return AccountQuota::empty(account, accent_hex, last_err);
         }
     }
 
@@ -471,7 +506,8 @@ async fn fetch_account_quota_with_snapshot(
             {
                 merge_kettu_identity_fields(&mut quota, &kettu_meta);
             }
-            store_direct_cache_success(account, policy, &quota, now_secs);
+            let finished_secs = Utc::now().timestamp();
+            store_direct_cache_success(account, policy, &quota, finished_secs);
             quota
         }
         Err(DirectFetchError::MissingToken) => {
@@ -490,14 +526,15 @@ async fn fetch_account_quota_with_snapshot(
             AccountQuota::empty(account, accent_hex, Some(hint))
         }
         Err(DirectFetchError::Failed(err)) => {
-            record_direct_cache_failure(account, policy, now_secs);
+            let finished_secs = Utc::now().timestamp();
+            record_direct_cache_failure(account, policy, &err, finished_secs);
             let stale_local = pick_fresher_cache(
                 read_l1(u64::MAX / 2),
                 read_l2_local_agent_cache(account, accent_hex.clone(), u64::MAX / 2),
             );
-            if let Some(mut stale) = stale_local
-                .or_else(|| read_direct_cache(account, accent_hex.clone(), policy, now_secs, false))
-            {
+            if let Some(mut stale) = stale_local.or_else(|| {
+                read_direct_cache(account, accent_hex.clone(), policy, finished_secs, false)
+            }) {
                 stale.error = Some(format!("接口刷新失败，展示上次缓存: {err}"));
                 return stale;
             }
@@ -530,7 +567,8 @@ async fn fetch_l3_direct(
     let endpoint = account
         .custom_endpoint
         .as_deref()
-        .filter(|value| !value.trim().is_empty())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| resolve_default_endpoint(account.provider).to_string());
 
@@ -658,13 +696,15 @@ pub(crate) fn parse_zhipu_like(json: &Value) -> Option<(QuotaPool, Option<String
                 _ => None,
             });
 
-        let used_pct = match (used_count, total_count) {
-            (Some(used), Some(total)) if total > 0.0 => ((used / total) * 100.0) as f32,
+        let Some(used_pct) = (match (used_count, total_count) {
+            (Some(used), Some(total)) if total > 0.0 => Some(((used / total) * 100.0) as f32),
             _ => item
                 .get("percentage")
                 .or_else(|| item.get("usedPercent"))
                 .and_then(Value::as_f64)
-                .map(|value| value as f32)?,
+                .map(|value| value as f32),
+        }) else {
+            continue;
         };
 
         let unit_code = item.get("unit").and_then(Value::as_u64);
@@ -706,8 +746,7 @@ pub(crate) fn parse_zhipu_like(json: &Value) -> Option<(QuotaPool, Option<String
         let reset_at = item
             .get("nextResetTime")
             .or_else(|| item.get("resetTime"))
-            .and_then(Value::as_i64)
-            .map(normalize_unix_secs);
+            .and_then(parse_reset_timestamp);
 
         let quota_window = QuotaWindow {
             label,
@@ -765,10 +804,7 @@ fn parse_minimax(json: &Value) -> Option<(QuotaPool, Option<String>)> {
         used_count: Some(used),
         total_count: Some(total),
         unit: Some("次".into()),
-        reset_at: first
-            .get("end_time")
-            .and_then(Value::as_i64)
-            .map(normalize_unix_secs),
+        reset_at: first.get("end_time").and_then(parse_reset_timestamp),
         reset_elapsed_in_cache: false,
     };
     Some((
@@ -795,8 +831,7 @@ fn parse_kimi(json: &Value) -> Option<(QuotaPool, Option<String>)> {
                 reset_at: usage
                     .get("resetTime")
                     .or_else(|| usage.get("reset_at"))
-                    .and_then(Value::as_i64)
-                    .map(normalize_unix_secs),
+                    .and_then(parse_reset_timestamp),
                 reset_elapsed_in_cache: false,
             };
             let long_window = json
@@ -847,7 +882,7 @@ async fn fetch_antigravity_via_cli(
         cmd.args(["usage", "--json"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .env("USERPROFILE", &profile_dir)
             .env("HOME", &profile_dir);
 
@@ -882,34 +917,85 @@ async fn fetch_antigravity_via_cli(
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = cmd.spawn().map_err(|_| DirectFetchError::MissingToken)?;
+        let mut child = cmd.spawn().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                DirectFetchError::MissingToken
+            } else {
+                DirectFetchError::Failed(format!("启动 agy CLI 失败: {err}"))
+            }
+        })?;
+
+        // 并发排空 stdout/stderr 管道，彻底杜绝 Windows 4KB 管道写满引发的双向死锁
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+
         let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(st)) => break st,
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(80));
                 }
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     return Err(DirectFetchError::Failed("agy 查询超时 (15s)".to_string()));
                 }
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     return Err(DirectFetchError::Failed(format!("agy 进程状态异常: {err}")));
                 }
             }
-        }
+        };
 
-        let output = child
-            .wait_with_output()
-            .map_err(|err| DirectFetchError::Failed(format!("读取 agy 输出失败: {err}")))?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let trimmed = text.trim();
-        if !output.status.success() || trimmed.is_empty() || trimmed.contains("Please sign in") {
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stdout_text = String::from_utf8_lossy(&stdout_bytes);
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let trimmed = stdout_text.trim();
+        if trimmed.contains("Please sign in") || stderr_text.contains("Please sign in") {
             return Err(DirectFetchError::MissingToken);
+        }
+        if !status.success() || trimmed.is_empty() {
+            let detail = stderr_text
+                .lines()
+                .chain(stdout_text.lines())
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("无输出");
+            let short_detail: String = detail.chars().take(120).collect();
+            return Err(DirectFetchError::Failed(format!(
+                "agy 查询失败: {short_detail}"
+            )));
         }
         serde_json::from_str::<Value>(trimmed)
             .map_err(|err| DirectFetchError::Failed(format!("agy JSON 解析失败: {err}")))
@@ -941,7 +1027,8 @@ pub(crate) fn parse_agy_usage_json(json: &Value) -> Option<Vec<QuotaPool>> {
     let groups = json
         .pointer("/command/data/groups")
         .and_then(Value::as_array)?;
-    let mut pools: Vec<QuotaPool> = Vec::with_capacity(groups.len());
+    let mut ordered_names: Vec<Option<String>> = Vec::with_capacity(groups.len());
+    let mut pools_map: HashMap<Option<String>, QuotaPool> = HashMap::new();
 
     for group in groups {
         let raw_name = group.get("name").and_then(Value::as_str).unwrap_or("");
@@ -959,21 +1046,13 @@ pub(crate) fn parse_agy_usage_json(json: &Value) -> Option<Vec<QuotaPool>> {
         let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
             continue;
         };
-        let mut short_window: Option<QuotaWindow> = None;
-        let mut long_window: Option<QuotaWindow> = None;
 
         for bucket in buckets {
             let Some(rem_frac) = bucket.get("remaining_fraction").and_then(Value::as_f64) else {
                 continue;
             };
             let used_pct = ((1.0 - rem_frac.clamp(0.0, 1.0)) * 100.0) as f32;
-            let reset_at = bucket
-                .get("reset_time")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|val| !val.is_empty())
-                .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-                .map(|dt| dt.timestamp());
+            let reset_at = bucket.get("reset_time").and_then(parse_reset_timestamp);
 
             let win_tag = bucket
                 .get("window")
@@ -1004,34 +1083,44 @@ pub(crate) fn parse_agy_usage_json(json: &Value) -> Option<Vec<QuotaPool>> {
                 reset_at,
                 reset_elapsed_in_cache: false,
             };
-            if is_short {
-                short_window = Some(win);
-            } else if is_long {
-                long_window = Some(win);
-            } else if short_window.is_none() {
-                short_window = Some(win);
-            } else {
-                long_window = Some(win);
+
+            if !pools_map.contains_key(&pool_name) {
+                ordered_names.push(pool_name.clone());
+                pools_map.insert(
+                    pool_name.clone(),
+                    QuotaPool {
+                        pool_name: pool_name.clone(),
+                        short_window: None,
+                        long_window: None,
+                    },
+                );
+            }
+            if let Some(pool) = pools_map.get_mut(&pool_name) {
+                if is_short {
+                    pool.short_window = Some(win);
+                } else if is_long {
+                    pool.long_window = Some(win);
+                } else if pool.short_window.is_none() {
+                    pool.short_window = Some(win);
+                } else {
+                    pool.long_window = Some(win);
+                }
             }
         }
-
-        if short_window.is_some() || long_window.is_some() {
-            pools.push(QuotaPool {
-                pool_name,
-                short_window,
-                long_window,
-            });
-        }
     }
 
-    if pools.is_empty() {
+    if pools_map.is_empty() {
         return None;
     }
-    pools.sort_by_key(|pool| match pool.pool_name.as_deref() {
+    ordered_names.sort_by_key(|name| match name.as_deref() {
         Some("Gemini") => 0,
         Some("Claude & GPT") => 1,
         None => 2,
         _ => 3,
     });
-    Some(pools)
+    let pools: Vec<QuotaPool> = ordered_names
+        .into_iter()
+        .filter_map(|name| pools_map.remove(&name))
+        .collect();
+    (!pools.is_empty()).then_some(pools)
 }

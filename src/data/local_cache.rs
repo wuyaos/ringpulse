@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use serde_json::Value;
 
-use crate::data::cache::{build_tier_badge, normalize_expired_pools, normalize_unix_secs};
+use crate::data::cache::{build_tier_badge, normalize_expired_pools, parse_reset_timestamp};
 use crate::data::model::{
     AccountConfig, AccountQuota, DataSourceTier, ProviderKind, QuotaPool, QuotaWindow,
 };
@@ -86,8 +86,12 @@ pub fn read_l2_local_agent_cache(
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|dur| dur.as_secs() as i64)
             .unwrap_or(0);
-        if now_secs.saturating_sub(modified_secs) > cache_ttl_secs as i64 {
-            continue;
+        let ignore_ttl = cache_ttl_secs >= u64::MAX / 4;
+        if !ignore_ttl {
+            let age = now_secs - modified_secs;
+            if age < 0 || age > cache_ttl_secs as i64 {
+                continue;
+            }
         }
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
@@ -207,12 +211,13 @@ pub fn parse_generic_quota_json(json: &Value) -> Option<(QuotaPool, Option<Strin
         .or_else(|| json.get("seven_day"))
         .or_else(|| json.pointer("/rate_limit/secondary_window"));
 
-    if let Some(primary) = primary_obj.and_then(|node| parse_window_obj(node, "5h")) {
-        let secondary = secondary_obj.and_then(|node| parse_window_obj(node, "7d"));
+    let primary = primary_obj.and_then(|node| parse_window_obj(node, "5h"));
+    let secondary = secondary_obj.and_then(|node| parse_window_obj(node, "7d"));
+    if primary.is_some() || secondary.is_some() {
         return Some((
             QuotaPool {
                 pool_name: None,
-                short_window: Some(primary),
+                short_window: primary,
                 long_window: secondary,
             },
             plan,
@@ -264,14 +269,7 @@ fn parse_window_obj(node: &Value, default_label: &str) -> Option<QuotaWindow> {
         .get("reset_at")
         .or_else(|| node.get("resets_at"))
         .or_else(|| node.get("resetsAt"))
-        .and_then(|value| {
-            value.as_i64().map(normalize_unix_secs).or_else(|| {
-                value
-                    .as_str()
-                    .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-                    .map(|parsed| parsed.timestamp())
-            })
-        });
+        .and_then(parse_reset_timestamp);
 
     Some(QuotaWindow {
         label,

@@ -324,7 +324,11 @@ fn format_account_meta_subtitle(
         .as_deref()
         .is_none_or(|val| val.trim().is_empty());
     if !account.enabled && missing_key {
-        return "无本地配额 · 填写 API Key 后启用".to_string();
+        return if account.provider.is_api_key_provider() {
+            "已停用 · 填写 API Key 后启用".to_string()
+        } else {
+            "已停用 · 开启后将读取本地缓存或 CLI 同步".to_string()
+        };
     }
     match &account.instance_key {
         Some(key) => format!("{} · Kettu {key}", account.provider.display_name()),

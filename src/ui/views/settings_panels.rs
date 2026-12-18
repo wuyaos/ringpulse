@@ -283,7 +283,6 @@ fn render_policy_card(
                         [
                             (ProxyMode::Direct, "直连"),
                             (ProxyMode::System, "系统/Kettu"),
-                            (ProxyMode::Custom, "自定义"),
                         ]
                         .into_iter()
                         .enumerate()

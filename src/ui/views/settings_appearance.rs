@@ -406,7 +406,7 @@ pub(super) fn render_appearance_section(
             card_box(material, opacity_pct)
                 .child(setting_row_desc(
                     "贴边自动隐藏",
-                    "离开后缩为 4px 状态条，悬停呼出",
+                    "离开后缩为 8px 胶囊条，悬停呼出",
                     Switch::new("settings-edge-autohide")
                         .checked(appearance.edge_auto_hide)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {

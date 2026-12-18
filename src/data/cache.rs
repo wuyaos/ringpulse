@@ -22,6 +22,20 @@ pub fn normalize_unix_secs(timestamp: i64) -> i64 {
     }
 }
 
+/// 统一解析上游重置时间戳：过滤 `<= 0` 哨兵值，自动兼容秒/毫秒整型与 RFC3339 字符串
+pub fn parse_reset_timestamp(value: &serde_json::Value) -> Option<i64> {
+    if let Some(raw) = value.as_i64() {
+        return (raw > 0).then(|| normalize_unix_secs(raw));
+    }
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|parsed| parsed.timestamp())
+        .filter(|&secs| secs > 0)
+}
+
 pub fn kettu_agents_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|dir| {
         PathBuf::from(dir)
@@ -62,16 +76,34 @@ struct KettuLimitItem {
 }
 
 #[derive(Debug)]
-pub struct KettuAgentsSnapshot(KettuAgentsFile);
+pub struct KettuAgentsSnapshot {
+    file: KettuAgentsFile,
+    file_mtime_secs: i64,
+}
+
+fn read_kettu_agents_file_with_mtime() -> Option<(KettuAgentsFile, i64)> {
+    let path = kettu_agents_path()?;
+    let mtime_secs = fs::metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|dur| dur.as_secs() as i64)
+        .unwrap_or(0);
+    let raw = fs::read_to_string(&path).ok()?;
+    let parsed = serde_json::from_str(&raw).ok()?;
+    Some((parsed, mtime_secs))
+}
 
 fn read_kettu_agents_file() -> Option<KettuAgentsFile> {
-    let raw = fs::read_to_string(kettu_agents_path()?).ok()?;
-    serde_json::from_str(&raw).ok()
+    read_kettu_agents_file_with_mtime().map(|(file, _)| file)
 }
 
 /// 批量刷新专用：单轮轮询仅读取并反序列化一次 `%APPDATA%\Kettu\state\agents.json`
 pub fn load_kettu_agents_snapshot() -> Option<KettuAgentsSnapshot> {
-    read_kettu_agents_file().map(KettuAgentsSnapshot)
+    read_kettu_agents_file_with_mtime().map(|(file, file_mtime_secs)| KettuAgentsSnapshot {
+        file,
+        file_mtime_secs,
+    })
 }
 
 pub fn read_kettu_agent_summary() -> HashMap<String, (Option<String>, bool)> {
@@ -216,7 +248,7 @@ pub fn read_l1_kettu_cache_from_snapshot(
     accent_hex: String,
     cache_ttl_secs: u64,
 ) -> Option<AccountQuota> {
-    let parsed = &snapshot.0;
+    let parsed = &snapshot.file;
     let key = account
         .instance_key
         .as_deref()
@@ -232,11 +264,19 @@ pub fn read_l1_kettu_cache_from_snapshot(
     let newest_observed_secs = entry
         .limits
         .iter()
-        .filter_map(|item| item.observed_at.map(normalize_unix_secs))
+        .filter_map(|item| {
+            item.observed_at
+                .filter(|&ts| ts > 0)
+                .map(normalize_unix_secs)
+        })
         .max()
-        .unwrap_or(now_secs);
-    if now_secs.saturating_sub(newest_observed_secs) > cache_ttl_secs as i64 {
-        return None;
+        .unwrap_or(snapshot.file_mtime_secs);
+    let ignore_ttl = cache_ttl_secs >= u64::MAX / 4;
+    if !ignore_ttl {
+        let age = now_secs - newest_observed_secs;
+        if age < 0 || age > cache_ttl_secs as i64 {
+            return None;
+        }
     }
 
     let mut pools = group_limits_into_pools(&entry.limits);
@@ -329,7 +369,7 @@ fn group_limits_into_pools(limits: &[KettuLimitItem]) -> Vec<QuotaPool> {
             used_count: None,
             total_count: None,
             unit: None,
-            reset_at: item.resets_at.map(normalize_unix_secs),
+            reset_at: item.resets_at.filter(|&ts| ts > 0).map(normalize_unix_secs),
             reset_elapsed_in_cache: false,
         };
 

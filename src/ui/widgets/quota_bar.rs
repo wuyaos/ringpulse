@@ -11,8 +11,8 @@ use crate::data::model::{AccountQuota, AgyPoolView, ProviderKind};
 use crate::data::model::{MotionMode, PanelMaterial, QuotaPool, QuotaWindow, ViewMode};
 use crate::ui::color_ladder::{resolve_bar_color, resolve_countdown_color, resolve_pct_text_color};
 use crate::ui::format::{
-    format_inline_bar_reset_suffix, format_pct_label, format_reset_countdown,
-    format_reset_exact_tooltip, format_thousands, resolve_display_pct,
+    format_pct_label, format_reset_countdown, format_reset_exact_tooltip, format_thousands,
+    resolve_display_pct,
 };
 use crate::ui::theme;
 
@@ -32,7 +32,7 @@ pub struct QuotaBarStyle {
     pub motion_mode: MotionMode,
     pub now_secs: i64,
     pub compact: bool,
-    pub show_exact_reset_inline: bool,
+    pub enable_tooltips: bool,
 }
 
 /// 单个「上字下条」胶囊进度条（含 260ms 同频过渡与精确重置时间 Tooltip）
@@ -64,18 +64,8 @@ pub fn render_quota_bar(
 
     let bar_color = resolve_bar_color(&spec.window, spec.is_long_window);
     let pct_text = format_pct_label(&spec.window, view_mode);
-    let countdown_base = format_reset_countdown(&spec.window, now_secs);
-    let countdown_text = if bar_style.show_exact_reset_inline {
-        match format_inline_bar_reset_suffix(&spec.window, now_secs) {
-            Some(suffix) => format!("{countdown_base} {suffix}"),
-            None => countdown_base,
-        }
-    } else {
-        countdown_base
-    };
+    let countdown_text = format_reset_countdown(&spec.window, now_secs);
     let countdown_color = resolve_countdown_color(&spec.window, now_secs);
-    let exact_tooltip =
-        format_reset_exact_tooltip(&spec.window, view_mode, spec.pool_name.as_deref(), now_secs);
     let pct_color = resolve_pct_text_color(&spec.window);
 
     let title_size_px = if compact { 10.0 } else { 11.0 };
@@ -90,7 +80,13 @@ pub fn render_quota_bar(
         .flex()
         .flex_col()
         .gap(px(if compact { 3.0 } else { 4.5 }))
-        .when(!bar_style.show_exact_reset_inline, |el| {
+        .when(bar_style.enable_tooltips, |el| {
+            let exact_tooltip = format_reset_exact_tooltip(
+                &spec.window,
+                view_mode,
+                spec.pool_name.as_deref(),
+                now_secs,
+            );
             el.tooltip(move |window, cx| {
                 theme::build_wrapped_tooltip(exact_tooltip.clone(), window, cx)
             })
@@ -328,6 +324,7 @@ pub fn render_pool_quota_bars(
     motion_mode: MotionMode,
     now_secs: i64,
     compact: bool,
+    enable_tooltips: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -341,7 +338,7 @@ pub fn render_pool_quota_bars(
         motion_mode,
         now_secs,
         compact,
-        show_exact_reset_inline: false,
+        enable_tooltips,
     };
 
     let items: Vec<AnyElement> = specs

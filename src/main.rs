@@ -18,7 +18,7 @@ use crate::data::fetch::{
 use crate::data::model::{AccountQuota, AppConfig, MotionMode};
 use crate::platform::system_integration::{
     acquire_single_instance_lock, ensure_toast_identity_registered,
-    reconcile_launch_at_login_on_startup,
+    reconcile_launch_at_login_on_startup, set_process_app_user_model_id,
 };
 use crate::platform::win32::PlatformEvent;
 use crate::tray::{TrayAction, init_system_tray};
@@ -41,12 +41,14 @@ pub fn set_app_quitting(quitting: bool) {
 #[derive(Clone)]
 pub struct RefreshCommand {
     pub force_direct: bool,
+    pub config_only: bool,
     pub target_account_id: Option<String>,
     pub config: AppConfig,
 }
 
 #[derive(Debug, Clone)]
 pub enum QuotaUpdatePayload {
+    BootWarmup(Vec<AccountQuota>),
     Full(Vec<AccountQuota>),
     Single {
         account_id: String,
@@ -79,6 +81,8 @@ fn main() {
     if !acquire_single_instance_lock() {
         return;
     }
+    // 建窗与初始化托盘前在主线程同步声明进程 AppUserModelID，消除与 UI 线程的竞态
+    set_process_app_user_model_id();
     let start_minimized = std::env::args().any(|arg| arg == "--minimized");
     let initial_config = load_config();
     let launch_at_login_enabled = initial_config.appearance.launch_at_login;
@@ -140,16 +144,18 @@ fn spawn_background_worker(
 
         runtime.block_on(async move {
             let mut latest_config = initial_config;
-            // 冷启动先 3ms 推一帧本地 L1/L2 快照点亮界面，避免后续慢速 CLI/网络查询阻塞首屏
+            // 冷启动先 3ms 推一帧本地 L1/L2 预热快照点亮界面（不触发通知也不提前结束首轮刷新态）
             if let Some(boot_snapshot) = fetch_local_cache_boot_snapshot(&latest_config) {
-                let _ = quota_tx.send(QuotaUpdatePayload::Full(boot_snapshot)).await;
+                let _ = quota_tx
+                    .send(QuotaUpdatePayload::BootWarmup(boot_snapshot))
+                    .await;
             }
             let mut poll_secs = latest_config.appearance.auto_poll_secs.max(15);
             let mut sleep_start_wall = Utc::now().timestamp();
             let mut next_poll_at = tokio::time::Instant::now() + Duration::from_secs(poll_secs);
 
             loop {
-                let (force_direct, target_account_id, woke_from_sleep) = tokio::select! {
+                let (mut force_direct, mut need_full_fetch, target_account_id, woke_from_sleep) = tokio::select! {
                     cmd = cmd_rx.recv() => match cmd {
                         Ok(command) => {
                             let next_poll_secs = command.config.appearance.auto_poll_secs.max(15);
@@ -160,21 +166,25 @@ fn spawn_background_worker(
                                     tokio::time::Instant::now() + Duration::from_secs(poll_secs);
                             }
                             latest_config = command.config;
-                            (command.force_direct, command.target_account_id, false)
+                            (
+                                command.force_direct,
+                                !command.config_only && command.target_account_id.is_none(),
+                                command.target_account_id,
+                                false,
+                            )
                         }
                         Err(_) => break,
                     },
                     _ = tokio::time::sleep_until(next_poll_at) => {
                         let wall_delta = Utc::now().timestamp() - sleep_start_wall;
                         let slept_beyond = wall_delta >= poll_secs as i64 + 15;
-                        (false, None, slept_beyond)
+                        (false, true, None, slept_beyond)
                     }
                 };
 
-                // 单账号定向刷新仅并发拉取该单个账号，绝不连带请求其余账号，也不重置后台自动轮询计时
-                if let Some(account_id) = target_account_id {
-                    let cfg = latest_config.clone();
-                    let tx = quota_tx.clone();
+                let spawn_single = |account_id: String,
+                                    cfg: AppConfig,
+                                    tx: async_channel::Sender<QuotaUpdatePayload>| {
                     tokio::spawn(async move {
                         let payload = match fetch_single_account(&cfg, &account_id).await {
                             Ok(quota) => QuotaUpdatePayload::Single {
@@ -190,6 +200,33 @@ fn spawn_background_worker(
                         };
                         let _ = tx.send(payload).await;
                     });
+                };
+
+                // 单账号定向刷新仅并发拉取该单个账号，绝不连带请求其余账号，也不重置后台自动轮询计时
+                if let Some(account_id) = target_account_id {
+                    spawn_single(account_id, latest_config.clone(), quota_tx.clone());
+                    continue;
+                }
+
+                // 合并通道内堆积的后续配置同步/全量刷新指令，避免设置页连续点击触发多次重复全量拉取
+                while let Ok(next_cmd) = cmd_rx.try_recv() {
+                    let next_poll_secs = next_cmd.config.appearance.auto_poll_secs.max(15);
+                    if next_poll_secs != poll_secs {
+                        poll_secs = next_poll_secs;
+                        sleep_start_wall = Utc::now().timestamp();
+                        next_poll_at =
+                            tokio::time::Instant::now() + Duration::from_secs(poll_secs);
+                    }
+                    latest_config = next_cmd.config;
+                    if let Some(account_id) = next_cmd.target_account_id {
+                        spawn_single(account_id, latest_config.clone(), quota_tx.clone());
+                    } else if !next_cmd.config_only {
+                        need_full_fetch = true;
+                        force_direct |= next_cmd.force_direct;
+                    }
+                }
+
+                if !need_full_fetch {
                     continue;
                 }
 

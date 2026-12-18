@@ -27,6 +27,10 @@ pub fn load_config() -> AppConfig {
     let path = config_path();
     let Ok(raw) = fs::read_to_string(&path) else {
         let mut config = AppConfig::default();
+        // 全新安装若向导已勾选开机自启，则同步初始化为 true，避免首次启动对账误删安装器写入的自启项
+        if crate::platform::system_integration::has_launch_at_login_registry_entry() {
+            config.appearance.launch_at_login = true;
+        }
         let discovered = discover_kettu_accounts();
         if !discovered.is_empty() {
             config.accounts = discovered;
@@ -144,7 +148,9 @@ pub(crate) fn migrate_legacy_config(config: &mut AppConfig, is_legacy_panel_mode
                     .as_deref()
                     .is_none_or(|value| value.trim().is_empty());
 
-            if account.enabled
+            // 仅在 V1 一次性历史迁移中自动停用空限额导入项，绝不在后续启动时静默关闭用户手动启用的 OAuth/CLI 账号
+            if original_version < 2
+                && account.enabled
                 && missing_direct_creds
                 && kettu_meta
                     .get(key)
@@ -244,17 +250,29 @@ pub fn resolve_effective_policy_with_kettu_proxy(
         ProxyMode::Direct => None,
         ProxyMode::Custom => account
             .proxy_url
-            .clone()
-            .filter(|url| !url.trim().is_empty())
-            .or_else(|| base.proxy_url.clone().filter(|url| !url.trim().is_empty())),
-        ProxyMode::System => kettu_proxy.map(ToString::to_string).or_else(|| {
-            std::env::var("HTTPS_PROXY")
-                .ok()
-                .or_else(|| std::env::var("https_proxy").ok())
-                .or_else(|| std::env::var("HTTP_PROXY").ok())
-                .or_else(|| std::env::var("http_proxy").ok())
-                .filter(|url| !url.trim().is_empty())
-        }),
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .or_else(|| {
+                base.proxy_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+            })
+            .map(ToString::to_string),
+        ProxyMode::System => kettu_proxy
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                std::env::var("HTTPS_PROXY")
+                    .ok()
+                    .or_else(|| std::env::var("https_proxy").ok())
+                    .or_else(|| std::env::var("HTTP_PROXY").ok())
+                    .or_else(|| std::env::var("http_proxy").ok())
+                    .map(|url| url.trim().to_string())
+                    .filter(|url| !url.is_empty())
+            }),
     };
 
     EffectivePolicy {

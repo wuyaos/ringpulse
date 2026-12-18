@@ -3,6 +3,7 @@
 #[cfg(target_os = "windows")]
 mod native {
     use std::path::PathBuf;
+    use std::sync::Once;
     use std::sync::atomic::{AtomicIsize, Ordering};
 
     use windows::Data::Xml::Dom::XmlDocument;
@@ -34,6 +35,17 @@ mod native {
     const TOAST_ICON_PNG: &[u8] = include_bytes!("../../assets/ringpulse_64.png");
 
     static INSTANCE_MUTEX_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    static TOAST_IDENTITY_ONCE: Once = Once::new();
+
+    /// 进程主线程建窗/创建托盘前同步绑定显式 AppUserModelID（避免后台线程竞态）
+    pub fn set_process_app_user_model_id() {
+        let aumid_wide = to_wide_null(APP_USER_MODEL_ID);
+        let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(aumid_wide.as_ptr())) };
+    }
+
+    pub fn has_launch_at_login_registry_entry() -> bool {
+        read_launch_at_login_command().is_some()
+    }
 
     fn to_wide_null(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -252,39 +264,38 @@ mod native {
         icon_path.exists().then_some(icon_path)
     }
 
-    /// 注册当前用户级 `RingPulse.App` AUMID（免管理员权限，使 Windows 通知中心显示 RingPulse 名称与图标）
+    /// 注册当前用户级 `RingPulse.App` AUMID（免管理员权限，每进程仅执行一次磁盘与注册表写入）
     pub fn ensure_toast_identity_registered() {
-        let aumid_wide = to_wide_null(APP_USER_MODEL_ID);
-        let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(aumid_wide.as_ptr())) };
-
-        let subkey = to_wide_null(AUMID_REG_SUBKEY);
-        let mut hkey = HKEY::default();
-        let create_res = unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey.as_ptr()),
-                0,
-                PCWSTR::null(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE,
-                None,
-                &mut hkey,
-                None,
-            )
-        };
-        if create_res != ERROR_SUCCESS {
-            return;
-        }
-        set_reg_sz(hkey, "DisplayName", "RingPulse");
-        set_reg_sz(hkey, "IconBackgroundColor", "FF181A20");
-        if let Some(icon_path) = ensure_toast_icon_file() {
-            let raw = icon_path.display().to_string();
-            let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-            set_reg_sz(hkey, "IconUri", normalized);
-        }
-        unsafe {
-            let _ = RegCloseKey(hkey);
-        }
+        TOAST_IDENTITY_ONCE.call_once(|| {
+            let subkey = to_wide_null(AUMID_REG_SUBKEY);
+            let mut hkey = HKEY::default();
+            let create_res = unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(subkey.as_ptr()),
+                    0,
+                    PCWSTR::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    None,
+                    &mut hkey,
+                    None,
+                )
+            };
+            if create_res != ERROR_SUCCESS {
+                return;
+            }
+            set_reg_sz(hkey, "DisplayName", "RingPulse");
+            set_reg_sz(hkey, "IconBackgroundColor", "FF181A20");
+            if let Some(icon_path) = ensure_toast_icon_file() {
+                let raw = icon_path.display().to_string();
+                let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+                set_reg_sz(hkey, "IconUri", normalized);
+            }
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+        });
     }
 
     /// 异步推送 Win11 原生 Toast 通知（优先使用已注册的 RingPulse 身份与图标，零阻塞 UI 渲染）
@@ -325,6 +336,12 @@ mod native {
     }
 
     pub fn reconcile_launch_at_login_on_startup(_enabled: bool) {}
+
+    pub fn set_process_app_user_model_id() {}
+
+    pub fn has_launch_at_login_registry_entry() -> bool {
+        false
+    }
 
     pub fn ensure_toast_identity_registered() {}
 
@@ -375,13 +392,13 @@ pub fn dispatch_quota_toasts(
     next_list: &[AccountQuota],
     notified_keys: &mut HashSet<String>,
 ) {
-    // 防止长期常驻运行后已过期周期去重键无限累积
+    // 防止长期常驻运行后已过期周期去重键无限累积（不盲目保留历史 None 键）
     if notified_keys.len() > 256 {
         let active_resets: HashSet<String> = next_list
             .iter()
             .flat_map(|q| q.pools.iter())
             .flat_map(|p| [&p.short_window, &p.long_window].into_iter().flatten())
-            .map(|w| format!("{:?}", w.reset_at))
+            .filter_map(|w| w.reset_at.map(|ts| format!("Some({ts})")))
             .collect();
         notified_keys.retain(|key| active_resets.iter().any(|suffix| key.ends_with(suffix)));
     }
@@ -436,6 +453,12 @@ fn check_window_toast(
     let prev_rem = prev_win.remaining_pct();
     let next_rem = next_win.remaining_pct();
 
+    // 当窗口重新进入消耗态（<80%）时释放旧周期满血重置去重键，确保下一周期 reset_at==None 也能正常通知
+    if next_rem < 80.0 {
+        let reset_prefix = format!("reset:{account_id}:{scope}:");
+        notified_keys.retain(|key| !key.starts_with(&reset_prefix));
+    }
+
     if prev_rem > 0.1 && next_rem <= 0.1 {
         let key = format!("exhausted:{account_id}:{scope}:{:?}", next_win.reset_at);
         if notified_keys.insert(key) {
@@ -461,7 +484,8 @@ fn check_window_toast(
             );
         }
     } else if prev_rem <= 30.0 && next_rem >= 90.0 {
-        let key = format!("reset:{account_id}:{scope}:{:?}", next_win.reset_at);
+        let cycle_marker = prev_win.reset_at.or(next_win.reset_at);
+        let key = format!("reset:{account_id}:{scope}:{cycle_marker:?}");
         if notified_keys.insert(key) {
             send_windows_toast(
                 format!("{heading} 额度已满血重置"),

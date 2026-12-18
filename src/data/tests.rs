@@ -212,7 +212,6 @@ fn l1_cache_policy_prevents_oauth_penetration_and_preserves_kettu_email() {
     assert_eq!(resolve_l1_kettu_ttl_secs(&api_account, &policy), 300);
 
     // 验证 API Key 分类策略节流、reset_at 跨点穿透、变更 Key 自动失效、失败退避以及 L1/L2 新鲜度择优
-    crate::data::fetch::clear_direct_quota_cache_for_test();
     let mut zai = api_account.clone();
     zai.id = "zai-throttle-test".into();
     zai.api_key = Some("1111aaaa.secret9999".into());
@@ -1198,4 +1197,99 @@ fn agy_cli_usage_parser_and_multi_instance_auth_isolation() {
         crate::data::local_cache::parse_local_auth_json(&codex_auth).expect("auth parsed");
     assert_eq!(parsed_auth.token, "tok_demo_123");
     assert_eq!(parsed_auth.account_id.as_deref(), Some("acct_ws_456"));
+}
+
+#[test]
+fn audit_regressions_parsers_cooldown_clock_rollback_and_reset_toast_unlock() {
+    // 1. M4: parse_zhipu_like 遇到缺失 percentage 的无效限额项应跳过而非拖垮整份响应
+    let zhipu_with_junk = serde_json::json!({
+        "data": {
+            "level": "max",
+            "limits": [
+                { "type": "TOOL_EXTRA", "usage": 0 },
+                { "unit": 3, "number": 5, "usage": 28000, "currentValue": 2800, "nextResetTime": 0 },
+                { "unit": 6, "number": 1, "usage": 140000, "currentValue": 7000, "nextResetTime": 1_800_000_000_000_i64 }
+            ]
+        }
+    });
+    let (z_pool, _) =
+        crate::data::fetch::parse_zhipu_like(&zhipu_with_junk).expect("valid limits survive junk");
+    assert!(z_pool.short_window.as_ref().unwrap().reset_at.is_none()); // reset_at==0 哨兵过滤
+    assert_eq!(
+        z_pool.long_window.as_ref().unwrap().reset_at,
+        Some(1_800_000_000)
+    );
+
+    // 2. M5: parse_generic_quota_json 仅含 secondary/seven_day 时也能成功解析
+    let secondary_only = serde_json::json!({
+        "plan": "pro",
+        "five_hour": null,
+        "seven_day": { "used_percent": 32.0, "resets_at": "2026-12-24T00:00:00Z" }
+    });
+    let (g_pool, plan) =
+        crate::data::cache::parse_generic_quota_json(&secondary_only).expect("secondary-only ok");
+    assert!(g_pool.short_window.is_none());
+    assert!(g_pool.long_window.is_some());
+    assert_eq!(plan.as_deref(), Some("pro"));
+
+    // 3. H4 + L3: 无历史缓存失败冷却生效且时钟回拨立即失效/解冷却
+    let mut bad_acc = AccountConfig::new_blank(9);
+    bad_acc.id = "bad-key-acc".into();
+    bad_acc.provider = ProviderKind::ZaiGlobal;
+    bad_acc.api_key = Some("bad_key_123456".into());
+    let policy = EffectivePolicy {
+        refresh_interval_secs: 300,
+        cache_ttl_secs: 300,
+        proxy_mode: ProxyMode::Direct,
+        proxy_url: None,
+    };
+    crate::data::fetch::record_direct_failure_for_test(&bad_acc, &policy, "HTTP 401", 20_000);
+    assert_eq!(
+        crate::data::fetch::read_direct_failure_cooldown_for_test(&bad_acc, &policy, 20_060),
+        Some(Some("HTTP 401".to_string()))
+    );
+    // 时钟回拨 (19_900 < 20_000) 立即解除冷却，绝不永久卡死
+    assert_eq!(
+        crate::data::fetch::read_direct_failure_cooldown_for_test(&bad_acc, &policy, 19_900),
+        None
+    );
+
+    // 4. agy 同名池归并（两个均命中 Gemini 的分组应合并为一个 Gemini 池）
+    let dup_agy = serde_json::json!({
+        "status": "SUCCESS",
+        "command": {
+            "data": {
+                "groups": [
+                    { "name": "Gemini Pro", "buckets": [{ "window": "5h", "remaining_fraction": 0.9 }] },
+                    { "name": "Gemini Flash", "buckets": [{ "window": "weekly", "remaining_fraction": 0.7 }] }
+                ]
+            }
+        }
+    });
+    let merged = crate::data::fetch::parse_agy_usage_json(&dup_agy).expect("merged gemini");
+    assert_eq!(merged.len(), 1);
+    assert!(merged[0].short_window.is_some() && merged[0].long_window.is_some());
+
+    // 5. M2: reset_at == None 的满血重置通知在新周期重新消耗(<80%)后自动解锁去重键
+    let mut keys = std::collections::HashSet::new();
+    keys.insert("reset:agy-1:5h:None".to_string());
+    let prev_full = sample_quota(vec![QuotaPool {
+        pool_name: None,
+        short_window: Some(make_window("5h", 0.0, None)),
+        long_window: None,
+    }]);
+    let next_used = sample_quota(vec![QuotaPool {
+        pool_name: None,
+        short_window: Some(make_window("5h", 35.0, Some(30_000))),
+        long_window: None,
+    }]);
+    crate::platform::system_integration::dispatch_quota_toasts(
+        std::slice::from_ref(&prev_full),
+        std::slice::from_ref(&next_used),
+        &mut keys,
+    );
+    assert!(
+        !keys.iter().any(|k| k.starts_with("reset:agy-1:5h:")),
+        "stale reset key should clear once window drops below 80% remaining"
+    );
 }
