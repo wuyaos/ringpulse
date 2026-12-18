@@ -16,8 +16,12 @@ use crate::data::fetch::{
     fetch_all_accounts, fetch_local_cache_boot_snapshot, fetch_single_account,
 };
 use crate::data::model::{AccountQuota, AppConfig, MotionMode};
+use crate::data::updater::{
+    APP_VERSION, UpdateCommand, UpdateEvent, check_latest_release, download_and_apply_update,
+    is_newer_version, now_update_epoch_secs, should_auto_check_now,
+};
 use crate::platform::system_integration::{
-    acquire_single_instance_lock, ensure_toast_identity_registered,
+    acquire_single_instance_lock, ensure_toast_identity_registered, read_windows_system_proxy,
     reconcile_launch_at_login_on_startup, set_process_app_user_model_id,
 };
 use crate::platform::win32::PlatformEvent;
@@ -61,6 +65,8 @@ pub enum QuotaUpdatePayload {
 pub struct AppChannels {
     pub cmd_tx: async_channel::Sender<RefreshCommand>,
     pub quota_rx: async_channel::Receiver<QuotaUpdatePayload>,
+    pub update_tx: async_channel::Sender<UpdateCommand>,
+    pub update_rx: async_channel::Receiver<UpdateEvent>,
     pub tray_tx: async_channel::Sender<TrayAction>,
     pub tray_rx: async_channel::Receiver<TrayAction>,
     pub platform_rx: async_channel::Receiver<PlatformEvent>,
@@ -91,21 +97,32 @@ fn main() {
         reconcile_launch_at_login_on_startup(launch_at_login_enabled);
     });
     let kettu_proxy = read_kettu_proxy();
+    let windows_proxy = read_windows_system_proxy();
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<RefreshCommand>();
     let (quota_tx, quota_rx) = async_channel::unbounded::<QuotaUpdatePayload>();
+    let (update_cmd_tx, update_cmd_rx) = async_channel::unbounded::<UpdateCommand>();
+    let (update_event_tx, update_event_rx) = async_channel::unbounded::<UpdateEvent>();
     let (tray_tx, tray_rx) = async_channel::unbounded::<TrayAction>();
     let (platform_tx, platform_rx) = async_channel::unbounded::<PlatformEvent>();
 
     // 系统托盘须在主线程创建并存活至进程退出
     init_system_tray(tray_tx.clone());
 
-    // 后台 tokio 采集运行时（支持设置页动态轮询间隔与睡眠唤醒 2.5s 自动重刷，UI 渲染线程零 I/O）
-    spawn_background_worker(initial_config.clone(), cmd_rx, quota_tx);
+    // 后台 tokio 采集与更新运行时（支持设置页动态轮询间隔、睡眠唤醒 2.5s 自动重刷与应用内代理更新，UI 渲染线程零 I/O）
+    spawn_background_worker(
+        initial_config.clone(),
+        cmd_rx,
+        quota_tx,
+        update_cmd_rx,
+        update_event_tx,
+    );
 
     let channels = AppChannels {
         cmd_tx,
         quota_rx,
+        update_tx: update_cmd_tx,
+        update_rx: update_event_rx,
         tray_tx,
         tray_rx,
         platform_rx,
@@ -122,7 +139,14 @@ fn main() {
 
             // 全局唯一响应式状态中心驱动双常驻窗 + 独立悬浮提示窗
             let store = cx.new(|cx| {
-                AppStore::new(initial_config, kettu_proxy, channels, start_minimized, cx)
+                AppStore::new(
+                    initial_config,
+                    kettu_proxy,
+                    windows_proxy,
+                    channels,
+                    start_minimized,
+                    cx,
+                )
             });
 
             spawn_edge_dock_window(store.clone(), cx);
@@ -135,6 +159,8 @@ fn spawn_background_worker(
     initial_config: AppConfig,
     cmd_rx: async_channel::Receiver<RefreshCommand>,
     quota_tx: async_channel::Sender<QuotaUpdatePayload>,
+    update_cmd_rx: async_channel::Receiver<UpdateCommand>,
+    update_event_tx: async_channel::Sender<UpdateEvent>,
 ) {
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -143,6 +169,43 @@ fn spawn_background_worker(
             .expect("failed to create tokio runtime");
 
         runtime.block_on(async move {
+            // 独立的异步更新通道协程：与配额轮询共用同一 Tokio 线程，互不阻塞
+            let initial_update_cfg = initial_config.update.clone();
+            let auto_tx = update_event_tx.clone();
+            tokio::spawn(async move {
+                if should_auto_check_now(&initial_update_cfg, now_update_epoch_secs()) {
+                    tokio::time::sleep(Duration::from_secs(12)).await;
+                    run_update_check(initial_update_cfg, false, &auto_tx).await;
+                }
+            });
+            tokio::spawn(async move {
+                while let Ok(command) = update_cmd_rx.recv().await {
+                    let tx = update_event_tx.clone();
+                    tokio::spawn(async move {
+                        match command {
+                            UpdateCommand::Check { config, manual } => {
+                                run_update_check(config, manual, &tx).await;
+                            }
+                            UpdateCommand::DownloadAndApply {
+                                config,
+                                release,
+                                install_kind,
+                                cancel,
+                            } => {
+                                download_and_apply_update(
+                                    &config,
+                                    &release,
+                                    install_kind,
+                                    cancel,
+                                    &tx,
+                                )
+                                .await;
+                            }
+                        }
+                    });
+                }
+            });
+
             let mut latest_config = initial_config;
             // 冷启动先 3ms 推一帧本地 L1/L2 预热快照点亮界面（不触发通知也不提前结束首轮刷新态）
             if let Some(boot_snapshot) = fetch_local_cache_boot_snapshot(&latest_config) {
@@ -242,4 +305,39 @@ fn spawn_background_worker(
             }
         });
     });
+}
+
+async fn run_update_check(
+    config: crate::data::model::UpdateConfig,
+    manual: bool,
+    tx: &async_channel::Sender<UpdateEvent>,
+) {
+    let _ = tx.send(UpdateEvent::Checking { manual }).await;
+    match check_latest_release(&config).await {
+        Ok((release, via_proxy)) => {
+            let checked_at = now_update_epoch_secs();
+            if is_newer_version(APP_VERSION, &release.version) {
+                let _ = tx
+                    .send(UpdateEvent::UpdateAvailable {
+                        release: Box::new(release),
+                        checked_at,
+                        via_proxy,
+                        manual,
+                    })
+                    .await;
+            } else {
+                let _ = tx
+                    .send(UpdateEvent::UpToDate {
+                        latest: release.version,
+                        checked_at,
+                        via_proxy,
+                        manual,
+                    })
+                    .await;
+            }
+        }
+        Err(message) => {
+            let _ = tx.send(UpdateEvent::CheckFailed { message, manual }).await;
+        }
+    }
 }

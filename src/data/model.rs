@@ -536,12 +536,49 @@ impl Default for AppearanceConfig {
     }
 }
 
+fn default_update_proxy_mode() -> ProxyMode {
+    ProxyMode::System
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    /// 启动后每 24 小时静默检查一次新版本
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    /// 版本检查与安装包下载使用的代理策略（默认跟随 Kettu / 系统代理）
+    #[serde(default = "default_update_proxy_mode")]
+    pub proxy_mode: ProxyMode,
+    /// 自定义代理地址（仅 proxy_mode == Custom 时生效）
+    #[serde(default)]
+    pub custom_proxy_url: Option<String>,
+    /// 上次检查成功的 UNIX 时间戳（秒），用于 24h 自动检查节流
+    #[serde(default)]
+    pub last_check_secs: Option<i64>,
+    /// 用户主动跳过的版本号（例如 "0.8.7"）
+    #[serde(default)]
+    pub skipped_version: Option<String>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            proxy_mode: ProxyMode::System,
+            custom_proxy_url: None,
+            last_check_secs: None,
+            skipped_version: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub appearance: AppearanceConfig,
     #[serde(default)]
     pub defaults: DefaultPolicies,
+    #[serde(default)]
+    pub update: UpdateConfig,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
 }
@@ -551,6 +588,7 @@ impl Default for AppConfig {
         Self {
             appearance: AppearanceConfig::default(),
             defaults: DefaultPolicies::default(),
+            update: UpdateConfig::default(),
             accounts: vec![
                 AccountConfig {
                     id: "codex-default".into(),

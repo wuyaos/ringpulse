@@ -2,6 +2,7 @@ pub mod context_menu;
 pub mod edge_dock;
 pub mod edge_tooltip;
 pub mod floating_panel;
+mod settings_about;
 mod settings_account_editor;
 pub(crate) mod settings_accounts;
 mod settings_appearance;

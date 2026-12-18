@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::*;
@@ -11,10 +12,16 @@ use gpui_kit::*;
 use crate::data::cache::build_tier_badge;
 use crate::data::config::{resolve_account_accent, save_config};
 use crate::data::model::{
-    AccountQuota, AppConfig, AppearanceConfig, DockSide, MotionMode, ProviderKind, ViewMode,
-    WindowMode,
+    AccountQuota, AppConfig, AppearanceConfig, DockSide, MotionMode, ProviderKind, UpdateConfig,
+    ViewMode, WindowMode,
 };
-use crate::platform::system_integration::{dispatch_quota_toasts, sync_launch_at_login};
+use crate::data::updater::{
+    InstallKind, UpdateCommand, UpdateEvent, UpdateStatus, detect_install_kind,
+    resolve_update_proxy,
+};
+use crate::platform::system_integration::{
+    dispatch_quota_toasts, send_windows_toast, sync_launch_at_login,
+};
 use crate::platform::win32::{self, PlatformEvent};
 use crate::tray::{TrayAction, update_tray_indicator};
 use crate::ui::format::{format_tray_tooltip, now_unix_secs};
@@ -101,6 +108,10 @@ pub struct AppStore {
     pub fullscreen_hidden: bool,
     pub edge_tooltip: EdgeTooltipState,
     pub detected_kettu_proxy: Option<String>,
+    pub detected_windows_proxy: Option<String>,
+    pub install_kind: InstallKind,
+    pub update_status: UpdateStatus,
+    update_cancel_flag: Option<Arc<AtomicBool>>,
     pub channels: AppChannels,
     pub edge_sync_gen: u64,
     pub panel_sync_gen: u64,
@@ -120,6 +131,7 @@ impl AppStore {
     pub fn new(
         initial_config: AppConfig,
         detected_kettu_proxy: Option<String>,
+        detected_windows_proxy: Option<String>,
         channels: AppChannels,
         start_minimized: bool,
         cx: &mut Context<Self>,
@@ -136,6 +148,7 @@ impl AppStore {
         };
 
         spawn_store_pump(channels.quota_rx.clone(), cx, Self::on_quotas_updated);
+        spawn_store_pump(channels.update_rx.clone(), cx, Self::on_update_event);
         spawn_store_pump(channels.tray_rx.clone(), cx, Self::handle_tray_action);
         spawn_store_pump(
             channels.platform_rx.clone(),
@@ -146,6 +159,7 @@ impl AppStore {
         let initial_retracted = start_minimized
             && initial_config.appearance.window_mode == WindowMode::EdgeDock
             && initial_config.appearance.edge_auto_hide;
+        let install_kind = detect_install_kind();
         let mut store = Self {
             config: initial_config,
             quotas: Arc::new(Vec::new()),
@@ -169,6 +183,10 @@ impl AppStore {
             fullscreen_hidden: false,
             edge_tooltip: EdgeTooltipState::default(),
             detected_kettu_proxy,
+            detected_windows_proxy,
+            install_kind,
+            update_status: UpdateStatus::Idle,
+            update_cancel_flag: None,
             channels,
             edge_sync_gen: 1,
             panel_sync_gen: 1,
@@ -676,6 +694,7 @@ impl AppStore {
                 && !self.edge_user_hidden,
             edge_auto_hide: self.config.appearance.edge_auto_hide,
             view_mode: self.config.appearance.view_mode,
+            available_update_version: self.available_update_version().map(ToString::to_string),
             target_account,
         };
         let weak_store = cx.entity().downgrade();
@@ -958,6 +977,195 @@ impl AppStore {
                 self.hide_panel(cx);
             }
             TrayAction::QuitApp => {
+                crate::set_app_quitting(true);
+                self.flush_config_save_now();
+                cx.quit();
+            }
+        }
+    }
+
+    /// 存在未被用户跳过的可用新版本时返回版本号（驱动设置页红点与右键「关于」徽标）
+    pub fn available_update_version(&self) -> Option<&str> {
+        if let UpdateStatus::Available { release, .. } = &self.update_status
+            && self.config.update.skipped_version.as_deref() != Some(release.version.as_str())
+        {
+            return Some(release.version.as_str());
+        }
+        None
+    }
+
+    /// 渲染期零 I/O 预览当前生效的更新代理通道
+    pub fn resolved_update_proxy_preview(&self) -> Option<String> {
+        resolve_update_proxy(
+            &self.config.update,
+            self.detected_kettu_proxy.as_deref(),
+            self.detected_windows_proxy.as_deref(),
+        )
+    }
+
+    pub fn mutate_update_config(
+        &mut self,
+        cx: &mut Context<Self>,
+        mutator: impl FnOnce(&mut UpdateConfig),
+    ) {
+        mutator(&mut self.config.update);
+        self.schedule_debounced_save(cx);
+        cx.notify();
+    }
+
+    pub fn trigger_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Checking
+                | UpdateStatus::Downloading { .. }
+                | UpdateStatus::Installing { .. }
+        ) {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        let _ = self.channels.update_tx.try_send(UpdateCommand::Check {
+            config: self.config.update.clone(),
+            manual,
+        });
+        cx.notify();
+    }
+
+    pub fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        let release = match &self.update_status {
+            UpdateStatus::Available { release, .. } => release.clone(),
+            _ => return,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel_flag = Some(cancel.clone());
+        let total_bytes = release
+            .preferred_asset(self.install_kind)
+            .and_then(|asset| (asset.size > 0).then_some(asset.size));
+        self.update_status = UpdateStatus::Downloading {
+            version: release.version.clone(),
+            downloaded_bytes: 0,
+            total_bytes,
+            stage: "连接下载中",
+        };
+        let _ = self
+            .channels
+            .update_tx
+            .try_send(UpdateCommand::DownloadAndApply {
+                config: self.config.update.clone(),
+                release,
+                install_kind: self.install_kind,
+                cancel,
+            });
+        cx.notify();
+    }
+
+    pub fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.update_cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if matches!(self.update_status, UpdateStatus::Downloading { .. }) {
+            self.update_status = UpdateStatus::Idle;
+            cx.notify();
+        }
+    }
+
+    pub fn skip_available_update(&mut self, cx: &mut Context<Self>) {
+        if let UpdateStatus::Available { release, .. } = &self.update_status {
+            let ver = release.version.clone();
+            self.config.update.skipped_version = Some(ver);
+            self.schedule_debounced_save(cx);
+            cx.notify();
+        }
+    }
+
+    fn on_update_event(&mut self, event: UpdateEvent, cx: &mut Context<Self>) {
+        match event {
+            UpdateEvent::Checking { manual } => {
+                if manual {
+                    self.update_status = UpdateStatus::Checking;
+                    cx.notify();
+                }
+            }
+            UpdateEvent::UpToDate {
+                latest,
+                checked_at,
+                via_proxy,
+                manual,
+            } => {
+                self.config.update.last_check_secs = Some(checked_at);
+                self.schedule_debounced_save(cx);
+                if manual || !matches!(self.update_status, UpdateStatus::Available { .. }) {
+                    self.update_status = UpdateStatus::UpToDate {
+                        latest,
+                        checked_at,
+                        via_proxy,
+                    };
+                }
+                cx.notify();
+            }
+            UpdateEvent::UpdateAvailable {
+                release,
+                checked_at,
+                via_proxy,
+                manual,
+            } => {
+                self.config.update.last_check_secs = Some(checked_at);
+                if manual {
+                    // 用户手动检查更新时清除此前的「跳过此版本」，重新展现升级卡片
+                    if self.config.update.skipped_version.as_deref()
+                        == Some(release.version.as_str())
+                    {
+                        self.config.update.skipped_version = None;
+                    }
+                }
+                let skipped =
+                    self.config.update.skipped_version.as_deref() == Some(release.version.as_str());
+                let notify_ver = release.version.clone();
+                self.schedule_debounced_save(cx);
+                self.update_status = UpdateStatus::Available { release, via_proxy };
+                if !manual && !skipped && self.config.appearance.quota_notifications {
+                    send_windows_toast(
+                        format!("RingPulse 发现新版本 v{notify_ver}"),
+                        "可在右键「关于」或设置页一键代理下载升级".to_string(),
+                    );
+                }
+                cx.notify();
+            }
+            UpdateEvent::CheckFailed { message, manual } => {
+                if manual {
+                    self.update_status = UpdateStatus::Error { message };
+                    cx.notify();
+                }
+            }
+            UpdateEvent::DownloadProgress {
+                downloaded_bytes,
+                total_bytes,
+                stage,
+            } => {
+                if let UpdateStatus::Downloading { version, .. } = &self.update_status {
+                    let version = version.clone();
+                    self.update_status = UpdateStatus::Downloading {
+                        version,
+                        downloaded_bytes,
+                        total_bytes,
+                        stage,
+                    };
+                    cx.notify();
+                }
+            }
+            UpdateEvent::DownloadCancelled => {
+                self.update_cancel_flag = None;
+                self.update_status = UpdateStatus::Idle;
+                cx.notify();
+            }
+            UpdateEvent::DownloadFailed { message } => {
+                self.update_cancel_flag = None;
+                self.update_status = UpdateStatus::Error { message };
+                cx.notify();
+            }
+            UpdateEvent::LaunchingInstaller { version } => {
+                self.update_cancel_flag = None;
+                self.update_status = UpdateStatus::Installing { version };
+                cx.notify();
                 crate::set_app_quitting(true);
                 self.flush_config_save_now();
                 cx.quit();

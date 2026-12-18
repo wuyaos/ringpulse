@@ -12,9 +12,9 @@ mod native {
         ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, LPARAM, WPARAM,
     };
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-        REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
-        RegQueryValueExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+        RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
@@ -32,6 +32,9 @@ mod native {
     const AUMID_REG_SUBKEY: &str = "Software\\Classes\\AppUserModelId\\RingPulse.App";
     const FALLBACK_AUMID: &str =
         "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const INTERNET_SETTINGS_SUBKEY: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+    const INNO_UNINSTALL_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{9E5A3D4B-7C12-4F81-A6B4-5E2C8D19F0A7}_is1";
     const TOAST_ICON_PNG: &[u8] = include_bytes!("../../assets/ringpulse_64.png");
 
     static INSTANCE_MUTEX_HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -323,6 +326,106 @@ mod native {
             }
         });
     }
+
+    /// 读取 Windows 系统代理（Clash / v2rayN 等工具开启「系统代理」时写入的 Internet Settings）
+    pub fn read_windows_system_proxy() -> Option<String> {
+        let subkey = to_wide_null(INTERNET_SETTINGS_SUBKEY);
+        let mut hkey = HKEY::default();
+        let open_res = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if open_res != ERROR_SUCCESS {
+            return None;
+        }
+
+        let enable_name = to_wide_null("ProxyEnable");
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let mut enabled: u32 = 0;
+        let mut dword_len = std::mem::size_of::<u32>() as u32;
+        let enable_res = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(enable_name.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                Some((&mut enabled as *mut u32).cast::<u8>()),
+                Some(&mut dword_len),
+            )
+        };
+        if enable_res != ERROR_SUCCESS || enabled == 0 {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return None;
+        }
+
+        let server_name = to_wide_null("ProxyServer");
+        let mut byte_len: u32 = 0;
+        let query_len = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(server_name.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                None,
+                Some(&mut byte_len),
+            )
+        };
+        if query_len != ERROR_SUCCESS || byte_len < 2 {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let query_val = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(server_name.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                Some(buf.as_mut_ptr().cast::<u8>()),
+                Some(&mut byte_len),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if query_val != ERROR_SUCCESS {
+            return None;
+        }
+        let u16_len = (byte_len as usize / 2).min(buf.len());
+        let trimmed = &buf[..u16_len];
+        let end = trimmed
+            .iter()
+            .position(|&ch| ch == 0)
+            .unwrap_or(trimmed.len());
+        let raw = String::from_utf16_lossy(&trimmed[..end]);
+        super::parse_windows_proxy_server(&raw)
+    }
+
+    /// 检查本机是否通过 Inno Setup 安装包安装过 RingPulse（HKCU 或 HKLM）
+    pub fn has_inno_uninstall_entry() -> bool {
+        let subkey = to_wide_null(INNO_UNINSTALL_SUBKEY);
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            let mut hkey = HKEY::default();
+            let res =
+                unsafe { RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey) };
+            if res == ERROR_SUCCESS {
+                unsafe {
+                    let _ = RegCloseKey(hkey);
+                }
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -346,6 +449,14 @@ mod native {
     pub fn ensure_toast_identity_registered() {}
 
     pub fn send_windows_toast(_title: String, _body: String) {}
+
+    pub fn read_windows_system_proxy() -> Option<String> {
+        None
+    }
+
+    pub fn has_inno_uninstall_entry() -> bool {
+        false
+    }
 }
 
 pub use native::*;
@@ -382,11 +493,12 @@ pub fn format_launch_at_login_command(exe_path: &std::path::Path) -> String {
 }
 
 /// 在系统默认浏览器中异步打开外部链接（绝不阻塞渲染线程，且无控制台闪烁）
-pub fn open_external_url(url: &'static str) {
+pub fn open_external_url(url: impl Into<String>) {
+    let url = url.into();
     std::thread::spawn(move || {
         #[cfg(target_os = "windows")]
         {
-            let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+            let _ = std::process::Command::new("explorer.exe").arg(&url).spawn();
         }
     });
 }
@@ -399,6 +511,119 @@ pub fn open_folder_in_explorer(dir: std::path::PathBuf) {
             let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
         }
     });
+}
+
+/// 解析 Windows `ProxyServer` 注册表值（兼容 `127.0.0.1:7890` 与 `http=...;https=...` 多协议格式）
+pub fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains('=') {
+        let mut https_val = None;
+        let mut http_val = None;
+        for part in trimmed.split(';') {
+            if let Some((scheme, addr)) = part.split_once('=') {
+                let s = scheme.trim().to_ascii_lowercase();
+                let a = addr.trim();
+                if a.is_empty() {
+                    continue;
+                }
+                if s == "https" {
+                    https_val = Some(a);
+                } else if s == "http" {
+                    http_val = Some(a);
+                }
+            }
+        }
+        https_val.or(http_val)?
+    } else {
+        trimmed
+    };
+    if candidate.contains("://") {
+        Some(candidate.to_string())
+    } else {
+        Some(format!("http://{candidate}"))
+    }
+}
+
+fn escape_ps_single_quoted(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    normalized.replace('\'', "''")
+}
+
+/// 拉起 Inno Setup 安装包静默覆盖升级并在完成后自动重启 RingPulse（零控制台黑框）
+pub fn launch_installer_upgrade(
+    installer_path: &std::path::Path,
+    target_exe: &std::path::Path,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let pid = std::process::id();
+        let inst = escape_ps_single_quoted(installer_path);
+        let exe = escape_ps_single_quoted(target_exe);
+        let script = format!(
+            "$ErrorActionPreference='SilentlyContinue'; \
+             Wait-Process -Id {pid} -Timeout 15; \
+             $p = Start-Process -FilePath '{inst}' -ArgumentList '/SILENT','/CLOSEAPPLICATIONS','/NORESTART' -Wait -PassThru; \
+             Remove-Item -LiteralPath '{inst}' -Force; \
+             if ($p -and $p.ExitCode -eq 0 -and (Test-Path -LiteralPath '{exe}')) {{ \
+               Start-Process -FilePath '{exe}'; \
+             }}"
+        );
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|err| format!("启动安装程序失败: {err}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (installer_path, target_exe);
+        Err("仅支持 Windows 平台自动升级".to_string())
+    }
+}
+
+/// 便携版安全替换升级：等待当前进程退出后覆盖原 exe，随后自动拉起新版（零控制台黑框）
+pub fn launch_portable_self_replace(
+    staged_exe: &std::path::Path,
+    target_exe: &std::path::Path,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let pid = std::process::id();
+        let staged = escape_ps_single_quoted(staged_exe);
+        let target = escape_ps_single_quoted(target_exe);
+        let script = format!(
+            "$ErrorActionPreference='SilentlyContinue'; \
+             Wait-Process -Id {pid} -Timeout 15; \
+             $moved = $false; \
+             for ($i = 0; $i -lt 24; $i++) {{ \
+               try {{ Move-Item -LiteralPath '{staged}' -Destination '{target}' -Force -ErrorAction Stop; $moved = $true; break }} \
+               catch {{ Start-Sleep -Milliseconds 250 }} \
+             }}; \
+             if ($moved -and (Test-Path -LiteralPath '{target}')) {{ \
+               Start-Process -FilePath '{target}'; \
+             }}"
+        );
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|err| format!("启动便携版替换脚本失败: {err}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (staged_exe, target_exe);
+        Err("仅支持 Windows 平台自动升级".to_string())
+    }
 }
 
 use std::collections::HashSet;

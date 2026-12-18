@@ -1011,6 +1011,7 @@ fn single_account_refresh_merges_in_place_and_preserves_snapshot_on_error() {
         is_edge_dock_mode: false,
         edge_auto_hide: false,
         view_mode: ViewMode::Remaining,
+        available_update_version: None,
         target_account: None,
     };
     let edge_slot_snap = ContextMenuSnapshot {

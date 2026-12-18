@@ -36,6 +36,8 @@ pub struct ContextMenuSnapshot {
     pub is_edge_dock_mode: bool,
     pub edge_auto_hide: bool,
     pub view_mode: ViewMode,
+    /// 存在未被跳过的可用新版本时透传版本号（如 `"0.8.7"`）
+    pub available_update_version: Option<String>,
     /// 在贴边具体圆环槽位上右键时传入 `(account_id, display_alias)`
     pub target_account: Option<(String, String)>,
 }
@@ -63,7 +65,8 @@ struct MenuItemSpec {
     icon: IconName,
     label: SharedString,
     checked: bool,
-    badge: Option<&'static str>,
+    badge: Option<SharedString>,
+    accent_badge: bool,
     danger: bool,
     action: TrayAction,
 }
@@ -74,11 +77,11 @@ enum MenuRow {
 }
 
 fn build_menu_rows(snap: &ContextMenuSnapshot) -> Vec<MenuRow> {
-    let view_badge = match snap.view_mode {
-        ViewMode::Remaining => Some("剩余"),
-        ViewMode::Used => Some("已用"),
+    let view_badge: Option<SharedString> = match snap.view_mode {
+        ViewMode::Remaining => Some("剩余".into()),
+        ViewMode::Used => Some("已用".into()),
     };
-    let mut rows = Vec::with_capacity(12);
+    let mut rows = Vec::with_capacity(13);
     if let Some((account_id, alias)) = snap.target_account.clone() {
         rows.push(MenuRow::Item(MenuItemSpec {
             id: "ctx-refresh-single",
@@ -86,6 +89,7 @@ fn build_menu_rows(snap: &ContextMenuSnapshot) -> Vec<MenuRow> {
             label: format!("刷新「{alias}」").into(),
             checked: false,
             badge: None,
+            accent_badge: false,
             danger: false,
             action: TrayAction::RefreshSingleAccount(account_id),
         }));
@@ -96,6 +100,7 @@ fn build_menu_rows(snap: &ContextMenuSnapshot) -> Vec<MenuRow> {
         label: "全部刷新".into(),
         checked: false,
         badge: None,
+        accent_badge: false,
         danger: false,
         action: TrayAction::ForceRefresh,
     }));
@@ -106,6 +111,7 @@ fn build_menu_rows(snap: &ContextMenuSnapshot) -> Vec<MenuRow> {
         label: "主面板".into(),
         checked: snap.is_main_panel_visible,
         badge: None,
+        accent_badge: false,
         danger: false,
         action: TrayAction::ShowMainPanel,
     }));
@@ -115,6 +121,7 @@ fn build_menu_rows(snap: &ContextMenuSnapshot) -> Vec<MenuRow> {
         label: "贴边微签".into(),
         checked: snap.is_edge_dock_mode,
         badge: None,
+        accent_badge: false,
         danger: false,
         action: TrayAction::ToggleEdgeDock,
     }));
@@ -125,6 +132,7 @@ fn build_menu_rows(snap: &ContextMenuSnapshot) -> Vec<MenuRow> {
             label: "自动隐藏".into(),
             checked: snap.edge_auto_hide,
             badge: None,
+            accent_badge: false,
             danger: false,
             action: TrayAction::ToggleEdgeAutoHide,
         }));
@@ -134,7 +142,8 @@ fn build_menu_rows(snap: &ContextMenuSnapshot) -> Vec<MenuRow> {
         icon: IconName::Palette,
         label: "模型池".into(),
         checked: false,
-        badge: Some(snap.agy_pool_view.label()),
+        badge: Some(snap.agy_pool_view.label().into()),
+        accent_badge: false,
         danger: false,
         action: TrayAction::ToggleAgyPoolView,
     }));
@@ -144,6 +153,7 @@ fn build_menu_rows(snap: &ContextMenuSnapshot) -> Vec<MenuRow> {
         label: "配额视图".into(),
         checked: false,
         badge: view_badge,
+        accent_badge: false,
         danger: false,
         action: TrayAction::ToggleViewMode,
     }));
@@ -154,15 +164,21 @@ fn build_menu_rows(snap: &ContextMenuSnapshot) -> Vec<MenuRow> {
         label: "设置".into(),
         checked: false,
         badge: None,
+        accent_badge: false,
         danger: false,
         action: TrayAction::OpenSettings,
     }));
+    let (about_badge, has_update) = match snap.available_update_version.as_deref() {
+        Some(ver) => (Some(format!("新 v{ver}").into()), true),
+        None => (Some(concat!("v", env!("CARGO_PKG_VERSION")).into()), false),
+    };
     rows.push(MenuRow::Item(MenuItemSpec {
         id: "ctx-about",
         icon: IconName::Info,
         label: "关于".into(),
         checked: false,
-        badge: Some(concat!("v", env!("CARGO_PKG_VERSION"))),
+        badge: about_badge,
+        accent_badge: has_update,
         danger: false,
         action: TrayAction::OpenAbout,
     }));
@@ -172,6 +188,7 @@ fn build_menu_rows(snap: &ContextMenuSnapshot) -> Vec<MenuRow> {
         label: "隐藏至托盘".into(),
         checked: false,
         badge: None,
+        accent_badge: false,
         danger: false,
         action: TrayAction::HideToTray,
     }));
@@ -181,6 +198,7 @@ fn build_menu_rows(snap: &ContextMenuSnapshot) -> Vec<MenuRow> {
         label: "退出".into(),
         checked: false,
         badge: None,
+        accent_badge: false,
         danger: true,
         action: TrayAction::QuitApp,
     }));
@@ -340,18 +358,31 @@ impl ContextMenuView {
                 )
             })
             .when_some(item.badge, |row, text| {
+                let (bg, border, fg) = if item.accent_badge {
+                    (
+                        theme::accent_blue().opacity(0.18),
+                        theme::accent_blue().opacity(0.45),
+                        theme::accent_blue_text(),
+                    )
+                } else {
+                    (
+                        theme::subtle_control_bg(),
+                        theme::border_stroke(),
+                        theme::text_secondary(),
+                    )
+                };
                 row.child(
                     div()
                         .flex_shrink_0()
                         .px(px(6.0))
                         .py(px(1.5))
                         .rounded(px(theme::CONTROL_RADIUS_PX))
-                        .bg(theme::subtle_control_bg())
+                        .bg(bg)
                         .border_1()
-                        .border_color(theme::border_stroke())
+                        .border_color(border)
                         .text_size(px(10.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_secondary())
+                        .text_color(fg)
                         .child(text),
                 )
             })

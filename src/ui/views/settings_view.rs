@@ -11,6 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{Icon, IconName, Sizable};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::data::model::{MotionMode, ProviderKind};
@@ -18,9 +19,10 @@ use crate::ui::store::{AppStore, PanelMode};
 use crate::ui::theme;
 use crate::ui::widgets::provider_logo::render_app_brand_icon;
 
+use super::settings_about::render_about_section;
 use super::settings_accounts::render_accounts_section;
 use super::settings_appearance::render_appearance_section;
-use super::settings_panels::{render_about_section, render_network_section};
+use super::settings_panels::render_network_section;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -60,7 +62,8 @@ pub struct SettingsView {
     pub(super) sub_mins_input: Entity<InputState>,
     pub(super) cn_mins_input: Entity<InputState>,
     pub(super) global_mins_input: Entity<InputState>,
-    // 关于页缓存的本机目录路径（初始化时解析一次，render 期间零系统调用）
+    // 更新自定义代理地址输入框与关于页缓存目录（初始化时解析一次，render 期间零系统调用）
+    pub(super) update_proxy_url_input: Entity<InputState>,
     pub(super) config_dir: PathBuf,
     pub(super) exe_dir: Option<PathBuf>,
 }
@@ -69,7 +72,7 @@ impl SettingsView {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // 仅通知重绘配额摘要，绝不重新调用 load_account_inputs 打断正在编辑的输入框焦点与光标
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        let (sub_secs, cn_secs, global_secs, initial_opacity) = {
+        let (sub_secs, cn_secs, global_secs, initial_opacity, initial_update_proxy) = {
             let s = store.read(cx);
             let defaults = &s.config.defaults;
             (
@@ -77,6 +80,7 @@ impl SettingsView {
                 defaults.cn_api_plan.refresh_interval_secs,
                 defaults.global_api_plan.refresh_interval_secs,
                 s.config.appearance.backdrop_opacity_pct,
+                s.config.update.custom_proxy_url.clone().unwrap_or_default(),
             )
         };
 
@@ -125,6 +129,23 @@ impl SettingsView {
         let sub_mins_input = mins(sub_secs, window, cx);
         let cn_mins_input = mins(cn_secs, window, cx);
         let global_mins_input = mins(global_secs, window, cx);
+        let update_proxy_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("http://127.0.0.1:7890")
+                .default_value(initial_update_proxy)
+        });
+        cx.subscribe(
+            &update_proxy_url_input,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(
+                    event,
+                    InputEvent::Change | InputEvent::PressEnter { .. } | InputEvent::Blur
+                ) {
+                    this.flush_update_proxy_input(cx);
+                }
+            },
+        )
+        .detach();
 
         for display_input in [
             &alias_input,
@@ -219,6 +240,7 @@ impl SettingsView {
             sub_mins_input,
             cn_mins_input,
             global_mins_input,
+            update_proxy_url_input,
             config_dir,
             exe_dir,
         }
@@ -542,9 +564,26 @@ impl SettingsView {
         }
     }
 
+    pub(super) fn flush_update_proxy_input(&mut self, cx: &mut Context<Self>) {
+        let raw = self
+            .update_proxy_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let next = (!raw.is_empty()).then_some(raw);
+        let changed = self.store.read(cx).config.update.custom_proxy_url != next;
+        if changed {
+            self.store.update(cx, |s, cx| {
+                s.mutate_update_config(cx, |upd| upd.custom_proxy_url = next);
+            });
+        }
+    }
+
     pub(crate) fn flush_pending_text_inputs(&mut self, cx: &mut Context<Self>) {
         self.flush_selected_account_inputs(false, cx);
         self.apply_network_interval_inputs(true, false, cx);
+        self.flush_update_proxy_input(cx);
     }
 
     pub(crate) fn select_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
@@ -559,7 +598,7 @@ impl SettingsView {
     }
 
     fn render_nav_rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (material, opacity_pct, motion_mode, return_target) = {
+        let (material, opacity_pct, motion_mode, return_target, has_available_update) = {
             let s = self.store.read(cx);
             let app = &s.config.appearance;
             (
@@ -567,6 +606,7 @@ impl SettingsView {
                 app.backdrop_opacity_pct,
                 app.motion_mode,
                 s.settings_return_target,
+                s.available_update_version().is_some(),
             )
         };
         let active_idx = match self.section {
@@ -687,6 +727,7 @@ impl SettingsView {
                                         .child(Icon::new(icon).xsmall().text_color(icon_color))
                                         .child(
                                             div()
+                                                .flex_1()
                                                 .text_size(px(12.5))
                                                 .font_weight(if selected {
                                                     FontWeight::MEDIUM
@@ -695,6 +736,19 @@ impl SettingsView {
                                                 })
                                                 .text_color(label_color)
                                                 .child(title),
+                                        )
+                                        .when(
+                                            section == SettingsSection::About
+                                                && has_available_update,
+                                            |row| {
+                                                row.child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(theme::accent_blue()),
+                                                )
+                                            },
                                         )
                                 },
                             )),
