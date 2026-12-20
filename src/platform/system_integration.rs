@@ -697,12 +697,57 @@ use std::collections::HashSet;
 use crate::data::model::{AccountQuota, QuotaWindow};
 use crate::ui::format::format_account_heading;
 
-/// 比对前后两次配额快照，触发低额度预警（<=15%）与满血重置提醒（E2）
+/// 满血重置校验的本地时钟漂移容差（秒）
+const RESET_CLOCK_SKEW_SECS: i64 = 60;
+/// 未到旧周期重置点时，仅当新 reset_at 明确跨越至少 30 分钟进入下一周期才视为真实提前重置
+const RESET_NEW_CYCLE_MIN_ADVANCE_SECS: i64 = 1_800;
+
+/// 格式化通知文案中的剩余百分比，与界面 `format_compact_pct` 保持一致（`0 < rem < 1` 显示 `<1%`）
+fn format_toast_remaining_pct(rem: f32) -> String {
+    if rem > 0.0 && rem < 1.0 {
+        "<1%".to_string()
+    } else {
+        format!("{rem:.0}%")
+    }
+}
+
+/// 校验从低余量（<=30%）跃升至高余量（>=90%）是否为真实的周期重置，防止未到期同周期的脏数据/缺失字段/禁用桶误报「额度已满血重置」
+pub(crate) fn is_confirmed_quota_reset(
+    prev_win: &QuotaWindow,
+    next_win: &QuotaWindow,
+    now_secs: i64,
+) -> bool {
+    let Some(prev_reset) = prev_win.reset_at else {
+        return true;
+    };
+    if now_secs >= prev_reset - RESET_CLOCK_SKEW_SECS {
+        return true;
+    }
+    next_win
+        .reset_at
+        .is_some_and(|next_reset| next_reset > prev_reset + RESET_NEW_CYCLE_MIN_ADVANCE_SECS)
+}
+
+/// 比对前后两次配额快照，触发低额度预警与满血重置提醒（E2）
 pub fn dispatch_quota_toasts(
     prev_list: &[AccountQuota],
     next_list: &[AccountQuota],
     notified_keys: &mut HashSet<String>,
 ) {
+    let now_secs = chrono::Utc::now().timestamp();
+    for (title, body) in collect_quota_toasts_at(prev_list, next_list, notified_keys, now_secs) {
+        send_windows_toast(title, body);
+    }
+}
+
+/// 纯函数收集待推送配额通知（支持确定性时间戳单测，无桌面弹窗副作用）
+pub(crate) fn collect_quota_toasts_at(
+    prev_list: &[AccountQuota],
+    next_list: &[AccountQuota],
+    notified_keys: &mut HashSet<String>,
+    now_secs: i64,
+) -> Vec<(String, String)> {
+    let mut toasts = Vec::new();
     // 防止长期常驻运行后已过期周期去重键无限累积（不盲目保留历史 None 键）
     if notified_keys.len() > 256 {
         let active_resets: HashSet<String> = next_list
@@ -720,6 +765,13 @@ pub fn dispatch_quota_toasts(
         else {
             continue;
         };
+        // 严禁基于时间倒退的旧缓存快照触发任何阈值预警或满血重置提醒
+        if prev_quota.synced_at > 0
+            && next_quota.synced_at > 0
+            && next_quota.synced_at < prev_quota.synced_at
+        {
+            continue;
+        }
         let heading = format_account_heading(next_quota);
         for next_pool in &next_quota.pools {
             let Some(prev_pool) = prev_quota
@@ -736,26 +788,32 @@ pub fn dispatch_quota_toasts(
                 if let (Some(prev_win), Some(next_win)) = (prev_opt, next_opt) {
                     check_window_toast(
                         notified_keys,
+                        &mut toasts,
                         &next_quota.account_id,
                         &heading,
                         next_pool.pool_name.as_deref(),
                         prev_win,
                         next_win,
+                        now_secs,
                     );
                 }
             }
         }
     }
+    toasts
 }
 
 /// 四阶额度桌面通知：与 5 级健康色阶对齐（25% 注意 / 10% 告急 / 0% 耗尽 / 满血重置恢复）
+#[allow(clippy::too_many_arguments)]
 fn check_window_toast(
     notified_keys: &mut HashSet<String>,
+    toasts: &mut Vec<(String, String)>,
     account_id: &str,
     heading: &str,
     pool_name: Option<&str>,
     prev_win: &QuotaWindow,
     next_win: &QuotaWindow,
+    now_secs: i64,
 ) {
     let scope = match pool_name {
         Some(pool) => format!("{pool} {}", next_win.label),
@@ -763,6 +821,7 @@ fn check_window_toast(
     };
     let prev_rem = prev_win.remaining_pct();
     let next_rem = next_win.remaining_pct();
+    let next_rem_label = format_toast_remaining_pct(next_rem);
 
     // 当窗口重新进入消耗态（<80%）时释放旧周期满血重置去重键，确保下一周期 reset_at==None 也能正常通知
     if next_rem < 80.0 {
@@ -773,35 +832,38 @@ fn check_window_toast(
     if prev_rem > 0.1 && next_rem <= 0.1 {
         let key = format!("exhausted:{account_id}:{scope}:{:?}", next_win.reset_at);
         if notified_keys.insert(key) {
-            send_windows_toast(
+            toasts.push((
                 format!("{heading} 额度已耗尽"),
                 format!("{scope} 剩余 0%，请切换其他订阅继续使用"),
-            );
+            ));
         }
     } else if prev_rem > 10.0 && next_rem <= 10.0 {
         let key = format!("critical:{account_id}:{scope}:{:?}", next_win.reset_at);
         if notified_keys.insert(key) {
-            send_windows_toast(
+            toasts.push((
                 format!("{heading} 额度告急"),
-                format!("{scope} 仅剩 {next_rem:.0}%，即将耗尽"),
-            );
+                format!("{scope} 仅剩 {next_rem_label}，即将耗尽"),
+            ));
         }
     } else if prev_rem > 25.0 && next_rem <= 25.0 {
         let key = format!("warn25:{account_id}:{scope}:{:?}", next_win.reset_at);
         if notified_keys.insert(key) {
-            send_windows_toast(
+            toasts.push((
                 format!("{heading} 额度注意"),
-                format!("{scope} 剩余 {next_rem:.0}%，请注意控制消耗节奏"),
-            );
+                format!("{scope} 剩余 {next_rem_label}，请注意控制消耗节奏"),
+            ));
         }
-    } else if prev_rem <= 30.0 && next_rem >= 90.0 {
+    } else if prev_rem <= 30.0
+        && next_rem >= 90.0
+        && is_confirmed_quota_reset(prev_win, next_win, now_secs)
+    {
         let cycle_marker = prev_win.reset_at.or(next_win.reset_at);
         let key = format!("reset:{account_id}:{scope}:{cycle_marker:?}");
         if notified_keys.insert(key) {
-            send_windows_toast(
+            toasts.push((
                 format!("{heading} 额度已满血重置"),
-                format!("{scope} 当前已恢复至 {next_rem:.0}%"),
-            );
+                format!("{scope} 当前已恢复至 {next_rem_label}"),
+            ));
         }
     }
 }

@@ -73,6 +73,7 @@ struct KettuLimitItem {
     used_percent: Option<f32>,
     resets_at: Option<i64>,
     observed_at: Option<i64>,
+    state: Option<String>,
 }
 
 #[derive(Debug)]
@@ -370,9 +371,22 @@ fn group_limits_into_pools(limits: &[KettuLimitItem]) -> Vec<QuotaPool> {
                 .to_string()
         };
 
+        let is_reached = item
+            .state
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("reached"));
+        let Some(raw_used_pct) = (match item.used_percent {
+            Some(pct) if is_reached && (!pct.is_finite() || pct <= 0.0) => Some(100.0),
+            Some(pct) if pct.is_finite() => Some(pct),
+            None if is_reached => Some(100.0),
+            _ => None,
+        }) else {
+            continue;
+        };
+
         let quota_window = QuotaWindow {
             label: window_label,
-            used_pct: item.used_percent.unwrap_or(0.0).clamp(0.0, 100.0),
+            used_pct: raw_used_pct.clamp(0.0, 100.0),
             used_count: None,
             total_count: None,
             unit: None,
@@ -415,4 +429,10 @@ fn group_limits_into_pools(limits: &[KettuLimitItem]) -> Vec<QuotaPool> {
         .into_iter()
         .filter_map(|name| pools_map.remove(&name))
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn parse_kettu_limits_json_for_test(raw_json: &str) -> Vec<QuotaPool> {
+    let items: Vec<KettuLimitItem> = serde_json::from_str(raw_json).expect("valid kettu limits");
+    group_limits_into_pools(&items)
 }

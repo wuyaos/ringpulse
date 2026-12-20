@@ -468,39 +468,39 @@ async fn fetch_account_quota_with_snapshot(
         })
     };
 
+    let hydrate_direct_identity = |mut quota: AccountQuota| -> AccountQuota {
+        if (quota.masked_email.is_none() || quota.raw_email.is_none() || quota.tier_badge.is_none())
+            && let Some(kettu_meta) = read_l1(u64::MAX / 2)
+        {
+            merge_kettu_identity_fields(&mut quota, &kettu_meta);
+        }
+        quota
+    };
+
     if !force_direct {
-        // 1. 优先读取未过期的 L1 Kettu 与 L2 本地 CLI 缓存，两者皆命中时择更新鲜的一份（零网络请求）
+        // 1. 同时读取未过期的 L1 Kettu、L2 本地 CLI 与内存直连缓存，按 synced_at 择更新鲜的一份
+        //    （防止刚完成的手动/L3 直连快照被长 TTL 内的旧 L1/L2 缓存倒退覆盖，进而误触满血重置通知）
         let l1_ttl = resolve_l1_kettu_ttl_secs(account, policy);
         let fresh_l1 = read_l1(l1_ttl);
         let fresh_l2 =
             read_l2_local_agent_cache(account, accent_hex.clone(), policy.cache_ttl_secs.max(15));
-        if let Some(local_fresh) = pick_fresher_cache(fresh_l1, fresh_l2) {
-            return local_fresh;
+        let local_fresh = pick_fresher_cache(fresh_l1, fresh_l2);
+        let fresh_direct = read_direct_cache(account, accent_hex.clone(), policy, now_secs, true)
+            .map(hydrate_direct_identity);
+        if let Some(freshest) = pick_fresher_cache(local_fresh, fresh_direct) {
+            return freshest;
         }
 
-        // 2. 本地缓存未命中或已过期时，优先复用分类策略刷新间隔内的内存直连快照（避免每 60s 重复直连 API）
-        if let Some(mut cached_direct) =
-            read_direct_cache(account, accent_hex.clone(), policy, now_secs, true)
-        {
-            if (cached_direct.masked_email.is_none()
-                || cached_direct.raw_email.is_none()
-                || cached_direct.tier_badge.is_none())
-                && let Some(kettu_meta) = read_l1(u64::MAX / 2)
-            {
-                merge_kettu_identity_fields(&mut cached_direct, &kettu_meta);
-            }
-            return cached_direct;
-        }
-
-        // 3. 若上次后台直连刚失败处于冷却期，直接返回旧快照或上次错误提示，绝不穿透轰炸故障接口
+        // 2. 若上次后台直连刚失败处于冷却期，在旧本地缓存与旧直连缓存中择更新鲜者返回，绝不倒退覆盖或轰炸故障接口
         if let Some(last_err) = read_direct_failure_cooldown(account, policy, now_secs) {
             let stale_local = pick_fresher_cache(
                 read_l1(u64::MAX / 2),
                 read_l2_local_agent_cache(account, accent_hex.clone(), u64::MAX / 2),
             );
-            if let Some(stale) = stale_local
-                .or_else(|| read_direct_cache(account, accent_hex.clone(), policy, now_secs, false))
-            {
+            let stale_direct =
+                read_direct_cache(account, accent_hex.clone(), policy, now_secs, false)
+                    .map(hydrate_direct_identity);
+            if let Some(stale) = pick_fresher_cache(stale_local, stale_direct) {
                 return stale;
             }
             return AccountQuota::empty(account, accent_hex, last_err);
@@ -508,14 +508,8 @@ async fn fetch_account_quota_with_snapshot(
     }
 
     match fetch_l3_direct(account, accent_hex.clone(), policy).await {
-        Ok(mut quota) => {
-            if (quota.masked_email.is_none()
-                || quota.raw_email.is_none()
-                || quota.tier_badge.is_none())
-                && let Some(kettu_meta) = read_l1(u64::MAX / 2)
-            {
-                merge_kettu_identity_fields(&mut quota, &kettu_meta);
-            }
+        Ok(quota) => {
+            let quota = hydrate_direct_identity(quota);
             let finished_secs = Utc::now().timestamp();
             store_direct_cache_success(account, policy, &quota, finished_secs);
             quota
@@ -542,9 +536,10 @@ async fn fetch_account_quota_with_snapshot(
                 read_l1(u64::MAX / 2),
                 read_l2_local_agent_cache(account, accent_hex.clone(), u64::MAX / 2),
             );
-            if let Some(mut stale) = stale_local.or_else(|| {
+            let stale_direct =
                 read_direct_cache(account, accent_hex.clone(), policy, finished_secs, false)
-            }) {
+                    .map(hydrate_direct_identity);
+            if let Some(mut stale) = pick_fresher_cache(stale_local, stale_direct) {
                 stale.error = Some(format!("接口刷新失败，展示上次缓存: {err}"));
                 return stale;
             }
@@ -1050,7 +1045,11 @@ pub(crate) fn parse_agy_usage_json(json: &Value) -> Option<Vec<QuotaPool>> {
         };
 
         for bucket in buckets {
-            let Some(rem_frac) = bucket.get("remaining_fraction").and_then(Value::as_f64) else {
+            let Some(rem_frac) = bucket
+                .get("remaining_fraction")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+            else {
                 continue;
             };
             let used_pct = ((1.0 - rem_frac.clamp(0.0, 1.0)) * 100.0) as f32;

@@ -1462,3 +1462,167 @@ fn ux_motion_invariants_retract_accelerate_gap_continuity_and_stable_keys() {
     );
     assert_eq!(recomputed.as_deref(), Some("Ultra 5x"));
 }
+
+#[test]
+fn quota_reset_toast_guards_against_unexpired_cycle_missing_percent_and_stale_regression() {
+    use crate::data::cache::parse_kettu_limits_json_for_test;
+    use crate::platform::system_integration::{collect_quota_toasts_at, is_confirmed_quota_reset};
+
+    // 1. Kettu agents.json 缺失 usedPercent 时：state="reached" 按 100% 耗尽处理，非 reached 跳过，绝不伪造 100% 满血
+    let kettu_limits = r#"[
+        {
+            "window": "seven_day_gemini_models",
+            "label": "Weekly · Gemini Models",
+            "usedPercent": null,
+            "resetsAt": 1798117971000,
+            "state": "reached",
+            "observedAt": 1797774317519
+        },
+        {
+            "window": "five_hour_gemini_models",
+            "label": "5-hour · Gemini Models",
+            "resetsAt": 1797791869000,
+            "state": "ok",
+            "observedAt": 1797774317519
+        }
+    ]"#;
+    let pools = parse_kettu_limits_json_for_test(kettu_limits);
+    assert_eq!(pools.len(), 1);
+    let long_win = pools[0].long_window.as_ref().expect("reached 7d kept");
+    assert_eq!(long_win.used_pct, 100.0);
+    assert_eq!(long_win.remaining_pct(), 0.0);
+    assert!(
+        pools[0].short_window.is_none(),
+        "missing usedPercent on non-reached window must be skipped instead of faking 100% remaining"
+    );
+
+    // 2. 复现 eloy-pinette 误报场景：Gemini 7d 实际 <1% 且 reset_at 仍在 4 天后
+    let now_secs = 1_797_774_472;
+    let future_reset = 1_798_117_971; // +3d 23h
+    let mut prev = sample_quota(vec![QuotaPool {
+        pool_name: Some("Gemini".into()),
+        short_window: Some(make_window("5h", 5.94, Some(now_secs + 17_400))),
+        long_window: Some(make_window("7d", 99.55, Some(future_reset))),
+    }]);
+    prev.account_id = "kettu-antigravity-eloy-pinette".into();
+    prev.badge_tag = Some("eloy-pinette".into());
+    prev.synced_at = now_secs;
+
+    // 2a. 同未到期周期突变为 100%（例如上游抖动或旧快照），严禁误发“额度已满血重置”
+    let mut glitch_same_reset = prev.clone();
+    glitch_same_reset.pools[0].long_window = Some(make_window("7d", 0.0, Some(future_reset)));
+    glitch_same_reset.synced_at = now_secs + 30;
+    assert!(!is_confirmed_quota_reset(
+        prev.pools[0].long_window.as_ref().unwrap(),
+        glitch_same_reset.pools[0].long_window.as_ref().unwrap(),
+        now_secs + 30,
+    ));
+    let mut keys = HashSet::new();
+    let toasts = collect_quota_toasts_at(
+        std::slice::from_ref(&prev),
+        std::slice::from_ref(&glitch_same_reset),
+        &mut keys,
+        now_secs + 30,
+    );
+    assert!(
+        toasts.is_empty(),
+        "same unexpired cycle must not fire reset toast"
+    );
+    assert!(
+        keys.is_empty(),
+        "false reset must not pollute notified_keys"
+    );
+
+    // 2b. reset_at 丢失变为 None 但旧 reset_at 仍在 4 天后（例如 disabled 桶或空响应），严禁误报
+    let mut glitch_none_reset = prev.clone();
+    glitch_none_reset.pools[0].long_window = Some(make_window("7d", 0.0, None));
+    glitch_none_reset.synced_at = now_secs + 30;
+    let toasts = collect_quota_toasts_at(
+        std::slice::from_ref(&prev),
+        std::slice::from_ref(&glitch_none_reset),
+        &mut keys,
+        now_secs + 30,
+    );
+    assert!(
+        toasts.is_empty(),
+        "missing reset_at before scheduled reset must not fire reset toast"
+    );
+
+    // 2c. 倒退时间戳快照（next.synced_at < prev.synced_at，如旧 L1 覆盖较新 L3）严禁触发任何通知
+    let mut stale_older = prev.clone();
+    stale_older.pools[0].long_window = Some(make_window("7d", 0.0, Some(future_reset + 86_400)));
+    stale_older.synced_at = now_secs - 600;
+    let toasts = collect_quota_toasts_at(
+        std::slice::from_ref(&prev),
+        std::slice::from_ref(&stale_older),
+        &mut keys,
+        now_secs + 30,
+    );
+    assert!(
+        toasts.is_empty(),
+        "backwards synced_at snapshot must not fire toast"
+    );
+
+    // 3. 真正到达 reset_at 后恢复至 100%：正常推送“额度已满血重置”
+    let mut genuine_reset = prev.clone();
+    genuine_reset.pools[0].long_window = Some(make_window("7d", 0.0, None));
+    genuine_reset.synced_at = future_reset + 5;
+    let toasts = collect_quota_toasts_at(
+        std::slice::from_ref(&prev),
+        std::slice::from_ref(&genuine_reset),
+        &mut keys,
+        future_reset + 5,
+    );
+    assert_eq!(toasts.len(), 1);
+    assert!(toasts[0].0.contains("额度已满血重置"));
+    assert!(toasts[0].1.contains("Gemini 7d 当前已恢复至 100%"));
+
+    // 4. <1% 告急通知文案与界面对齐，显示 <1% 而非 0%
+    let mut warn_prev = prev.clone();
+    warn_prev.pools[0].long_window = Some(make_window("7d", 85.0, Some(future_reset)));
+    let mut warn_next = prev.clone();
+    warn_next.pools[0].long_window = Some(make_window("7d", 99.55, Some(future_reset)));
+    warn_next.synced_at = now_secs + 10;
+    let mut warn_keys = HashSet::new();
+    let warn_toasts = collect_quota_toasts_at(
+        std::slice::from_ref(&warn_prev),
+        std::slice::from_ref(&warn_next),
+        &mut warn_keys,
+        now_secs + 10,
+    );
+    assert_eq!(warn_toasts.len(), 1);
+    assert!(warn_toasts[0].1.contains("<1%"));
+}
+
+#[test]
+fn fresher_direct_cache_wins_over_older_l1_within_ttl() {
+    let mut l1_older = sample_quota(vec![QuotaPool {
+        pool_name: Some("Gemini".into()),
+        short_window: Some(make_window("5h", 0.0, None)),
+        long_window: Some(make_window("7d", 0.0, Some(1_798_117_971))),
+    }]);
+    l1_older.source = DataSourceTier::KettuCache;
+    l1_older.synced_at = 1_797_774_000;
+
+    let mut direct_newer = sample_quota(vec![QuotaPool {
+        pool_name: Some("Gemini".into()),
+        short_window: Some(make_window("5h", 5.94, Some(1_797_791_869))),
+        long_window: Some(make_window("7d", 99.55, Some(1_798_117_971))),
+    }]);
+    direct_newer.source = DataSourceTier::DirectApi;
+    direct_newer.synced_at = 1_797_774_400;
+
+    // 即使 L1 仍在 20min TTL 内，只要内存直连快照更新鲜，绝不倒退回旧 L1 的 100%
+    let picked =
+        crate::data::fetch::pick_fresher_cache(Some(l1_older), Some(direct_newer)).expect("picked");
+    assert_eq!(picked.source, DataSourceTier::DirectApi);
+    assert!(
+        picked.pools[0]
+            .long_window
+            .as_ref()
+            .unwrap()
+            .remaining_pct()
+            < 1.0,
+        "must preserve newer <1% direct snapshot instead of regressing to stale L1 100%"
+    );
+}
