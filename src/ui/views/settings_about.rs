@@ -433,28 +433,47 @@ fn build_update_status_row(
             this.show_toast("✓ 已在浏览器中打开发布页", cx);
         }));
 
+    let check_action_row = |id: &'static str,
+                            label: Option<&'static str>,
+                            tooltip: Option<&'static str>,
+                            releases_btn: Button,
+                            cx: &mut Context<SettingsView>|
+     -> AnyElement {
+        let mut btn = Button::new(id)
+            .ghost()
+            .xsmall()
+            .icon(IconName::RefreshCw)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.flush_update_proxy_input(cx);
+                this.store
+                    .update(cx, |s, cx| s.trigger_update_check(true, cx));
+            }));
+        if let Some(text) = label {
+            btn = btn.label(text);
+        }
+        if let Some(tip) = tooltip {
+            btn = btn.tooltip(tip);
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(btn)
+            .child(releases_btn)
+            .into_any_element()
+    };
+
     match status {
         UpdateStatus::Idle => (
             "点击检测 GitHub 最新正式版，支持代理加速下载".to_string(),
             theme::text_muted(),
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    Button::new("about-check-update")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::RefreshCw)
-                        .label("检查更新")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.flush_update_proxy_input(cx);
-                            this.store
-                                .update(cx, |s, cx| s.trigger_update_check(true, cx));
-                        })),
-                )
-                .child(releases_btn)
-                .into_any_element(),
+            check_action_row(
+                "about-check-update",
+                Some("检查更新"),
+                None,
+                releases_btn,
+                cx,
+            ),
         ),
         UpdateStatus::Checking => (
             "正在连接 GitHub Releases 检测最新版本...".to_string(),
@@ -490,24 +509,13 @@ fn build_update_status_row(
                     format_local_clock(*checked_at)
                 ),
                 theme::status_healthy_text(),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        Button::new("about-recheck-update")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .label("重新检测")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.flush_update_proxy_input(cx);
-                                this.store
-                                    .update(cx, |s, cx| s.trigger_update_check(true, cx));
-                            })),
-                    )
-                    .child(releases_btn)
-                    .into_any_element(),
+                check_action_row(
+                    "about-recheck-update",
+                    Some("重新检测"),
+                    None,
+                    releases_btn,
+                    cx,
+                ),
             )
         }
         UpdateStatus::Available { release, via_proxy } => {
@@ -524,24 +532,13 @@ fn build_update_status_row(
             (
                 format!("发现新版本 v{}（{route}）{skipped_tag}", release.version),
                 theme::accent_blue_text(),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        Button::new("about-recheck-available")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .tooltip("重新检测")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.flush_update_proxy_input(cx);
-                                this.store
-                                    .update(cx, |s, cx| s.trigger_update_check(true, cx));
-                            })),
-                    )
-                    .child(releases_btn)
-                    .into_any_element(),
+                check_action_row(
+                    "about-recheck-available",
+                    None,
+                    Some("重新检测"),
+                    releases_btn,
+                    cx,
+                ),
             )
         }
         UpdateStatus::Downloading {
@@ -584,24 +581,7 @@ fn build_update_status_row(
         UpdateStatus::Error { message } => (
             message.clone(),
             theme::status_exhausted_text(),
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    Button::new("about-retry-update")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::RefreshCw)
-                        .label("重试")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.flush_update_proxy_input(cx);
-                            this.store
-                                .update(cx, |s, cx| s.trigger_update_check(true, cx));
-                        })),
-                )
-                .child(releases_btn)
-                .into_any_element(),
+            check_action_row("about-retry-update", Some("重试"), None, releases_btn, cx),
         ),
     }
 }

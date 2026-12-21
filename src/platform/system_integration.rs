@@ -90,65 +90,87 @@ mod native {
         true
     }
 
-    /// 读取当前 HKCU\...\Run\ringpulse 注册表自启命令行（未注册返回 None）
-    pub fn read_launch_at_login_command() -> Option<String> {
-        let subkey = to_wide_null(RUN_SUBKEY);
-        let value_name = to_wide_null(APP_VALUE_NAME);
-        let mut hkey = HKEY::default();
-        let open_res = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey.as_ptr()),
-                0,
-                KEY_READ,
-                &mut hkey,
-            )
-        };
-        if open_res != ERROR_SUCCESS {
-            return None;
+    struct RegKey(HKEY);
+
+    impl RegKey {
+        fn open_read(root: HKEY, subkey: &str) -> Option<Self> {
+            let wide = to_wide_null(subkey);
+            let mut hkey = HKEY::default();
+            let res = unsafe { RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey) };
+            (res == ERROR_SUCCESS).then_some(Self(hkey))
         }
-        let mut reg_type = REG_VALUE_TYPE::default();
-        let mut byte_len: u32 = 0;
-        let query_len = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(value_name.as_ptr()),
-                None,
-                Some(&mut reg_type),
-                None,
-                Some(&mut byte_len),
-            )
-        };
-        if query_len != ERROR_SUCCESS || byte_len < 2 {
-            unsafe {
-                let _ = RegCloseKey(hkey);
+
+        fn read_string(&self, value_name: &str) -> Option<String> {
+            let wide_name = to_wide_null(value_name);
+            let mut reg_type = REG_VALUE_TYPE::default();
+            let mut byte_len: u32 = 0;
+            let qlen = unsafe {
+                RegQueryValueExW(
+                    self.0,
+                    PCWSTR(wide_name.as_ptr()),
+                    None,
+                    Some(&mut reg_type),
+                    None,
+                    Some(&mut byte_len),
+                )
+            };
+            if qlen != ERROR_SUCCESS || !matches!(reg_type, REG_SZ | REG_EXPAND_SZ) || byte_len < 2
+            {
+                return None;
             }
-            return None;
+            let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+            let qval = unsafe {
+                RegQueryValueExW(
+                    self.0,
+                    PCWSTR(wide_name.as_ptr()),
+                    None,
+                    Some(&mut reg_type),
+                    Some(buf.as_mut_ptr().cast::<u8>()),
+                    Some(&mut byte_len),
+                )
+            };
+            if qval != ERROR_SUCCESS || !matches!(reg_type, REG_SZ | REG_EXPAND_SZ) {
+                return None;
+            }
+            let u16_len = (byte_len as usize / 2).min(buf.len());
+            let trimmed = &buf[..u16_len];
+            let end = trimmed
+                .iter()
+                .position(|&ch| ch == 0)
+                .unwrap_or(trimmed.len());
+            Some(String::from_utf16_lossy(&trimmed[..end]))
         }
-        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
-        let query_val = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(value_name.as_ptr()),
-                None,
-                Some(&mut reg_type),
-                Some(buf.as_mut_ptr().cast::<u8>()),
-                Some(&mut byte_len),
-            )
-        };
-        unsafe {
-            let _ = RegCloseKey(hkey);
+
+        fn read_dword(&self, value_name: &str) -> Option<u32> {
+            let wide_name = to_wide_null(value_name);
+            let mut reg_type = REG_VALUE_TYPE::default();
+            let mut val: u32 = 0;
+            let mut dword_len = std::mem::size_of::<u32>() as u32;
+            let res = unsafe {
+                RegQueryValueExW(
+                    self.0,
+                    PCWSTR(wide_name.as_ptr()),
+                    None,
+                    Some(&mut reg_type),
+                    Some((&mut val as *mut u32).cast::<u8>()),
+                    Some(&mut dword_len),
+                )
+            };
+            (res == ERROR_SUCCESS && reg_type == REG_DWORD).then_some(val)
         }
-        if query_val != ERROR_SUCCESS {
-            return None;
+    }
+
+    impl Drop for RegKey {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
         }
-        let u16_len = (byte_len as usize / 2).min(buf.len());
-        let trimmed = &buf[..u16_len];
-        let end = trimmed
-            .iter()
-            .position(|&ch| ch == 0)
-            .unwrap_or(trimmed.len());
-        Some(String::from_utf16_lossy(&trimmed[..end]))
+    }
+
+    /// 读取当前 HKCU\...\Run\ringpulse 注册表自启命令行（未注册返回 None）
+    fn read_launch_at_login_command() -> Option<String> {
+        RegKey::open_read(HKEY_CURRENT_USER, RUN_SUBKEY)?.read_string(APP_VALUE_NAME)
     }
 
     fn clear_startup_approved_override() {
@@ -333,142 +355,22 @@ mod native {
 
     /// 读取 Windows 系统代理（Clash / v2rayN 等工具开启「系统代理」时写入的 Internet Settings）
     pub fn read_windows_system_proxy() -> Option<String> {
-        let subkey = to_wide_null(INTERNET_SETTINGS_SUBKEY);
-        let mut hkey = HKEY::default();
-        let open_res = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey.as_ptr()),
-                0,
-                KEY_READ,
-                &mut hkey,
-            )
-        };
-        if open_res != ERROR_SUCCESS {
+        let key = RegKey::open_read(HKEY_CURRENT_USER, INTERNET_SETTINGS_SUBKEY)?;
+        if key.read_dword("ProxyEnable")? == 0 {
             return None;
         }
-
-        let enable_name = to_wide_null("ProxyEnable");
-        let mut reg_type = REG_VALUE_TYPE::default();
-        let mut enabled: u32 = 0;
-        let mut dword_len = std::mem::size_of::<u32>() as u32;
-        let enable_res = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(enable_name.as_ptr()),
-                None,
-                Some(&mut reg_type),
-                Some((&mut enabled as *mut u32).cast::<u8>()),
-                Some(&mut dword_len),
-            )
-        };
-        if enable_res != ERROR_SUCCESS || reg_type != REG_DWORD || enabled == 0 {
-            unsafe {
-                let _ = RegCloseKey(hkey);
-            }
-            return None;
-        }
-
-        let server_name = to_wide_null("ProxyServer");
-        let mut byte_len: u32 = 0;
-        let query_len = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(server_name.as_ptr()),
-                None,
-                Some(&mut reg_type),
-                None,
-                Some(&mut byte_len),
-            )
-        };
-        if query_len != ERROR_SUCCESS || !matches!(reg_type, REG_SZ | REG_EXPAND_SZ) || byte_len < 2
-        {
-            unsafe {
-                let _ = RegCloseKey(hkey);
-            }
-            return None;
-        }
-        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
-        let query_val = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(server_name.as_ptr()),
-                None,
-                Some(&mut reg_type),
-                Some(buf.as_mut_ptr().cast::<u8>()),
-                Some(&mut byte_len),
-            )
-        };
-        unsafe {
-            let _ = RegCloseKey(hkey);
-        }
-        if query_val != ERROR_SUCCESS || !matches!(reg_type, REG_SZ | REG_EXPAND_SZ) {
-            return None;
-        }
-        let u16_len = (byte_len as usize / 2).min(buf.len());
-        let trimmed = &buf[..u16_len];
-        let end = trimmed
-            .iter()
-            .position(|&ch| ch == 0)
-            .unwrap_or(trimmed.len());
-        let raw = String::from_utf16_lossy(&trimmed[..end]);
+        let raw = key.read_string("ProxyServer")?;
         super::parse_windows_proxy_server(&raw)
     }
 
     /// 读取 Inno Setup 卸载注册表项记录的 `InstallLocation`（用于精确区分安装版与便携版）
     pub fn read_inno_install_location() -> Option<PathBuf> {
-        let subkey = to_wide_null(INNO_UNINSTALL_SUBKEY);
-        let value_name = to_wide_null("InstallLocation");
         for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-            let mut hkey = HKEY::default();
-            let res =
-                unsafe { RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey) };
-            if res != ERROR_SUCCESS {
+            let Some(raw) = RegKey::open_read(root, INNO_UNINSTALL_SUBKEY)
+                .and_then(|k| k.read_string("InstallLocation"))
+            else {
                 continue;
-            }
-            let mut reg_type = REG_VALUE_TYPE::default();
-            let mut byte_len: u32 = 0;
-            let qlen = unsafe {
-                RegQueryValueExW(
-                    hkey,
-                    PCWSTR(value_name.as_ptr()),
-                    None,
-                    Some(&mut reg_type),
-                    None,
-                    Some(&mut byte_len),
-                )
             };
-            if qlen != ERROR_SUCCESS || !matches!(reg_type, REG_SZ | REG_EXPAND_SZ) || byte_len < 2
-            {
-                unsafe {
-                    let _ = RegCloseKey(hkey);
-                }
-                continue;
-            }
-            let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
-            let qval = unsafe {
-                RegQueryValueExW(
-                    hkey,
-                    PCWSTR(value_name.as_ptr()),
-                    None,
-                    Some(&mut reg_type),
-                    Some(buf.as_mut_ptr().cast::<u8>()),
-                    Some(&mut byte_len),
-                )
-            };
-            unsafe {
-                let _ = RegCloseKey(hkey);
-            }
-            if qval != ERROR_SUCCESS || !matches!(reg_type, REG_SZ | REG_EXPAND_SZ) {
-                continue;
-            }
-            let u16_len = (byte_len as usize / 2).min(buf.len());
-            let trimmed = &buf[..u16_len];
-            let end = trimmed
-                .iter()
-                .position(|&ch| ch == 0)
-                .unwrap_or(trimmed.len());
-            let raw = String::from_utf16_lossy(&trimmed[..end]);
             let clean = raw.trim();
             if !clean.is_empty() {
                 return Some(PathBuf::from(clean));
@@ -619,8 +521,8 @@ pub fn launch_installer_upgrade(
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        use crate::platform::CREATE_NO_WINDOW;
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let pid = std::process::id();
         let script = format!(
             "$ErrorActionPreference='SilentlyContinue'; \
@@ -660,8 +562,8 @@ pub fn launch_portable_self_replace(
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        use crate::platform::CREATE_NO_WINDOW;
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let pid = std::process::id();
         let script = format!(
             "$ErrorActionPreference='SilentlyContinue'; \

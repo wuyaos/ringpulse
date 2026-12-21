@@ -49,10 +49,6 @@ impl QuotaWindow {
         self.used_pct >= 100.0
     }
 
-    pub fn is_warning(&self) -> bool {
-        self.used_pct >= 80.0 && self.used_pct < 100.0
-    }
-
     /// 解析窗口总周期时长（秒），用于按剩余时间占比 tau 计算倒计时颜色阶梯与消耗节奏对比
     pub fn cycle_duration_secs(&self) -> Option<i64> {
         let lower = self.label.trim().to_ascii_lowercase();
@@ -206,38 +202,25 @@ impl AccountQuota {
     }
 
     pub fn bottleneck(&self) -> Option<(Option<&str>, &QuotaWindow)> {
-        let mut worst: Option<(Option<&str>, &QuotaWindow)> = None;
-        for pool in &self.pools {
-            for quota_window in [&pool.short_window, &pool.long_window]
-                .into_iter()
-                .flatten()
-            {
-                worst = match worst {
-                    None => Some((pool.pool_name.as_deref(), quota_window)),
-                    Some((_, current)) if quota_window.used_pct > current.used_pct => {
-                        Some((pool.pool_name.as_deref(), quota_window))
-                    }
-                    other => other,
-                };
-            }
-        }
-        worst
+        bottleneck_in(&self.pools)
     }
 
-    /// 按索引解析单个模型池的同心双环窗口（供主面板/悬停卡片/托盘浮层双池双圆环展示）
+    /// 返回贴边微签栏当前生效的模型池切片（Antigravity 限定所选池，其他服务商返回全部池）
+    fn edge_pools(&self, agy_pool: AgyPoolView) -> &[QuotaPool] {
+        self.resolve_pool_for_edge(agy_pool)
+            .map(std::slice::from_ref)
+            .unwrap_or(&self.pools)
+    }
+
+    /// 按索引解析单个模型池的同心圆环窗口
     pub fn resolve_concentric_windows_for_pool(
         &self,
         pool_idx: usize,
     ) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
-        let Some(pool) = self.pools.get(pool_idx) else {
-            return (None, None);
-        };
-        match (pool.short_window.as_ref(), pool.long_window.as_ref()) {
-            (Some(outer_win), Some(inner_win)) => (Some(outer_win), Some(inner_win)),
-            (Some(only_short), None) => (Some(only_short), None),
-            (None, Some(only_long)) => (Some(only_long), None),
-            (None, None) => (None, None),
-        }
+        self.pools
+            .get(pool_idx)
+            .map(|p| concentric_windows_in(std::slice::from_ref(p)))
+            .unwrap_or((None, None))
     }
 
     /// 按索引解析单个模型池的环心百分比目标窗口
@@ -246,28 +229,7 @@ impl AccountQuota {
         pool_idx: usize,
         mode: CenterPctMode,
     ) -> Option<(Option<&str>, &QuotaWindow)> {
-        let pool = self.pools.get(pool_idx)?;
-        let name = pool.pool_name.as_deref();
-        match mode {
-            CenterPctMode::ShortCycle => pool
-                .short_window
-                .as_ref()
-                .or(pool.long_window.as_ref())
-                .map(|win| (name, win)),
-            CenterPctMode::LongCycle => pool
-                .long_window
-                .as_ref()
-                .or(pool.short_window.as_ref())
-                .map(|win| (name, win)),
-            CenterPctMode::Bottleneck => {
-                match (pool.short_window.as_ref(), pool.long_window.as_ref()) {
-                    (Some(s), Some(l)) => Some((name, if l.used_pct > s.used_pct { l } else { s })),
-                    (Some(s), None) => Some((name, s)),
-                    (None, Some(l)) => Some((name, l)),
-                    (None, None) => None,
-                }
-            }
-        }
+        center_window_in(std::slice::from_ref(self.pools.get(pool_idx)?), mode)
     }
 
     /// 为贴边微签栏解析 `Antigravity (agy)` 当前聚焦的单个模型池（无匹配时自动回退可用池，绝不混排双池）
@@ -286,15 +248,7 @@ impl AccountQuota {
         &self,
         agy_pool: AgyPoolView,
     ) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
-        if let Some(pool) = self.resolve_pool_for_edge(agy_pool) {
-            return match (pool.short_window.as_ref(), pool.long_window.as_ref()) {
-                (Some(outer_win), Some(inner_win)) => (Some(outer_win), Some(inner_win)),
-                (Some(only_short), None) => (Some(only_short), None),
-                (None, Some(only_long)) => (Some(only_long), None),
-                (None, None) => (None, None),
-            };
-        }
-        self.resolve_concentric_windows()
+        concentric_windows_in(self.edge_pools(agy_pool))
     }
 
     /// 微签栏环心百分比窗口解析（`agy` 严格限定在当前选定模型池内）
@@ -303,32 +257,7 @@ impl AccountQuota {
         mode: CenterPctMode,
         agy_pool: AgyPoolView,
     ) -> Option<(Option<&str>, &QuotaWindow)> {
-        if let Some(pool) = self.resolve_pool_for_edge(agy_pool) {
-            let name = pool.pool_name.as_deref();
-            return match mode {
-                CenterPctMode::ShortCycle => pool
-                    .short_window
-                    .as_ref()
-                    .or(pool.long_window.as_ref())
-                    .map(|win| (name, win)),
-                CenterPctMode::LongCycle => pool
-                    .long_window
-                    .as_ref()
-                    .or(pool.short_window.as_ref())
-                    .map(|win| (name, win)),
-                CenterPctMode::Bottleneck => {
-                    match (pool.short_window.as_ref(), pool.long_window.as_ref()) {
-                        (Some(s), Some(l)) => {
-                            Some((name, if l.used_pct > s.used_pct { l } else { s }))
-                        }
-                        (Some(s), None) => Some((name, s)),
-                        (None, Some(l)) => Some((name, l)),
-                        (None, None) => None,
-                    }
-                }
-            };
-        }
-        self.resolve_center_window(mode)
+        center_window_in(self.edge_pools(agy_pool), mode)
     }
 
     /// 微签栏环下倒计时焦点窗口解析（`agy` 严格限定在当前选定模型池内）
@@ -338,63 +267,11 @@ impl AccountQuota {
         agy_pool: AgyPoolView,
         now_secs: i64,
     ) -> Option<(Option<&str>, &QuotaWindow)> {
-        if let Some(pool) = self.resolve_pool_for_edge(agy_pool) {
-            let name = pool.pool_name.as_deref();
-            if mode == CenterPctMode::Bottleneck {
-                if let Some((_, worst)) = self.resolve_center_window_for_edge(mode, agy_pool)
-                    && worst.used_pct > 0.5
-                {
-                    return Some((name, worst));
-                }
-                let mut soonest: Option<(i64, &QuotaWindow)> = None;
-                for win in [&pool.short_window, &pool.long_window]
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(reset_secs) = win.reset_at
-                        && reset_secs > now_secs
-                    {
-                        soonest = match soonest {
-                            None => Some((reset_secs, win)),
-                            Some((best, _)) if reset_secs < best => Some((reset_secs, win)),
-                            other => other,
-                        };
-                    }
-                }
-                return soonest
-                    .map(|(_, win)| (name, win))
-                    .or_else(|| self.resolve_center_window_for_edge(mode, agy_pool));
-            }
-            return self.resolve_center_window_for_edge(mode, agy_pool);
-        }
-        self.resolve_display_focus_window(mode, now_secs)
+        display_focus_window_in(self.edge_pools(agy_pool), mode, now_secs)
     }
 
     pub fn resolve_concentric_windows(&self) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
-        let mut short_worst: Option<&QuotaWindow> = None;
-        let mut long_worst: Option<&QuotaWindow> = None;
-        for pool in &self.pools {
-            if let Some(short_win) = pool.short_window.as_ref() {
-                short_worst = match short_worst {
-                    None => Some(short_win),
-                    Some(cur) if short_win.used_pct > cur.used_pct => Some(short_win),
-                    other => other,
-                };
-            }
-            if let Some(long_win) = pool.long_window.as_ref() {
-                long_worst = match long_worst {
-                    None => Some(long_win),
-                    Some(cur) if long_win.used_pct > cur.used_pct => Some(long_win),
-                    other => other,
-                };
-            }
-        }
-        match (short_worst, long_worst) {
-            (Some(outer_win), Some(inner_win)) => (Some(outer_win), Some(inner_win)),
-            (Some(only_short), None) => (Some(only_short), None),
-            (None, Some(only_long)) => (Some(only_long), None),
-            (None, None) => (None, None),
-        }
+        concentric_windows_in(&self.pools)
     }
 
     /// 按用户选择的圆环中心展示策略解析目标窗口
@@ -402,32 +279,7 @@ impl AccountQuota {
         &self,
         mode: CenterPctMode,
     ) -> Option<(Option<&str>, &QuotaWindow)> {
-        let pick_worst_in = |pick_short: bool| -> Option<(Option<&str>, &QuotaWindow)> {
-            let mut worst: Option<(Option<&str>, &QuotaWindow)> = None;
-            for pool in &self.pools {
-                let candidate = if pick_short {
-                    pool.short_window.as_ref()
-                } else {
-                    pool.long_window.as_ref()
-                };
-                if let Some(win) = candidate {
-                    worst = match worst {
-                        None => Some((pool.pool_name.as_deref(), win)),
-                        Some((_, cur)) if win.used_pct > cur.used_pct => {
-                            Some((pool.pool_name.as_deref(), win))
-                        }
-                        other => other,
-                    };
-                }
-            }
-            worst
-        };
-
-        match mode {
-            CenterPctMode::Bottleneck => self.bottleneck(),
-            CenterPctMode::ShortCycle => pick_worst_in(true).or_else(|| pick_worst_in(false)),
-            CenterPctMode::LongCycle => pick_worst_in(false).or_else(|| pick_worst_in(true)),
-        }
+        center_window_in(&self.pools, mode)
     }
 
     /// 圆环与贴边微签栏环下倒计时统一焦点窗口：
@@ -438,48 +290,127 @@ impl AccountQuota {
         mode: CenterPctMode,
         now_secs: i64,
     ) -> Option<(Option<&str>, &QuotaWindow)> {
-        match mode {
-            CenterPctMode::Bottleneck => {
-                if let Some((pool, worst)) = self.bottleneck()
-                    && worst.used_pct > 0.5
-                {
-                    return Some((pool, worst));
-                }
-                self.resolve_soonest_reset_window_with_pool(now_secs)
-            }
-            CenterPctMode::ShortCycle | CenterPctMode::LongCycle => {
-                self.resolve_center_window(mode)
-            }
-        }
+        display_focus_window_in(&self.pools, mode, now_secs)
     }
+}
 
-    fn resolve_soonest_reset_window_with_pool(
-        &self,
-        now_secs: i64,
-    ) -> Option<(Option<&str>, &QuotaWindow)> {
-        let mut soonest: Option<(i64, Option<&str>, &QuotaWindow)> = None;
-        for pool in &self.pools {
-            for quota_window in [&pool.short_window, &pool.long_window]
-                .into_iter()
-                .flatten()
-            {
-                if let Some(reset_secs) = quota_window.reset_at
-                    && reset_secs > now_secs
-                {
-                    soonest = match soonest {
-                        None => Some((reset_secs, pool.pool_name.as_deref(), quota_window)),
-                        Some((best_secs, _, _)) if reset_secs < best_secs => {
-                            Some((reset_secs, pool.pool_name.as_deref(), quota_window))
-                        }
-                        other => other,
-                    };
-                }
+/// 归类 Antigravity 等多模型池的规范池名（`keep_unknown = true` 时保留原始未知池名）
+pub(crate) fn canonical_pool_name(raw: &str, keep_unknown: bool) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("gemini") {
+        Some("Gemini".to_string())
+    } else if lower.contains("claude") || lower.contains("gpt") {
+        Some("Claude & GPT".to_string())
+    } else if keep_unknown && !raw.trim().is_empty() {
+        Some(raw.trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// 多模型池统一展示排序权重（Gemini -> Claude & GPT -> 默认池 -> 其他）
+pub(crate) fn pool_sort_key(name: Option<&str>) -> u8 {
+    match name {
+        Some("Gemini") => 0,
+        Some("Claude & GPT") => 1,
+        None => 2,
+        _ => 3,
+    }
+}
+
+fn concentric_windows_in(pools: &[QuotaPool]) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
+    let mut short_worst: Option<&QuotaWindow> = None;
+    let mut long_worst: Option<&QuotaWindow> = None;
+    for pool in pools {
+        if let Some(short_win) = pool.short_window.as_ref()
+            && short_worst.is_none_or(|cur| short_win.used_pct > cur.used_pct)
+        {
+            short_worst = Some(short_win);
+        }
+        if let Some(long_win) = pool.long_window.as_ref()
+            && long_worst.is_none_or(|cur| long_win.used_pct > cur.used_pct)
+        {
+            long_worst = Some(long_win);
+        }
+    }
+    if short_worst.is_some() {
+        (short_worst, long_worst)
+    } else {
+        (long_worst, None)
+    }
+}
+
+fn bottleneck_in(pools: &[QuotaPool]) -> Option<(Option<&str>, &QuotaWindow)> {
+    let mut worst: Option<(Option<&str>, &QuotaWindow)> = None;
+    for pool in pools {
+        for win in [&pool.short_window, &pool.long_window]
+            .into_iter()
+            .flatten()
+        {
+            if worst.is_none_or(|(_, cur)| win.used_pct > cur.used_pct) {
+                worst = Some((pool.pool_name.as_deref(), win));
             }
         }
-        soonest
-            .map(|(_, pool, quota_window)| (pool, quota_window))
-            .or_else(|| self.bottleneck())
     }
+    worst
+}
+
+fn center_window_in(
+    pools: &[QuotaPool],
+    mode: CenterPctMode,
+) -> Option<(Option<&str>, &QuotaWindow)> {
+    let pick_worst = |pick_short: bool| -> Option<(Option<&str>, &QuotaWindow)> {
+        let mut worst: Option<(Option<&str>, &QuotaWindow)> = None;
+        for pool in pools {
+            let candidate = if pick_short {
+                pool.short_window.as_ref()
+            } else {
+                pool.long_window.as_ref()
+            };
+            if let Some(win) = candidate
+                && worst.is_none_or(|(_, cur)| win.used_pct > cur.used_pct)
+            {
+                worst = Some((pool.pool_name.as_deref(), win));
+            }
+        }
+        worst
+    };
+    match mode {
+        CenterPctMode::Bottleneck => bottleneck_in(pools),
+        CenterPctMode::ShortCycle => pick_worst(true).or_else(|| pick_worst(false)),
+        CenterPctMode::LongCycle => pick_worst(false).or_else(|| pick_worst(true)),
+    }
+}
+
+fn display_focus_window_in(
+    pools: &[QuotaPool],
+    mode: CenterPctMode,
+    now_secs: i64,
+) -> Option<(Option<&str>, &QuotaWindow)> {
+    if mode != CenterPctMode::Bottleneck {
+        return center_window_in(pools, mode);
+    }
+    let bottleneck = bottleneck_in(pools);
+    if let Some((pool, worst)) = bottleneck
+        && worst.used_pct > 0.5
+    {
+        return Some((pool, worst));
+    }
+    let mut soonest: Option<(i64, Option<&str>, &QuotaWindow)> = None;
+    for pool in pools {
+        for win in [&pool.short_window, &pool.long_window]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(reset_secs) = win.reset_at
+                && reset_secs > now_secs
+                && soonest.is_none_or(|(best, _, _)| reset_secs < best)
+            {
+                soonest = Some((reset_secs, pool.pool_name.as_deref(), win));
+            }
+        }
+    }
+    soonest.map(|(_, pool, win)| (pool, win)).or(bottleneck)
 }
 
 fn extract_leading_u64(text: &str) -> Option<u64> {

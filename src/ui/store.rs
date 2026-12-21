@@ -9,7 +9,7 @@ use std::time::Duration;
 use gpui_kit::*;
 
 use crate::data::cache::build_tier_badge;
-use crate::data::config::{read_kettu_proxy, resolve_account_accent, save_config};
+use crate::data::config::{read_kettu_proxy, resolve_account_accent};
 use crate::data::model::{
     AccountQuota, AppConfig, AppearanceConfig, DockSide, MotionMode, ProviderKind, UpdateConfig,
     ViewMode, WindowMode,
@@ -67,6 +67,62 @@ pub fn merge_single_account_quota_update(
     false
 }
 
+const DUPLICATE_EMAIL_WARNING_PREFIX: &str = "疑似串号：";
+
+/// 同服务商重复邮箱自检：当多个启用实例解析出相同 `raw_email`（例如旧版串号覆盖了隔离目录 Token）时，
+/// 保留主实例（优先默认无后缀实例）正常展示，为其余重复实例附加橙色告警提示；重登分化后自动清除。
+pub(crate) fn annotate_duplicate_provider_emails(list: &mut [AccountQuota]) {
+    for quota in list.iter_mut() {
+        if quota
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.starts_with(DUPLICATE_EMAIL_WARNING_PREFIX))
+        {
+            quota.error = None;
+        }
+    }
+
+    let mut groups: HashMap<(ProviderKind, String), Vec<usize>> = HashMap::new();
+    for (idx, quota) in list.iter().enumerate() {
+        let Some(email) = quota
+            .raw_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|val| !val.is_empty())
+        else {
+            continue;
+        };
+        groups
+            .entry((quota.provider, email.to_ascii_lowercase()))
+            .or_default()
+            .push(idx);
+    }
+
+    for indices in groups.into_values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let primary_idx = indices
+            .iter()
+            .copied()
+            .find(|&idx| list[idx].instance_tag.is_none())
+            .unwrap_or(indices[0]);
+        let primary_label = list[primary_idx]
+            .instance_tag
+            .as_deref()
+            .map(|tag| format!("[{tag}]"))
+            .unwrap_or_else(|| "默认账号".to_string());
+        let warning = format!(
+            "{DUPLICATE_EMAIL_WARNING_PREFIX}与{primary_label}同邮箱，请在 Kettu 重新登录该实例"
+        );
+        for idx in indices {
+            if idx != primary_idx && list[idx].error.is_none() {
+                list[idx].error = Some(warning.clone());
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelMode {
     Hidden,
@@ -116,11 +172,14 @@ pub struct AppStore {
     pub channels: AppChannels,
     pub edge_sync_gen: u64,
     pub panel_sync_gen: u64,
+    pub display_change_gen: u64,
+    pub edge_snap_to_cursor_monitor: bool,
     pub panel_focus_gen: u64,
     pub material_gen: u64,
     pub context_menu_gen: u64,
     pub context_menu_window: Option<AnyWindowHandle>,
-    config_dirty: bool,
+    last_save_seq: u64,
+    saved_seq: Arc<std::sync::atomic::AtomicU64>,
     save_debounce_task: Option<Task<()>>,
     highlight_clear_task: Option<Task<()>>,
     ticker_task: Option<Task<()>>,
@@ -207,11 +266,14 @@ impl AppStore {
             channels,
             edge_sync_gen: 1,
             panel_sync_gen: 1,
+            display_change_gen: 0,
+            edge_snap_to_cursor_monitor: false,
             panel_focus_gen: 1,
             material_gen: 1,
             context_menu_gen: 0,
             context_menu_window: None,
-            config_dirty: false,
+            last_save_seq: 0,
+            saved_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             save_debounce_task: None,
             highlight_clear_task: None,
             ticker_task: None,
@@ -324,7 +386,6 @@ impl AppStore {
         mutator(&mut self.config.appearance);
         self.config.appearance.backdrop_opacity_pct =
             self.config.appearance.backdrop_opacity_pct.min(100);
-        self.config.appearance.animations = self.config.appearance.motion_mode != MotionMode::Off;
         let next = self.config.appearance.clone();
 
         if next.material != prev.material || next.backdrop_opacity_pct != prev.backdrop_opacity_pct
@@ -374,6 +435,50 @@ impl AppStore {
         cx.notify();
     }
 
+    /// 按当前 `config.accounts` 过滤停用/已删账号、重排顺序、刷新元数据并重算同服务商重复邮箱自检
+    fn reconcile_quotas_with_config(
+        config: &AppConfig,
+        list: &mut Vec<AccountQuota>,
+        cleared_tier_account_id: Option<&str>,
+    ) {
+        let enabled_order: HashMap<&str, usize> = config
+            .accounts
+            .iter()
+            .filter(|item| item.enabled)
+            .enumerate()
+            .map(|(idx, item)| (item.id.as_str(), idx))
+            .collect();
+        list.retain(|quota| enabled_order.contains_key(quota.account_id.as_str()));
+        list.sort_by_key(|quota| {
+            enabled_order
+                .get(quota.account_id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        for quota in list.iter_mut() {
+            if let Some(account) = config
+                .accounts
+                .iter()
+                .find(|item| item.id == quota.account_id)
+            {
+                let accent = resolve_account_accent(config, account);
+                let detected_tier =
+                    build_tier_badge(quota.plan_label.as_deref(), quota.plan_tier.as_deref());
+                let has_custom_tier = account
+                    .tier_override
+                    .as_deref()
+                    .is_some_and(|val| !val.trim().is_empty());
+                if cleared_tier_account_id == Some(account.id.as_str()) {
+                    quota.tier_badge = detected_tier.clone();
+                } else if !has_custom_tier && detected_tier.is_none() {
+                    quota.tier_badge = None;
+                }
+                quota.apply_account_metadata(account, accent, detected_tier);
+            }
+        }
+        annotate_duplicate_provider_emails(list);
+    }
+
     /// 将账号显示元数据、启停与顺序变更 0 延迟原地同步到内存 `quotas`（微签栏、主面板与托盘提示实时生效，无需等待网络请求）
     pub fn sync_quotas_metadata_from_config(
         &mut self,
@@ -381,41 +486,11 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         let prev_len = self.quotas.len();
-        let enabled_order: HashMap<String, usize> = self
-            .config
-            .accounts
-            .iter()
-            .filter(|item| item.enabled)
-            .enumerate()
-            .map(|(order_idx, item)| (item.id.clone(), order_idx))
-            .collect();
-
-        // 停用或删除的账号 0ms 移出界面，并按设置页最新顺序原地重排
-        let quotas_mut = Arc::make_mut(&mut self.quotas);
-        quotas_mut.retain(|quota| enabled_order.contains_key(&quota.account_id));
-        quotas_mut.sort_by_key(|quota| {
-            enabled_order
-                .get(&quota.account_id)
-                .copied()
-                .unwrap_or(usize::MAX)
-        });
-
-        for quota in quotas_mut.iter_mut() {
-            if let Some(account) = self
-                .config
-                .accounts
-                .iter()
-                .find(|item| item.id == quota.account_id)
-            {
-                let accent = resolve_account_accent(&self.config, account);
-                let detected_tier =
-                    build_tier_badge(quota.plan_label.as_deref(), quota.plan_tier.as_deref());
-                if cleared_tier_account_id == Some(account.id.as_str()) {
-                    quota.tier_badge = detected_tier.clone();
-                }
-                quota.apply_account_metadata(account, accent, detected_tier);
-            }
-        }
+        Self::reconcile_quotas_with_config(
+            &self.config,
+            Arc::make_mut(&mut self.quotas),
+            cleared_tier_account_id,
+        );
         if let Some(filter_kind) = self.active_provider_filter
             && !self.quotas.iter().any(|q| q.provider == filter_kind)
         {
@@ -432,45 +507,6 @@ impl AppStore {
         self.sync_config_to_worker();
         self.schedule_debounced_save(cx);
         cx.notify();
-    }
-
-    /// 异步刷新回传时按当前 `self.config.accounts` 过滤停用/已删账号、保持最新排序并重施最新元数据
-    fn reconcile_incoming_quotas(&self, list: &mut Vec<AccountQuota>) {
-        let enabled_order: HashMap<&str, usize> = self
-            .config
-            .accounts
-            .iter()
-            .filter(|item| item.enabled)
-            .enumerate()
-            .map(|(idx, item)| (item.id.as_str(), idx))
-            .collect();
-        list.retain(|quota| enabled_order.contains_key(quota.account_id.as_str()));
-        list.sort_by_key(|quota| {
-            enabled_order
-                .get(quota.account_id.as_str())
-                .copied()
-                .unwrap_or(usize::MAX)
-        });
-        for quota in list.iter_mut() {
-            if let Some(account) = self
-                .config
-                .accounts
-                .iter()
-                .find(|item| item.id == quota.account_id)
-            {
-                let accent = resolve_account_accent(&self.config, account);
-                let detected_tier =
-                    build_tier_badge(quota.plan_label.as_deref(), quota.plan_tier.as_deref());
-                let has_custom_tier = account
-                    .tier_override
-                    .as_deref()
-                    .is_some_and(|val| !val.trim().is_empty());
-                if !has_custom_tier && detected_tier.is_none() {
-                    quota.tier_badge = None;
-                }
-                quota.apply_account_metadata(account, accent, detected_tier);
-            }
-        }
     }
 
     pub fn trigger_account_refresh(&mut self, cx: &mut Context<Self>) {
@@ -493,31 +529,39 @@ impl AppStore {
     }
 
     pub fn schedule_debounced_save(&mut self, cx: &mut Context<Self>) {
-        self.config_dirty = true;
+        let seq = crate::data::config::next_config_save_seq();
+        self.last_save_seq = seq;
+        let saved_seq = Arc::clone(&self.saved_seq);
         self.save_debounce_task = Some(cx.spawn(async move |weak_store, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(300))
                 .await;
             let config_to_save = weak_store
                 .update(cx, |this, _| {
-                    this.config_dirty = false;
-                    this.config.clone()
+                    (this.last_save_seq == seq).then(|| this.config.clone())
                 })
-                .ok();
+                .ok()
+                .flatten();
             if let Some(config) = config_to_save {
                 std::thread::spawn(move || {
-                    let _ = save_config(&config);
+                    if crate::data::config::save_config_with_seq(&config, seq).is_ok() {
+                        saved_seq.fetch_max(seq, std::sync::atomic::Ordering::SeqCst);
+                    }
                 });
             }
         }));
     }
 
-    /// 退出前同步落盘尚未触发 300ms 防抖的配置修改，防止热重启或立即退出时丢配置
+    /// 退出前同步落盘尚未完成或未触发 300ms 防抖的配置修改，防止热重启或立即退出时丢配置
     pub fn flush_config_save_now(&mut self) {
         self.save_debounce_task = None;
-        if self.config_dirty {
-            self.config_dirty = false;
-            let _ = save_config(&self.config);
+        if self.saved_seq.load(std::sync::atomic::Ordering::SeqCst) < self.last_save_seq {
+            let seq = crate::data::config::next_config_save_seq();
+            self.last_save_seq = seq;
+            if crate::data::config::save_config_with_seq(&self.config, seq).is_ok() {
+                self.saved_seq
+                    .fetch_max(seq, std::sync::atomic::Ordering::SeqCst);
+            }
         }
     }
 
@@ -630,27 +674,21 @@ impl AppStore {
         cx.notify();
     }
 
-    pub fn open_tray_flyout(&mut self, cx: &mut Context<Self>) {
+    fn activate_panel(
+        &mut self,
+        mode: PanelMode,
+        from_edge: bool,
+        bump_entrance: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.hide_edge_tooltip(cx);
-        self.panel_mode = PanelMode::TrayFlyout;
-        self.panel_opened_from_edge = false;
-        self.focused_edge_account_id = None;
-        self.set_highlighted_account(None, cx);
-        self.entrance_generation = self.entrance_generation.wrapping_add(1);
-        self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
-        self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
-        self.sync_clock_ticker(cx);
-        self.refresh_detected_proxies_async(cx);
-        cx.notify();
-    }
-
-    pub fn open_main_panel(&mut self, from_edge: bool, cx: &mut Context<Self>) {
-        self.hide_edge_tooltip(cx);
-        self.panel_mode = PanelMode::Main;
+        self.panel_mode = mode;
         self.panel_opened_from_edge = from_edge;
         self.focused_edge_account_id = None;
         self.set_highlighted_account(None, cx);
-        self.entrance_generation = self.entrance_generation.wrapping_add(1);
+        if bump_entrance {
+            self.entrance_generation = self.entrance_generation.wrapping_add(1);
+        }
         self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
         self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
         self.sync_clock_ticker(cx);
@@ -658,8 +696,15 @@ impl AppStore {
         cx.notify();
     }
 
+    pub fn open_tray_flyout(&mut self, cx: &mut Context<Self>) {
+        self.activate_panel(PanelMode::TrayFlyout, false, true, cx);
+    }
+
+    pub fn open_main_panel(&mut self, from_edge: bool, cx: &mut Context<Self>) {
+        self.activate_panel(PanelMode::Main, from_edge, true, cx);
+    }
+
     pub fn open_settings_panel(&mut self, cx: &mut Context<Self>) {
-        self.hide_edge_tooltip(cx);
         if self.panel_mode != PanelMode::Settings {
             self.settings_return_target = match self.panel_mode {
                 PanelMode::Main => Some((PanelMode::Main, self.panel_opened_from_edge)),
@@ -667,15 +712,7 @@ impl AppStore {
                 PanelMode::Hidden | PanelMode::Settings => None,
             };
         }
-        self.panel_mode = PanelMode::Settings;
-        self.panel_opened_from_edge = false;
-        self.focused_edge_account_id = None;
-        self.set_highlighted_account(None, cx);
-        self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
-        self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
-        self.sync_clock_ticker(cx);
-        self.refresh_detected_proxies_async(cx);
-        cx.notify();
+        self.activate_panel(PanelMode::Settings, false, false, cx);
     }
 
     pub fn open_about_panel(&mut self, cx: &mut Context<Self>) {
@@ -847,7 +884,7 @@ impl AppStore {
             QuotaUpdatePayload::BootWarmup(mut list) => {
                 // 冷启动预热仅用于首屏点亮既有本地快照，不置 has_initial_quota_snapshot、不停止刷新动画
                 if !self.has_initial_quota_snapshot && self.quotas.is_empty() {
-                    self.reconcile_incoming_quotas(&mut list);
+                    Self::reconcile_quotas_with_config(&self.config, &mut list, None);
                     update_tray_indicator(
                         &list,
                         &format_tray_tooltip(&list, self.config.appearance.view_mode),
@@ -856,7 +893,7 @@ impl AppStore {
                 }
             }
             QuotaUpdatePayload::Full(mut list) => {
-                self.reconcile_incoming_quotas(&mut list);
+                Self::reconcile_quotas_with_config(&self.config, &mut list, None);
                 if self.has_initial_quota_snapshot && self.config.appearance.quota_notifications {
                     dispatch_quota_toasts(&self.quotas, &list, &mut self.notified_keys);
                 }
@@ -899,8 +936,9 @@ impl AppStore {
                     *boxed
                 });
                 let prev_snapshot = Arc::clone(&self.quotas);
+                let quotas_mut = Arc::make_mut(&mut self.quotas);
                 let updated = merge_single_account_quota_update(
-                    Arc::make_mut(&mut self.quotas),
+                    quotas_mut,
                     &mut self.transient_retry_account_ids,
                     &account_id,
                     prepared_quota,
@@ -908,6 +946,7 @@ impl AppStore {
                 );
                 self.clock_now_secs = now_unix_secs();
                 if updated {
+                    annotate_duplicate_provider_emails(quotas_mut.as_mut_slice());
                     if self.has_initial_quota_snapshot && self.config.appearance.quota_notifications
                     {
                         dispatch_quota_toasts(
@@ -967,6 +1006,7 @@ impl AppStore {
                     && !self.edge_user_hidden);
                 if next_is_edge {
                     self.edge_user_hidden = false;
+                    self.edge_snap_to_cursor_monitor = true;
                     self.mutate_appearance(cx, |app| {
                         app.window_mode = WindowMode::EdgeDock;
                     });
@@ -1137,17 +1177,7 @@ impl AppStore {
     }
 
     fn on_update_event(&mut self, event: UpdateEvent, cx: &mut Context<Self>) {
-        let event_op_id = match &event {
-            UpdateEvent::Checking { op_id, .. }
-            | UpdateEvent::UpToDate { op_id, .. }
-            | UpdateEvent::UpdateAvailable { op_id, .. }
-            | UpdateEvent::CheckFailed { op_id, .. }
-            | UpdateEvent::DownloadProgress { op_id, .. }
-            | UpdateEvent::DownloadCancelled { op_id }
-            | UpdateEvent::DownloadFailed { op_id, .. }
-            | UpdateEvent::LaunchingInstaller { op_id, .. } => *op_id,
-        };
-        if event_op_id != self.update_op_id {
+        if event.op_id() != self.update_op_id {
             return;
         }
 
@@ -1303,9 +1333,20 @@ impl AppStore {
                     self.open_main_panel(self.edge_should_be_visible(), cx);
                 }
             }
-            // 单实例重复打开唤醒主面板或恢复贴边栏（绝不弹托盘浮层）
+            // 显示器/虚拟屏热插拔、分辨率或工作区变更：立即重算贴边栏与弹窗几何并解除潜在误隐藏
+            PlatformEvent::DisplayChanged => {
+                self.fullscreen_hidden = false;
+                self.display_change_gen = self.display_change_gen.wrapping_add(1);
+                self.edge_sync_gen = self.edge_sync_gen.wrapping_add(1);
+                if self.panel_mode != PanelMode::Hidden {
+                    self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
+                }
+                cx.notify();
+            }
+            // 单实例重复打开唤醒主面板或恢复贴边栏（绝不弹托盘浮层；远控虚拟屏异步跟随光标所在屏）
             PlatformEvent::WakeExistingInstance => {
                 if self.config.appearance.window_mode == WindowMode::EdgeDock {
+                    self.edge_snap_to_cursor_monitor = true;
                     self.edge_user_hidden = false;
                     self.is_edge_retracted = false;
                     self.edge_sync_gen = self.edge_sync_gen.wrapping_add(1);

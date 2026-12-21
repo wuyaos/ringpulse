@@ -336,13 +336,7 @@ fn group_limits_into_pools(limits: &[KettuLimitItem]) -> Vec<QuotaPool> {
         let raw_label = item.label.as_deref().unwrap_or("");
         let combined = format!("{raw_window} {raw_label}").to_ascii_lowercase();
 
-        let pool_name = if combined.contains("gemini") {
-            Some("Gemini".to_string())
-        } else if combined.contains("claude") || combined.contains("gpt") {
-            Some("Claude & GPT".to_string())
-        } else {
-            None
-        };
+        let pool_name = crate::data::quota_model::canonical_pool_name(&combined, false);
 
         let is_short = combined.contains("five_hour")
             || combined.contains("5-hour")
@@ -419,12 +413,7 @@ fn group_limits_into_pools(limits: &[KettuLimitItem]) -> Vec<QuotaPool> {
         }
     }
 
-    ordered_names.sort_by_key(|name| match name.as_deref() {
-        Some("Gemini") => 0,
-        Some("Claude & GPT") => 1,
-        None => 2,
-        _ => 3,
-    });
+    ordered_names.sort_by_key(|name| crate::data::quota_model::pool_sort_key(name.as_deref()));
     ordered_names
         .into_iter()
         .filter_map(|name| pools_map.remove(&name))

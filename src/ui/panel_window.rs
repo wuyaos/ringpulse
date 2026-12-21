@@ -24,6 +24,7 @@ pub struct PanelWindow {
     last_sync_gen: u64,
     last_focus_gen: u64,
     last_material_gen: u64,
+    last_display_change_gen: u64,
     last_mode: PanelMode,
     last_side: DockSide,
     last_dock_size: EdgeDockSize,
@@ -66,6 +67,7 @@ impl PanelWindow {
             last_sync_gen: 0,
             last_focus_gen: 0,
             last_material_gen: 0,
+            last_display_change_gen: 0,
             last_mode: PanelMode::Hidden,
             last_side: initial_side,
             last_dock_size: initial_dock_size,
@@ -85,6 +87,7 @@ impl PanelWindow {
             sync_gen,
             focus_gen,
             material_gen,
+            display_change_gen,
             material,
             opacity_pct,
             side,
@@ -109,6 +112,7 @@ impl PanelWindow {
                 s.panel_sync_gen,
                 s.panel_focus_gen,
                 s.material_gen,
+                s.display_change_gen,
                 s.config.appearance.material,
                 s.config.appearance.backdrop_opacity_pct,
                 s.config.appearance.dock_side,
@@ -124,13 +128,6 @@ impl PanelWindow {
         let mat_changed = material_gen != self.last_material_gen;
         if mat_changed {
             self.last_material_gen = material_gen;
-            // 调用顺序铁律：先调用 GPUI 原生枚举，再异步同步 DWM
-            let bg_mode = if mode == PanelMode::TrayFlyout {
-                theme::to_tool_window_bg_appearance(material)
-            } else {
-                theme::to_window_bg_appearance(material)
-            };
-            window.set_background_appearance(bg_mode);
         }
 
         if mode == PanelMode::Settings {
@@ -150,7 +147,13 @@ impl PanelWindow {
 
         let mode_changed = mode != self.last_mode;
         let focus_changed = focus_gen != self.last_focus_gen;
-        if !mode_changed && !mat_changed && !focus_changed && sync_gen == self.last_sync_gen {
+        let display_changed = display_change_gen != self.last_display_change_gen;
+        if !mode_changed
+            && !mat_changed
+            && !focus_changed
+            && !display_changed
+            && sync_gen == self.last_sync_gen
+        {
             return;
         }
         let from_edge_changed = from_edge != self.last_from_edge;
@@ -161,18 +164,22 @@ impl PanelWindow {
         self.last_mode = mode;
         self.last_sync_gen = sync_gen;
         self.last_focus_gen = focus_gen;
+        self.last_display_change_gen = display_change_gen;
         self.last_side = side;
         self.last_dock_size = dock_size;
         self.last_from_edge = from_edge;
         self.last_flyout_height_px = flyout_height_key;
 
         if mode == PanelMode::Hidden {
-            let _ = win32::next_panel_geometry_seq();
+            let seq = win32::next_panel_geometry_seq();
             win32::set_flyout_active(false);
             win32::set_panel_blur_watch(false);
             let bg_exec = cx.background_executor().clone();
             cx.foreground_executor()
                 .spawn(async move {
+                    if win32::current_panel_geometry_seq() != seq {
+                        return;
+                    }
                     win32::hide_window(hwnd);
                     bg_exec
                         .spawn(async { win32::trim_process_working_set() })
@@ -184,8 +191,8 @@ impl PanelWindow {
 
         let is_flyout = mode == PanelMode::TrayFlyout;
         let use_tool_window = is_flyout;
-        // 切换进入/离开 TrayFlyout 时确保 GPUI 背景模式对齐
-        if mode_changed {
+        // 调用顺序铁律：先调用 GPUI 原生枚举，再异步同步 DWM（材质变更或切入/切出浮层时同步一次即可）
+        if mat_changed || mode_changed {
             let bg_mode = if use_tool_window {
                 theme::to_tool_window_bg_appearance(material)
             } else {
@@ -194,10 +201,10 @@ impl PanelWindow {
             window.set_background_appearance(bg_mode);
         }
 
-        // 避免在设置页拖动滑块/切换材质或主面板切视角时把用户拖走的窗口拉回屏幕中心：仅在形态或锚点变化时重定位
+        // 避免在设置页拖动滑块/切换材质或主面板切视角时把用户拖走的窗口拉回屏幕中心：仅在形态、锚点或显示拓扑变化时重定位
         let request = match mode {
             PanelMode::Main if from_edge && edge_visible => {
-                if mode_changed || anchor_changed {
+                if mode_changed || anchor_changed || display_changed {
                     PanelSurfaceRequest::BesideEdge {
                         side,
                         width_px: theme::FLOATING_PANEL_WIDTH_PX,
@@ -208,7 +215,7 @@ impl PanelWindow {
                 }
             }
             PanelMode::Main => {
-                if mode_changed || from_edge_changed {
+                if mode_changed || from_edge_changed || display_changed {
                     PanelSurfaceRequest::Centered {
                         width_px: theme::FLOATING_PANEL_WIDTH_PX,
                         height_px: theme::FLOATING_PANEL_HEIGHT_PX,
@@ -218,7 +225,7 @@ impl PanelWindow {
                 }
             }
             PanelMode::TrayFlyout => {
-                if mode_changed || flyout_size_changed {
+                if mode_changed || flyout_size_changed || display_changed {
                     PanelSurfaceRequest::TrayFlyout {
                         width_px: theme::TRAY_FLYOUT_WIDTH_PX,
                         height_px: flyout_height_px,
@@ -228,7 +235,7 @@ impl PanelWindow {
                 }
             }
             PanelMode::Settings => {
-                if mode_changed {
+                if mode_changed || display_changed {
                     PanelSurfaceRequest::Settings
                 } else {
                     PanelSurfaceRequest::KeepRect

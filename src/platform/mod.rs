@@ -21,6 +21,7 @@ pub enum PlatformEvent {
     PanelMainDeactivated,
     GlobalHotkeyPressed,
     WakeExistingInstance,
+    DisplayChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,13 @@ pub struct PhysicalRect {
 }
 
 impl PhysicalRect {
+    pub fn intersects(self, other: Self) -> bool {
+        self.x < other.right()
+            && self.right() > other.x
+            && self.y < other.bottom()
+            && self.bottom() > other.y
+    }
+
     pub fn right(self) -> i32 {
         self.x + self.width
     }
@@ -128,6 +136,36 @@ pub fn resolve_release_dock_side(
     }
 }
 
+/// Windows 隐藏子进程控制台窗口标志（供 `CommandExt::creation_flags` 统一复用）
+#[cfg(target_os = "windows")]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 纯几何：计算展开态贴边微签栏在工作区内的裁剪后物理尺寸（供停靠定位与拖拽预计算共用）
+pub fn compute_edge_dock_physical_size(
+    work: PhysicalRect,
+    scale: f32,
+    side: DockSide,
+    width_px: f32,
+    height_px: f32,
+) -> (i32, i32) {
+    let gap = (EDGE_DOCK_SCREEN_GAP_PX * scale).round() as i32;
+    if side.is_horizontal() {
+        let max_w = ((work.width as f32) * 0.88).round().max(120.0 * scale) as i32;
+        let min_w = (96.0 * scale).round() as i32;
+        let width = ((width_px * scale).round() as i32).clamp(min_w, max_w.max(min_w));
+        let min_h = (40.0 * scale).round() as i32;
+        let max_h = (work.height - gap * 2).max(min_h);
+        let height = ((height_px * scale).round() as i32).clamp(min_h, max_h);
+        (width, height)
+    } else {
+        let width = (width_px * scale).round() as i32;
+        let max_h = ((work.height as f32) * 0.84).round() as i32;
+        let min_h = (64.0 * scale).round() as i32;
+        let height = ((height_px * scale).round() as i32).clamp(min_h, max_h.max(min_h));
+        (width, height)
+    }
+}
+
 /// 纯几何：计算四边展开态微签栏矩形（含 `4px` 悬浮圆角边距，横竖自适应，严格钳制于 rcWork 内）
 pub fn compute_edge_dock_rect_in_work(
     work: PhysicalRect,
@@ -139,13 +177,8 @@ pub fn compute_edge_dock_rect_in_work(
     saved_y: Option<i32>,
 ) -> PhysicalRect {
     let gap = (EDGE_DOCK_SCREEN_GAP_PX * scale).round() as i32;
+    let (width, height) = compute_edge_dock_physical_size(work, scale, side, width_px, height_px);
     if side.is_horizontal() {
-        let max_w = ((work.width as f32) * 0.88).round().max(120.0 * scale) as i32;
-        let min_w = (96.0 * scale).round() as i32;
-        let width = ((width_px * scale).round() as i32).clamp(min_w, max_w.max(min_w));
-        let max_h = (work.height - gap * 2).max(40);
-        let height =
-            ((height_px * scale).round() as i32).clamp((40.0 * scale).round() as i32, max_h);
         let min_x = work.x + gap;
         let max_x = (work.right() - width - gap).max(min_x);
         let default_x = (work.x + (work.width - width) / 2).clamp(min_x, max_x);
@@ -164,10 +197,6 @@ pub fn compute_edge_dock_rect_in_work(
             height,
         }
     } else {
-        let width = (width_px * scale).round() as i32;
-        let max_h = ((work.height as f32) * 0.84).round() as i32;
-        let min_h = (64.0 * scale).round() as i32;
-        let height = ((height_px * scale).round() as i32).clamp(min_h, max_h.max(min_h));
         let x = match side {
             DockSide::Left => work.x + gap,
             DockSide::Right => (work.right() - width - gap).max(work.x + gap),
@@ -190,7 +219,19 @@ pub fn compute_edge_dock_rect_in_work(
     }
 }
 
-/// 贴边微签栏矩形（支持四边横竖自适应与 `4px` 悬浮圆角边距）
+/// 优先解析当前鼠标光标所在显示器的工作区与 DPI（多屏 / 远程控制虚拟屏弹窗跟随光标），不可用时回退窗口屏与主屏
+fn active_cursor_work_and_scale(fallback_hwnd: isize) -> Option<(PhysicalRect, f32)> {
+    if let Some((cx, cy)) = win32::get_cursor_screen_pos()
+        && let Some(work) = win32::get_work_area_at_point(cx, cy)
+    {
+        let scale = win32::dpi_scale_at_point(cx, cy, fallback_hwnd);
+        return Some((work, scale));
+    }
+    let work = win32::get_work_area(fallback_hwnd).or_else(win32::get_primary_work_area)?;
+    Some((work, win32::dpi_scale(fallback_hwnd)))
+}
+
+/// 贴边微签栏矩形（支持四边横竖自适应与 `4px` 悬浮圆角边距；`prefer_cursor_monitor` 或屏外时自动迁至光标所在屏，并丢弃跨屏失配的旧坐标）
 pub fn compute_edge_dock_rect(
     hwnd: isize,
     side: DockSide,
@@ -198,11 +239,21 @@ pub fn compute_edge_dock_rect(
     height_px: f32,
     saved_x: Option<i32>,
     saved_y: Option<i32>,
+    prefer_cursor_monitor: bool,
 ) -> Option<PhysicalRect> {
-    let work = win32::get_work_area(hwnd)?;
-    let scale = win32::dpi_scale(hwnd);
+    let (work, scale) = if !prefer_cursor_monitor
+        && let Some(work) = win32::get_work_area(hwnd)
+        && win32::get_client_screen_rect(hwnd).is_some_and(|rect| rect.intersects(work))
+    {
+        (work, win32::dpi_scale(hwnd))
+    } else {
+        active_cursor_work_and_scale(hwnd)?
+    };
+    // 跨屏迁移时，旧屏保存的绝对物理坐标不在目标工作区内则回退新屏默认居中位置，避免被硬钳到边缘死角
+    let eff_x = saved_x.filter(|&x| x >= work.x && x < work.right());
+    let eff_y = saved_y.filter(|&y| y >= work.y && y < work.bottom());
     Some(compute_edge_dock_rect_in_work(
-        work, scale, side, width_px, height_px, saved_x, saved_y,
+        work, scale, side, width_px, height_px, eff_x, eff_y,
     ))
 }
 
@@ -339,10 +390,13 @@ pub fn compute_panel_beside_edge_rect(
         }
     };
     Some(PhysicalRect {
-        x: raw_x.clamp(work.x + margin, (work.right() - width - margin).max(work.x)),
+        x: raw_x.clamp(
+            work.x + margin,
+            (work.right() - width - margin).max(work.x + margin),
+        ),
         y: raw_y.clamp(
             work.y + margin,
-            (work.bottom() - height - margin).max(work.y),
+            (work.bottom() - height - margin).max(work.y + margin),
         ),
         width,
         height,
@@ -402,10 +456,13 @@ pub fn compute_edge_tooltip_rect_in_work(
     };
 
     PhysicalRect {
-        x: raw_x.clamp(work.x + margin, (work.right() - tip_w - margin).max(work.x)),
+        x: raw_x.clamp(
+            work.x + margin,
+            (work.right() - tip_w - margin).max(work.x + margin),
+        ),
         y: raw_y.clamp(
             work.y + margin,
-            (work.bottom() - tip_h - margin).max(work.y),
+            (work.bottom() - tip_h - margin).max(work.y + margin),
         ),
         width: tip_w,
         height: tip_h,
@@ -436,14 +493,13 @@ pub fn compute_edge_tooltip_rect(
     ))
 }
 
-/// 托盘快捷浮层矩形：主工作区右下角时钟上方 12px、右侧内缩 12px
+/// 托盘快捷浮层矩形：优先跟随当前光标所在显示器（兼容远控虚拟屏）右下角，回退主屏
 pub fn compute_tray_flyout_rect(
     hwnd: isize,
     width_px: f32,
     height_px: f32,
 ) -> Option<PhysicalRect> {
-    let work = win32::get_primary_work_area().or_else(|| win32::get_work_area(hwnd))?;
-    let scale = win32::dpi_scale(hwnd);
+    let (work, scale) = active_cursor_work_and_scale(hwnd)?;
     let margin = (TRAY_FLYOUT_MARGIN_PX * scale).round() as i32;
     let width = ((width_px * scale).round() as i32).min((work.width - margin * 2).max(300));
     let height = ((height_px * scale).round() as i32).min((work.height as f32 * 0.78) as i32);
@@ -455,14 +511,13 @@ pub fn compute_tray_flyout_rect(
     })
 }
 
-/// 常规居中悬浮窗口矩形（用于独立主面板与 680×520 设置页，不与屏幕边缘微签栏重叠）
+/// 常规居中悬浮窗口矩形（用于独立主面板与 680×520 设置页，优先跟随当前光标所在显示器）
 pub fn compute_centered_panel_rect(
     hwnd: isize,
     width_px: f32,
     height_px: f32,
 ) -> Option<PhysicalRect> {
-    let work = win32::get_work_area(hwnd).or_else(win32::get_primary_work_area)?;
-    let scale = win32::dpi_scale(hwnd);
+    let (work, scale) = active_cursor_work_and_scale(hwnd)?;
     let width = ((width_px * scale).round() as i32).min(work.width);
     let height = ((height_px * scale).round() as i32).min((work.height as f32 * 0.88) as i32);
     Some(PhysicalRect {

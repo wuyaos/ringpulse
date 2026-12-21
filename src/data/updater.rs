@@ -299,6 +299,21 @@ pub enum UpdateCommand {
     },
 }
 
+impl UpdateEvent {
+    pub fn op_id(&self) -> u64 {
+        match self {
+            Self::Checking { op_id, .. }
+            | Self::UpToDate { op_id, .. }
+            | Self::UpdateAvailable { op_id, .. }
+            | Self::CheckFailed { op_id, .. }
+            | Self::DownloadProgress { op_id, .. }
+            | Self::DownloadCancelled { op_id }
+            | Self::DownloadFailed { op_id, .. }
+            | Self::LaunchingInstaller { op_id, .. } => *op_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum UpdateEvent {
     Checking {
@@ -440,22 +455,7 @@ pub(crate) fn detect_install_kind_from(
     InstallKind::Portable
 }
 
-pub fn normalize_proxy_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.contains("://") {
-        Some(trimmed.to_string())
-    } else {
-        Some(format!("http://{trimmed}"))
-    }
-}
-
-pub fn is_supported_http_proxy(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
-}
+use crate::data::config::{is_supported_http_proxy, normalize_proxy_url};
 
 /// 按更新配置解析最终代理地址：`System` 模式自动跳过不支持的 `socks*` 环境变量并回退至 Windows HTTP 系统代理
 pub fn resolve_update_proxy(
@@ -469,31 +469,7 @@ pub fn resolve_update_proxy(
             .custom_proxy_url
             .as_deref()
             .and_then(normalize_proxy_url),
-        ProxyMode::System => kettu_proxy
-            .and_then(normalize_proxy_url)
-            .filter(|url| is_supported_http_proxy(url))
-            .or_else(|| {
-                [
-                    "HTTPS_PROXY",
-                    "https_proxy",
-                    "HTTP_PROXY",
-                    "http_proxy",
-                    "ALL_PROXY",
-                    "all_proxy",
-                ]
-                .into_iter()
-                .find_map(|key| {
-                    std::env::var(key)
-                        .ok()
-                        .and_then(|val| normalize_proxy_url(&val))
-                        .filter(|url| is_supported_http_proxy(url))
-                })
-            })
-            .or_else(|| {
-                windows_proxy
-                    .and_then(normalize_proxy_url)
-                    .filter(|url| is_supported_http_proxy(url))
-            }),
+        ProxyMode::System => crate::data::config::resolve_system_proxy(kettu_proxy, windows_proxy),
     }
 }
 
@@ -729,6 +705,31 @@ fn stage_portable_binary(
     }
 }
 
+enum DownloadAbort {
+    Cancelled,
+    Failed(String),
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// 下载新版本资产、强制 SHA-256 校验（Fail-Closed）、响应即时取消并拉起安全升级脚本
 pub async fn download_and_apply_update(
     op_id: u64,
@@ -738,61 +739,49 @@ pub async fn download_and_apply_update(
     cancel: UpdateCancelToken,
     event_tx: &async_channel::Sender<UpdateEvent>,
 ) {
-    let Some(asset) = release.preferred_asset(install_kind) else {
-        let _ = event_tx
-            .send(UpdateEvent::DownloadFailed {
-                op_id,
-                message: "该版本未包含可用的 Windows 安装包或便携版产物".to_string(),
-            })
-            .await;
-        return;
+    let event = match run_download_and_apply(op_id, config, release, install_kind, cancel, event_tx)
+        .await
+    {
+        Ok(()) => UpdateEvent::LaunchingInstaller {
+            op_id,
+            version: release.version.clone(),
+        },
+        Err(DownloadAbort::Cancelled) => UpdateEvent::DownloadCancelled { op_id },
+        Err(DownloadAbort::Failed(message)) => UpdateEvent::DownloadFailed { op_id, message },
     };
-    let Some(clean_name) = sanitize_asset_filename(&asset.name) else {
-        let _ = event_tx
-            .send(UpdateEvent::DownloadFailed {
-                op_id,
-                message: "安装包文件名校验失败，已中止升级".to_string(),
-            })
-            .await;
-        return;
-    };
+    let _ = event_tx.send(event).await;
+}
+
+async fn run_download_and_apply(
+    op_id: u64,
+    config: &UpdateConfig,
+    release: &ReleaseInfo,
+    install_kind: InstallKind,
+    cancel: UpdateCancelToken,
+    event_tx: &async_channel::Sender<UpdateEvent>,
+) -> Result<(), DownloadAbort> {
+    fn fail(msg: impl Into<String>) -> DownloadAbort {
+        DownloadAbort::Failed(msg.into())
+    }
+    let asset = release
+        .preferred_asset(install_kind)
+        .ok_or_else(|| fail("该版本未包含可用的 Windows 安装包或便携版产物"))?;
+    let clean_name = sanitize_asset_filename(&asset.name)
+        .ok_or_else(|| fail("安装包文件名校验失败，已中止升级"))?;
     if !is_allowed_github_https_url(&asset.download_url) {
-        let _ = event_tx
-            .send(UpdateEvent::DownloadFailed {
-                op_id,
-                message: "下载地址不在受信任的 GitHub 域名白名单内，已中止升级".to_string(),
-            })
-            .await;
-        return;
+        return Err(fail("下载地址不在受信任的 GitHub 域名白名单内，已中止升级"));
     }
 
     // Fail-Closed：缺少 SHA256SUMS.txt 严禁静默跳过校验直接执行二进制
-    let Some(sums_asset) = &release.checksums_asset else {
-        let _ = event_tx
-            .send(UpdateEvent::DownloadFailed {
-                op_id,
-                message: "该版本缺少 SHA256SUMS.txt 校验文件，为保障安全已中止自动升级".to_string(),
-            })
-            .await;
-        return;
-    };
+    let sums_asset = release
+        .checksums_asset
+        .as_ref()
+        .ok_or_else(|| fail("该版本缺少 SHA256SUMS.txt 校验文件，为保障安全已中止自动升级"))?;
     if !is_allowed_github_https_url(&sums_asset.download_url) {
-        let _ = event_tx
-            .send(UpdateEvent::DownloadFailed {
-                op_id,
-                message: "校验文件地址不在 GitHub 域名白名单内，已中止升级".to_string(),
-            })
-            .await;
-        return;
+        return Err(fail("校验文件地址不在 GitHub 域名白名单内，已中止升级"));
     }
     if asset.size > MAX_UPDATE_DOWNLOAD_BYTES {
-        let _ = event_tx
-            .send(UpdateEvent::DownloadFailed {
-                op_id,
-                message: "安装包体积超出安全上限（256 MB），已中止下载".to_string(),
-            })
-            .await;
-        return;
+        return Err(fail("安装包体积超出安全上限（256 MB），已中止下载"));
     }
 
     let effective_kind = if clean_name.to_ascii_lowercase().ends_with("-setup.exe") {
@@ -802,15 +791,7 @@ pub async fn download_and_apply_update(
     };
 
     let proxy_url = resolve_live_update_proxy(config);
-    let client = match build_update_client(proxy_url.as_deref(), 600) {
-        Ok(c) => c,
-        Err(message) => {
-            let _ = event_tx
-                .send(UpdateEvent::DownloadFailed { op_id, message })
-                .await;
-            return;
-        }
-    };
+    let client = build_update_client(proxy_url.as_deref(), 600).map_err(fail)?;
 
     // 1. 拉取并解析 SHA256SUMS.txt（支持即时取消）
     let _ = event_tx
@@ -822,213 +803,95 @@ pub async fn download_and_apply_update(
         })
         .await;
     let sums_resp = tokio::select! {
-        _ = cancel.cancelled() => {
-            let _ = event_tx.send(UpdateEvent::DownloadCancelled { op_id }).await;
-            return;
-        }
+        _ = cancel.cancelled() => return Err(DownloadAbort::Cancelled),
         res = client.get(&sums_asset.download_url).send() => res,
-    };
-    let sums_text = match sums_resp {
-        Ok(resp) if resp.status().is_success() => tokio::select! {
-            _ = cancel.cancelled() => {
-                let _ = event_tx.send(UpdateEvent::DownloadCancelled { op_id }).await;
-                return;
-            }
-            res = resp.text() => res.map_err(|err| format!("读取 SHA256SUMS.txt 失败: {}", err.without_url())),
-        },
-        Ok(resp) => Err(format!(
+    }
+    .map_err(|err| fail(format_network_error(err, proxy_url.as_deref())))?;
+    if !sums_resp.status().is_success() {
+        return Err(fail(format!(
             "下载 SHA256SUMS.txt 失败（HTTP {}）",
-            resp.status().as_u16()
-        )),
-        Err(err) => Err(format_network_error(err, proxy_url.as_deref())),
-    };
-    let expected_sha256 = match sums_text {
-        Ok(text) => match parse_sha256_for_file(&text, &clean_name) {
-            Some(hash) => hash,
-            None => {
-                let _ = event_tx
-                    .send(UpdateEvent::DownloadFailed {
-                        op_id,
-                        message: format!("SHA256SUMS.txt 中未找到 {clean_name} 的校验值"),
-                    })
-                    .await;
-                return;
-            }
-        },
-        Err(message) => {
-            let _ = event_tx
-                .send(UpdateEvent::DownloadFailed { op_id, message })
-                .await;
-            return;
-        }
-    };
+            sums_resp.status().as_u16()
+        )));
+    }
+    let sums_text = tokio::select! {
+        _ = cancel.cancelled() => return Err(DownloadAbort::Cancelled),
+        res = sums_resp.text() => res,
+    }
+    .map_err(|err| fail(format!("读取 SHA256SUMS.txt 失败: {}", err.without_url())))?;
+    let expected_sha256 = parse_sha256_for_file(&sums_text, &clean_name)
+        .ok_or_else(|| fail(format!("SHA256SUMS.txt 中未找到 {clean_name} 的校验值")))?;
 
     // 2. 准备按 op_id 隔离的临时文件并清理历史残留
     let temp_dir = std::env::temp_dir().join("ringpulse-update");
-    if let Err(err) = fs::create_dir_all(&temp_dir) {
-        let _ = event_tx
-            .send(UpdateEvent::DownloadFailed {
-                op_id,
-                message: format!("创建更新临时目录失败: {err}"),
-            })
-            .await;
-        return;
-    }
+    fs::create_dir_all(&temp_dir).map_err(|err| fail(format!("创建更新临时目录失败: {err}")))?;
     cleanup_stale_update_files(&temp_dir);
     let part_path = temp_dir.join(format!("{clean_name}.{op_id}.part"));
     let final_path = temp_dir.join(format!("{clean_name}.{op_id}.exe"));
     let _ = fs::remove_file(&part_path);
     let _ = fs::remove_file(&final_path);
 
-    let download_resp = tokio::select! {
-        _ = cancel.cancelled() => {
-            let _ = event_tx.send(UpdateEvent::DownloadCancelled { op_id }).await;
-            return;
-        }
+    let mut resp = tokio::select! {
+        _ = cancel.cancelled() => return Err(DownloadAbort::Cancelled),
         res = client.get(&asset.download_url).send() => res,
-    };
-    let mut resp = match download_resp {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            let _ = event_tx
-                .send(UpdateEvent::DownloadFailed {
-                    op_id,
-                    message: format!("下载安装包失败（HTTP {}）", r.status().as_u16()),
-                })
-                .await;
-            return;
-        }
-        Err(err) => {
-            let _ = event_tx
-                .send(UpdateEvent::DownloadFailed {
-                    op_id,
-                    message: format_network_error(err, proxy_url.as_deref()),
-                })
-                .await;
-            return;
-        }
-    };
+    }
+    .map_err(|err| fail(format_network_error(err, proxy_url.as_deref())))?;
+    if !resp.status().is_success() {
+        return Err(fail(format!(
+            "下载安装包失败（HTTP {}）",
+            resp.status().as_u16()
+        )));
+    }
 
     let total_bytes = resp
         .content_length()
         .or_else(|| (asset.size > 0).then_some(asset.size));
     if total_bytes.is_some_and(|len| len > MAX_UPDATE_DOWNLOAD_BYTES) {
-        let _ = event_tx
-            .send(UpdateEvent::DownloadFailed {
-                op_id,
-                message: "响应内容体积超出安全上限（256 MB），已中止下载".to_string(),
-            })
-            .await;
-        return;
+        return Err(fail("响应内容体积超出安全上限（256 MB），已中止下载"));
     }
 
-    let mut file = match File::create(&part_path) {
-        Ok(f) => f,
-        Err(err) => {
-            let _ = event_tx
-                .send(UpdateEvent::DownloadFailed {
-                    op_id,
-                    message: format!("写入临时文件失败: {err}"),
-                })
-                .await;
-            return;
-        }
-    };
-
+    let mut part_guard = TempFileGuard::new(part_path.clone());
     let mut downloaded: u64 = 0;
-    let mut last_emit: Option<Instant> = None;
-    loop {
-        let next_chunk = tokio::select! {
-            _ = cancel.cancelled() => {
-                drop(file);
-                let _ = fs::remove_file(&part_path);
-                let _ = event_tx.send(UpdateEvent::DownloadCancelled { op_id }).await;
-                return;
+    {
+        let mut file =
+            File::create(&part_path).map_err(|err| fail(format!("写入临时文件失败: {err}")))?;
+        let mut last_emit: Option<Instant> = None;
+        loop {
+            let chunk_opt = tokio::select! {
+                _ = cancel.cancelled() => return Err(DownloadAbort::Cancelled),
+                res = resp.chunk() => res,
             }
-            res = resp.chunk() => res,
-        };
-        match next_chunk {
-            Ok(Some(chunk)) => {
-                downloaded = downloaded.saturating_add(chunk.len() as u64);
-                if downloaded > MAX_UPDATE_DOWNLOAD_BYTES {
-                    drop(file);
-                    let _ = fs::remove_file(&part_path);
-                    let _ = event_tx
-                        .send(UpdateEvent::DownloadFailed {
-                            op_id,
-                            message: "下载体积超出安全上限（256 MB），已清理临时文件".to_string(),
-                        })
-                        .await;
-                    return;
-                }
-                if let Err(err) = file.write_all(&chunk) {
-                    drop(file);
-                    let _ = fs::remove_file(&part_path);
-                    let _ = event_tx
-                        .send(UpdateEvent::DownloadFailed {
-                            op_id,
-                            message: format!("磁盘写入失败: {err}"),
-                        })
-                        .await;
-                    return;
-                }
-                if last_emit.is_none_or(|ts| ts.elapsed() >= Duration::from_millis(120)) {
-                    last_emit = Some(Instant::now());
-                    let _ = event_tx
-                        .send(UpdateEvent::DownloadProgress {
-                            op_id,
-                            downloaded_bytes: downloaded,
-                            total_bytes,
-                            stage: "下载中",
-                        })
-                        .await;
-                }
+            .map_err(|err| fail(format_network_error(err, proxy_url.as_deref())))?;
+            let Some(chunk) = chunk_opt else {
+                break;
+            };
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_UPDATE_DOWNLOAD_BYTES {
+                return Err(fail("下载体积超出安全上限（256 MB），已清理临时文件"));
             }
-            Ok(None) => break,
-            Err(err) => {
-                drop(file);
-                let _ = fs::remove_file(&part_path);
+            file.write_all(&chunk)
+                .map_err(|err| fail(format!("磁盘写入失败: {err}")))?;
+            if last_emit.is_none_or(|ts| ts.elapsed() >= Duration::from_millis(120)) {
+                last_emit = Some(Instant::now());
                 let _ = event_tx
-                    .send(UpdateEvent::DownloadFailed {
+                    .send(UpdateEvent::DownloadProgress {
                         op_id,
-                        message: format_network_error(err, proxy_url.as_deref()),
+                        downloaded_bytes: downloaded,
+                        total_bytes,
+                        stage: "下载中",
                     })
                     .await;
-                return;
             }
         }
+        if downloaded == 0 {
+            return Err(fail("下载内容为空，已中止升级"));
+        }
+        file.flush()
+            .map_err(|err| fail(format!("刷新临时文件落盘失败: {err}")))?;
     }
-    if downloaded == 0 {
-        drop(file);
-        let _ = fs::remove_file(&part_path);
-        let _ = event_tx
-            .send(UpdateEvent::DownloadFailed {
-                op_id,
-                message: "下载内容为空，已中止升级".to_string(),
-            })
-            .await;
-        return;
-    }
-    if let Err(err) = file.flush() {
-        drop(file);
-        let _ = fs::remove_file(&part_path);
-        let _ = event_tx
-            .send(UpdateEvent::DownloadFailed {
-                op_id,
-                message: format!("刷新临时文件落盘失败: {err}"),
-            })
-            .await;
-        return;
-    }
-    drop(file);
 
     // 3. 强制 SHA-256 校验（并在校验前后复核取消状态，防止取消后强行升级退出）
     if cancel.is_cancelled() {
-        let _ = fs::remove_file(&part_path);
-        let _ = event_tx
-            .send(UpdateEvent::DownloadCancelled { op_id })
-            .await;
-        return;
+        return Err(DownloadAbort::Cancelled);
     }
     let _ = event_tx
         .send(UpdateEvent::DownloadProgress {
@@ -1044,100 +907,44 @@ pub async fn download_and_apply_update(
         .ok()
         .and_then(Result::ok);
     if cancel.is_cancelled() {
-        let _ = fs::remove_file(&part_path);
-        let _ = event_tx
-            .send(UpdateEvent::DownloadCancelled { op_id })
-            .await;
-        return;
+        return Err(DownloadAbort::Cancelled);
     }
     if actual.as_deref() != Some(expected_sha256.as_str()) {
-        let _ = fs::remove_file(&part_path);
-        let _ = event_tx
-            .send(UpdateEvent::DownloadFailed {
-                op_id,
-                message: "安装包 SHA-256 校验未通过，已自动清理临时文件".to_string(),
-            })
-            .await;
-        return;
+        return Err(fail("安装包 SHA-256 校验未通过，已自动清理临时文件"));
     }
 
-    if let Err(err) = fs::rename(&part_path, &final_path) {
-        let _ = fs::remove_file(&part_path);
-        let _ = event_tx
-            .send(UpdateEvent::DownloadFailed {
-                op_id,
-                message: format!("准备升级文件失败: {err}"),
-            })
-            .await;
-        return;
-    }
+    fs::rename(&part_path, &final_path).map_err(|err| fail(format!("准备升级文件失败: {err}")))?;
+    part_guard.disarm();
+    let mut final_guard = TempFileGuard::new(final_path.clone());
 
-    let Ok(current_exe) = std::env::current_exe() else {
-        let _ = fs::remove_file(&final_path);
-        let _ = event_tx
-            .send(UpdateEvent::DownloadFailed {
-                op_id,
-                message: "无法获取当前程序路径".to_string(),
-            })
-            .await;
-        return;
-    };
-
+    let current_exe = std::env::current_exe().map_err(|_| fail("无法获取当前程序路径"))?;
     if cancel.is_cancelled() {
-        let _ = fs::remove_file(&final_path);
-        let _ = event_tx
-            .send(UpdateEvent::DownloadCancelled { op_id })
-            .await;
-        return;
+        return Err(DownloadAbort::Cancelled);
     }
 
-    let launch_res = match effective_kind {
+    match effective_kind {
         InstallKind::Installer => {
             let preferred_launch_exe = read_inno_install_location()
                 .map(|dir| dir.join("ringpulse.exe"))
                 .unwrap_or_else(|| current_exe.clone());
-            let res = launch_installer_upgrade(&final_path, &preferred_launch_exe, &current_exe);
-            if res.is_err() {
-                let _ = fs::remove_file(&final_path);
-            }
-            res
+            launch_installer_upgrade(&final_path, &preferred_launch_exe, &current_exe)
+                .map_err(fail)?;
+            final_guard.disarm();
         }
         InstallKind::Portable => {
-            match stage_portable_binary(&final_path, &current_exe, &release.version, op_id) {
-                Ok(staged_path) => {
-                    if cancel.is_cancelled() {
-                        let _ = fs::remove_file(&staged_path);
-                        let _ = event_tx
-                            .send(UpdateEvent::DownloadCancelled { op_id })
-                            .await;
-                        return;
-                    }
-                    let res = launch_portable_self_replace(&staged_path, &current_exe);
-                    if res.is_err() {
-                        let _ = fs::remove_file(&staged_path);
-                    }
-                    res
-                }
-                Err(msg) => Err(msg),
+            let staged_path =
+                stage_portable_binary(&final_path, &current_exe, &release.version, op_id)
+                    .map_err(fail)?;
+            final_guard.disarm();
+            let mut staged_guard = TempFileGuard::new(staged_path.clone());
+            if cancel.is_cancelled() {
+                return Err(DownloadAbort::Cancelled);
             }
-        }
-    };
-
-    match launch_res {
-        Ok(()) => {
-            let _ = event_tx
-                .send(UpdateEvent::LaunchingInstaller {
-                    op_id,
-                    version: release.version.clone(),
-                })
-                .await;
-        }
-        Err(message) => {
-            let _ = event_tx
-                .send(UpdateEvent::DownloadFailed { op_id, message })
-                .await;
+            launch_portable_self_replace(&staged_path, &current_exe).map_err(fail)?;
+            staged_guard.disarm();
         }
     }
+    Ok(())
 }
 
 pub fn should_auto_check_now(config: &UpdateConfig, now_secs: i64) -> bool {

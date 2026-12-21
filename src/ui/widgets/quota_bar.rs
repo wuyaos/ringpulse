@@ -6,8 +6,6 @@ use gpui_kit::base::motion::spring;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-#[cfg(test)]
-use crate::data::model::{AccountQuota, AgyPoolView, ProviderKind};
 use crate::data::model::{MotionMode, PanelMaterial, QuotaPool, QuotaWindow, ViewMode};
 use crate::ui::color_ladder::{resolve_bar_color, resolve_countdown_color, resolve_pct_text_color};
 use crate::ui::format::{
@@ -22,7 +20,6 @@ pub struct QuotaBarSpec {
     pub pool_name: Option<String>,
     pub window: QuotaWindow,
     pub is_long_window: bool,
-    pub highlighted_pool: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -35,7 +32,7 @@ pub struct QuotaBarStyle {
     pub enable_tooltips: bool,
 }
 
-/// 单个「上字下条」胶囊进度条（含 260ms 同频过渡与精确重置时间 Tooltip）
+/// 单个「上字下条」胶囊进度条（跟随 `motion_mode` 弹簧过渡，含精确重置时间 Tooltip）
 pub fn render_quota_bar(
     id_prefix: &'static str,
     element_idx: usize,
@@ -110,32 +107,14 @@ pub fn render_quota_bar(
                         .flex()
                         .items_center()
                         .gap(px(4.0))
-                        .when(spec.highlighted_pool, |row| {
-                            row.child(
-                                div()
-                                    .w(px(5.0))
-                                    .h(px(5.0))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(theme::accent_blue()),
-                            )
-                        })
                         .child(
                             div()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_size(px(title_size_px))
-                                .font_weight(if spec.highlighted_pool {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if spec.highlighted_pool {
-                                    theme::text_primary()
-                                } else {
-                                    theme::text_secondary()
-                                })
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary())
                                 .child(spec.title.clone()),
                         ),
                 )
@@ -261,39 +240,6 @@ pub fn format_quota_bar_title(
     }
 }
 
-#[cfg(test)]
-pub fn collect_quota_bar_specs(
-    quota: &AccountQuota,
-    view_mode: ViewMode,
-    highlight_agy_pool: Option<AgyPoolView>,
-) -> Vec<QuotaBarSpec> {
-    let mut specs = Vec::new();
-    for pool in &quota.pools {
-        let highlighted_pool = quota.provider == ProviderKind::Antigravity
-            && highlight_agy_pool
-                .is_some_and(|view| view.matches_pool_name(pool.pool_name.as_deref()));
-        if let Some(short_win) = pool.short_window.as_ref() {
-            specs.push(QuotaBarSpec {
-                title: format_quota_bar_title(pool.pool_name.as_deref(), short_win, view_mode),
-                pool_name: pool.pool_name.clone(),
-                window: short_win.clone(),
-                is_long_window: false,
-                highlighted_pool,
-            });
-        }
-        if let Some(long_win) = pool.long_window.as_ref() {
-            specs.push(QuotaBarSpec {
-                title: format_quota_bar_title(pool.pool_name.as_deref(), long_win, view_mode),
-                pool_name: pool.pool_name.clone(),
-                window: long_win.clone(),
-                is_long_window: true,
-                highlighted_pool,
-            });
-        }
-    }
-    specs
-}
-
 /// 收集单个额度池的全部进度条规格（供主面板/悬停卡片/托盘浮层按池左环右条精准对齐）
 pub fn collect_single_pool_bar_specs(pool: &QuotaPool, view_mode: ViewMode) -> Vec<QuotaBarSpec> {
     let mut specs = Vec::with_capacity(2);
@@ -303,7 +249,6 @@ pub fn collect_single_pool_bar_specs(pool: &QuotaPool, view_mode: ViewMode) -> V
             pool_name: pool.pool_name.clone(),
             window: short_win.clone(),
             is_long_window: false,
-            highlighted_pool: false,
         });
     }
     if let Some(long_win) = pool.long_window.as_ref() {
@@ -312,7 +257,6 @@ pub fn collect_single_pool_bar_specs(pool: &QuotaPool, view_mode: ViewMode) -> V
             pool_name: pool.pool_name.clone(),
             window: long_win.clone(),
             is_long_window: true,
-            highlighted_pool: false,
         });
     }
     specs

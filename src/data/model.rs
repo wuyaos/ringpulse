@@ -407,6 +407,13 @@ pub struct AccountConfig {
 }
 
 impl AccountConfig {
+    /// 是否为 Kettu 命名隔离实例（`instance_key` 含 `~`，如 `antigravity~work`）
+    pub fn is_isolated_instance(&self) -> bool {
+        self.instance_key
+            .as_deref()
+            .is_some_and(|key| key.contains('~'))
+    }
+
     pub fn new_blank(sequence_num: usize) -> Self {
         static BLANK_ACCOUNT_SEQ: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
@@ -464,7 +471,7 @@ pub struct AppearanceConfig {
     pub material: PanelMaterial,
     #[serde(default = "default_backdrop_opacity_pct")]
     pub backdrop_opacity_pct: u8,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing)]
     pub animations: bool,
     #[serde(default)]
     pub motion_mode: MotionMode,
@@ -490,8 +497,6 @@ pub struct AppearanceConfig {
     pub center_pct_mode: CenterPctMode,
     #[serde(default = "default_auto_poll_secs")]
     pub auto_poll_secs: u64,
-    #[serde(default)]
-    pub edge_hover_peek: bool,
     #[serde(default)]
     pub edge_auto_hide: bool,
     #[serde(default = "default_autohide_delay_ms")]
@@ -527,7 +532,6 @@ impl Default for AppearanceConfig {
             dock_y: None,
             center_pct_mode: CenterPctMode::Bottleneck,
             auto_poll_secs: DEFAULT_AUTO_POLL_SECS,
-            edge_hover_peek: false,
             edge_auto_hide: false,
             edge_autohide_delay_ms: DEFAULT_AUTOHIDE_DELAY_MS,
             panel_auto_collapse_on_blur: true,

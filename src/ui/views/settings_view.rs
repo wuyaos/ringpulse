@@ -725,12 +725,7 @@ impl SettingsView {
                                         .items_center()
                                         .gap(px(8.0))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.flush_pending_text_inputs(cx);
-                                            this.clear_delete_confirm();
-                                            this.section = section;
-                                            this.toast = None;
-                                            this.toast_clear_task = None;
-                                            cx.notify();
+                                            this.select_section(section, cx);
                                         }))
                                         .child(Icon::new(icon).xsmall().text_color(icon_color))
                                         .child(
@@ -779,12 +774,7 @@ impl SettingsView {
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.flush_pending_text_inputs(cx);
-                                this.clear_delete_confirm();
-                                this.section = SettingsSection::About;
-                                this.toast = None;
-                                this.toast_clear_task = None;
-                                cx.notify();
+                                this.select_section(SettingsSection::About, cx);
                             }))
                             .child(
                                 div()

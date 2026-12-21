@@ -122,7 +122,7 @@ pub struct EdgeDockWindow {
     edge_wake_dwell_since: Option<Instant>,
     retract_cooldown_until: Option<Instant>,
     require_leave_wake_band: bool,
-    retract_animating: bool,
+    active_anim_seq: Option<u64>,
     autohide_task: Option<Task<()>>,
     hover_sync_task: Option<Task<()>>,
     hover_show_task: Option<Task<()>>,
@@ -174,7 +174,7 @@ impl EdgeDockWindow {
             edge_wake_dwell_since: None,
             retract_cooldown_until: None,
             require_leave_wake_band: false,
-            retract_animating: false,
+            active_anim_seq: None,
             autohide_task: None,
             hover_sync_task: None,
             hover_show_task: None,
@@ -421,12 +421,15 @@ impl EdgeDockWindow {
                 self.cancel_hover_tasks();
                 self.drag_poll_task = None;
                 self.drag = None;
-                self.retract_animating = false;
+                self.active_anim_seq = None;
                 self.visual_side_override = None;
                 self.fullscreen_task = None;
-                let _ = win32::next_edge_geometry_seq();
+                let seq = win32::next_edge_geometry_seq();
                 cx.foreground_executor()
                     .spawn(async move {
+                        if win32::current_edge_geometry_seq() != seq {
+                            return;
+                        }
                         win32::hide_window(hwnd);
                     })
                     .detach();
@@ -435,7 +438,7 @@ impl EdgeDockWindow {
         }
 
         // 抽屉动画或拖拽期间延后应用几何更新，但绝不吞掉 last_sync_gen，待结束瞬间自动补齐最新设置与账号变化
-        if self.retract_animating || self.drag.as_ref().is_some_and(|d| d.dragging) {
+        if self.is_animating() || self.drag.as_ref().is_some_and(|d| d.dragging) {
             self.sync_watchers(window, cx);
             return;
         }
@@ -466,9 +469,19 @@ impl EdgeDockWindow {
                 self.sync_watchers(window, cx);
                 return;
             }
+            let prefer_cursor_monitor = self.store.update(cx, |s, _| {
+                std::mem::take(&mut s.edge_snap_to_cursor_monitor)
+            });
             let (width_px, height_px) = self.compute_current_geometry(cx);
-            let computed_dock =
-                win32::compute_edge_dock_rect(hwnd, side, width_px, height_px, dock_x, dock_y);
+            let computed_dock = win32::compute_edge_dock_rect(
+                hwnd,
+                side,
+                width_px,
+                height_px,
+                dock_x,
+                dock_y,
+                prefer_cursor_monitor,
+            );
             if computed_dock.is_some() {
                 self.last_expanded_rect = computed_dock;
             }
@@ -487,6 +500,7 @@ impl EdgeDockWindow {
                     height_px,
                     dock_x,
                     dock_y,
+                    prefer_cursor_monitor,
                 }
             };
             let show_action = if fullscreen_hidden {
@@ -523,7 +537,7 @@ impl EdgeDockWindow {
         cx: &mut Context<Self>,
     ) {
         self.cancel_hover_tasks();
-        if self.store.read(cx).is_edge_retracted || self.retract_animating || self.drag.is_some() {
+        if self.store.read(cx).is_edge_retracted || self.is_animating() || self.drag.is_some() {
             return;
         }
         self.pressed_account_id = account_id;
@@ -662,6 +676,7 @@ impl EdgeDockWindow {
             edge_h,
             drag.orig_dock_x,
             drag.orig_dock_y,
+            false,
         );
         if rect.is_some() {
             self.last_expanded_rect = rect;
@@ -674,6 +689,20 @@ impl EdgeDockWindow {
         }
     }
 
+    fn is_animating(&self) -> bool {
+        self.active_anim_seq.is_some()
+    }
+
+    fn finish_anim(&mut self, seq: u64) -> bool {
+        if self.active_anim_seq == Some(seq) {
+            self.active_anim_seq = None;
+            self.visual_side_override = None;
+            true
+        } else {
+            false
+        }
+    }
+
     fn compute_physical_size_for_side(
         &self,
         side: DockSide,
@@ -682,19 +711,7 @@ impl EdgeDockWindow {
         cx: &App,
     ) -> (i32, i32) {
         let (logical_w, logical_h) = self.compute_geometry_for_side(side, cx);
-        if side.is_horizontal() {
-            let max_w = ((work.width as f32) * 0.88).round().max(120.0 * scale) as i32;
-            let w =
-                ((logical_w * scale).round() as i32).clamp((96.0 * scale).round() as i32, max_w);
-            let h = (logical_h * scale).round().max(40.0 * scale) as i32;
-            (w, h)
-        } else {
-            let w = (logical_w * scale).round() as i32;
-            let max_h = ((work.height as f32) * 0.84).round() as i32;
-            let min_h = (64.0 * scale).round() as i32;
-            let h = ((logical_h * scale).round() as i32).clamp(min_h, max_h.max(min_h));
-            (w, h)
-        }
+        crate::platform::compute_edge_dock_physical_size(work, scale, side, logical_w, logical_h)
     }
 
     /// 纯计算单帧四边拖拽几何（物理外框碰边 + 推边 + 光标吸附带，不直接调用 SetWindowPos，交由 VSync 泵在借用期外执行）
@@ -881,14 +898,14 @@ impl EdgeDockWindow {
                     )
                 })
                 .or_else(|| {
-                    win32::compute_edge_dock_rect(hwnd, side, edge_w, edge_h, dock_x, dock_y)
+                    win32::compute_edge_dock_rect(hwnd, side, edge_w, edge_h, dock_x, dock_y, false)
                 });
             if let Some(target) = target {
                 self.last_expanded_rect = Some(target);
-                self.retract_animating = true;
                 let work_bounds = target_work.or_else(|| win32::get_work_area(hwnd));
                 let start = current_rect.unwrap_or(target);
                 let seq = win32::next_edge_geometry_seq();
+                self.active_anim_seq = Some(seq);
                 // 磁吸落边始终采用无过冲的流畅减速曲线，贴合物理边界不反弹卡顿
                 let snap_mode = if motion_mode == MotionMode::Off {
                     MotionMode::Off
@@ -909,52 +926,30 @@ impl EdgeDockWindow {
                             },
                         );
                     }
-                    if snap_ms > 0 && (start.x != target.x || start.y != target.y) {
-                        let started = Instant::now();
-                        let total_ms = snap_ms as f32;
-                        let mut last_pos = (start.x, start.y);
-                        loop {
-                            if win32::current_edge_geometry_seq() != seq {
-                                let _ = weak_view.update(cx, |this, _| {
-                                    this.retract_animating = false;
-                                });
-                                return;
-                            }
-                            let progress =
-                                (started.elapsed().as_secs_f32() * 1000.0 / total_ms).min(1.0);
-                            let frame = win32::interpolate_rect_by_motion(
-                                start, target, progress, snap_mode, false,
-                            );
-                            // 磁吸回弹钳制在显示器工作区内，防止 Spring 过冲越出屏幕物理边缘
-                            let (fx, fy) = if let Some(work) = work_bounds {
-                                (
-                                    frame
-                                        .x
-                                        .clamp(work.x, (work.right() - target.width).max(work.x)),
-                                    frame
-                                        .y
-                                        .clamp(work.y, (work.bottom() - target.height).max(work.y)),
-                                )
-                            } else {
-                                (frame.x, frame.y)
-                            };
-                            if (fx, fy) != last_pos {
-                                win32::move_client_screen_pos(hwnd, fx, fy);
-                                last_pos = (fx, fy);
-                            }
-                            if progress >= 1.0 {
-                                break;
-                            }
-                            bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
-                        }
+                    let completed = if snap_ms > 0 && (start.x != target.x || start.y != target.y) {
+                        run_vsync_slide(
+                            hwnd,
+                            seq,
+                            start,
+                            target,
+                            snap_ms as f32,
+                            snap_mode,
+                            false,
+                            work_bounds,
+                            &bg_exec,
+                        )
+                        .await
                     } else {
                         win32::move_client_screen_pos(hwnd, target.x, target.y);
-                    }
-                    if win32::current_edge_geometry_seq() == seq {
+                        win32::current_edge_geometry_seq() == seq
+                    };
+                    if completed && win32::current_edge_geometry_seq() == seq {
                         win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
                     }
                     let _ = weak_view.update(cx, |this, cx| {
-                        this.retract_animating = false;
+                        if !this.finish_anim(seq) {
+                            return;
+                        }
                         if this.store.read(cx).edge_sync_gen != this.last_sync_gen {
                             this.store.update(cx, |_, cx| cx.notify());
                         } else {
@@ -984,7 +979,7 @@ impl EdgeDockWindow {
             }
             return;
         }
-        if self.drag.is_some() || self.retract_animating || is_context_menu_open() {
+        if self.drag.is_some() || self.is_animating() || is_context_menu_open() {
             return;
         }
         let panel_blocking = matches!(
@@ -1045,7 +1040,7 @@ impl EdgeDockWindow {
                 let _ = weak_view.update(cx, |this, cx| {
                     this.hover_show_task = None;
                     let blocked = this.drag.is_some()
-                        || this.retract_animating
+                        || this.is_animating()
                         || is_context_menu_open()
                         || matches!(
                             this.store.read(cx).panel_mode,
@@ -1064,7 +1059,7 @@ impl EdgeDockWindow {
     /// 2. 校验 `WindowFromPoint` 未被其他应用遮挡（非置顶模式下绝不隔窗误弹幽灵悬浮卡）；
     /// 3. 光标一旦移出贴边栏立即关闭单卡小窗，彻底根除无焦点工具窗漏发 `on_hover(false)` 导致小窗卡住与自动收起死锁！
     fn sync_hover_from_win32_cursor(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.drag.is_some() || self.retract_animating || is_context_menu_open() {
+        if self.drag.is_some() || self.is_animating() || is_context_menu_open() {
             self.clear_hover_immediately(cx);
             return false;
         }
@@ -1139,11 +1134,8 @@ impl EdgeDockWindow {
         let (needs_scroll, hit) = {
             let s = self.store.read(cx);
             let (visible, _) = filter_edge_dock_accounts(&s.quotas, collapse_idle);
-            let scrollable = if side.is_horizontal() {
-                visible.len() > 10
-            } else {
-                visible.len() > 7
-            };
+            let scrollable =
+                crate::ui::views::edge_dock::is_edge_dock_scrollable(visible.len(), side);
             let found = if scrollable {
                 None
             } else {
@@ -1181,7 +1173,7 @@ impl EdgeDockWindow {
     }
 
     pub fn wake_retracted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.store.read(cx).is_edge_retracted || self.retract_animating {
+        if !self.store.read(cx).is_edge_retracted || self.is_animating() {
             return;
         }
         self.edge_wake_dwell_since = None;
@@ -1195,7 +1187,7 @@ impl EdgeDockWindow {
             let s = self.store.read(cx);
             let panel_locked = s.panel_mode == PanelMode::Main && s.panel_opened_from_edge;
             !s.is_edge_retracted
-                && !self.retract_animating
+                && !self.is_animating()
                 && s.edge_should_be_visible()
                 && s.config.appearance.edge_auto_hide
                 && !panel_locked
@@ -1242,7 +1234,7 @@ impl EdgeDockWindow {
         };
         let (edge_w, edge_h) = self.compute_current_geometry(cx);
         let Some(dock_rect) =
-            win32::compute_edge_dock_rect(hwnd, side, edge_w, edge_h, dock_x, dock_y)
+            win32::compute_edge_dock_rect(hwnd, side, edge_w, edge_h, dock_x, dock_y, false)
         else {
             return;
         };
@@ -1257,7 +1249,8 @@ impl EdgeDockWindow {
                 .unwrap_or(tucked_pos);
         let offscreen_strip = compute_offscreen_tucked_rect(work, strip_rect, side, 0);
 
-        self.retract_animating = true;
+        let seq = win32::next_edge_geometry_seq();
+        self.active_anim_seq = Some(seq);
         if !to_retracted {
             self.last_retracted = false;
             window.set_background_appearance(theme::to_tool_window_bg_appearance(material));
@@ -1266,7 +1259,6 @@ impl EdgeDockWindow {
             window.refresh();
         }
 
-        let seq = win32::next_edge_geometry_seq();
         let duration_ms = win32::motion_window_duration_ms(motion_mode, to_retracted);
         let (slide_from, slide_to) = if to_retracted {
             let cur = win32::get_client_screen_rect(hwnd).unwrap_or(dock_rect);
@@ -1283,8 +1275,12 @@ impl EdgeDockWindow {
         cx.spawn_in(window, async move |weak_view, cx| {
             let bg_exec = cx.background_executor().clone();
             if win32::current_edge_geometry_seq() != seq {
-                let _ = weak_view.update(cx, |this, _| {
-                    this.retract_animating = false;
+                let _ = weak_view.update_in(cx, |this, window, cx| {
+                    if this.finish_anim(seq)
+                        && this.store.read(cx).edge_sync_gen != this.last_sync_gen
+                    {
+                        this.sync_native_window(window, cx);
+                    }
                 });
                 return;
             }
@@ -1301,33 +1297,28 @@ impl EdgeDockWindow {
                         MotionMode::Fluent | MotionMode::Spring => 65.0_f32,
                         MotionMode::Off => 0.0_f32,
                     };
-                    if tuck_ms > 0.0 {
-                        let started = Instant::now();
-                        let mut last_pos = (cur_strip.x, cur_strip.y);
-                        loop {
-                            if win32::current_edge_geometry_seq() != seq {
-                                let _ = weak_view.update(cx, |this, _| {
-                                    this.retract_animating = false;
-                                });
-                                return;
+                    if tuck_ms > 0.0
+                        && !run_vsync_slide(
+                            hwnd,
+                            seq,
+                            cur_strip,
+                            offscreen_strip,
+                            tuck_ms,
+                            motion_mode,
+                            true,
+                            None,
+                            &bg_exec,
+                        )
+                        .await
+                    {
+                        let _ = weak_view.update_in(cx, |this, window, cx| {
+                            if this.finish_anim(seq)
+                                && this.store.read(cx).edge_sync_gen != this.last_sync_gen
+                            {
+                                this.sync_native_window(window, cx);
                             }
-                            let p = (started.elapsed().as_secs_f32() * 1000.0 / tuck_ms).min(1.0);
-                            let frame = win32::interpolate_rect_by_motion(
-                                cur_strip,
-                                offscreen_strip,
-                                p,
-                                motion_mode,
-                                true,
-                            );
-                            if (frame.x, frame.y) != last_pos {
-                                win32::move_client_screen_pos(hwnd, frame.x, frame.y);
-                                last_pos = (frame.x, frame.y);
-                            }
-                            if p >= 1.0 {
-                                break;
-                            }
-                            bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
-                        }
+                        });
+                        return;
                     }
                 }
                 win32::set_retracted_strip_style(hwnd, false);
@@ -1346,44 +1337,38 @@ impl EdgeDockWindow {
                 }
             }
             if animate {
-                let started = Instant::now();
-                let total_ms = duration_ms as f32;
-                let mut last_pos = (slide_from.x, slide_from.y);
-                loop {
-                    if win32::current_edge_geometry_seq() != seq {
-                        let _ = weak_view.update(cx, |this, _| {
-                            this.retract_animating = false;
-                        });
-                        return;
-                    }
-                    let progress = (started.elapsed().as_secs_f32() * 1000.0 / total_ms).min(1.0);
-                    let frame = win32::interpolate_rect_by_motion(
-                        slide_from,
-                        slide_to,
-                        progress,
-                        motion_mode,
-                        to_retracted,
-                    );
-                    if (frame.x, frame.y) != last_pos {
-                        win32::move_client_screen_pos(hwnd, frame.x, frame.y);
-                        last_pos = (frame.x, frame.y);
-                    }
-                    if progress >= 1.0 {
-                        break;
-                    }
-                    bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+                if !run_vsync_slide(
+                    hwnd,
+                    seq,
+                    slide_from,
+                    slide_to,
+                    duration_ms as f32,
+                    motion_mode,
+                    to_retracted,
+                    None,
+                    &bg_exec,
+                )
+                .await
+                {
+                    let _ = weak_view.update_in(cx, |this, window, cx| {
+                        if this.finish_anim(seq)
+                            && this.store.read(cx).edge_sync_gen != this.last_sync_gen
+                        {
+                            this.sync_native_window(window, cx);
+                        }
+                    });
+                    return;
                 }
             } else if to_retracted {
                 win32::move_client_screen_pos(hwnd, slide_to.x, slide_to.y);
             }
 
-            // 第一步：仅在 update_in 内更新 GPUI 状态，保持 retract_animating=true 直至原生窗口落位，彻底消除落位前误唤醒竞态
+            // 第一步：仅在 update_in 内更新 GPUI 状态，保持动画锁直至原生窗口落位（第三步统一释放），彻底消除落位前误唤醒竞态
             let mut commit_strip = false;
             let mut commit_expanded = false;
             let mut needs_resync = false;
             let _ = weak_view.update_in(cx, |this, window, cx| {
                 if win32::current_edge_geometry_seq() != seq {
-                    this.retract_animating = false;
                     needs_resync = this.store.read(cx).edge_sync_gen != this.last_sync_gen;
                     return;
                 }
@@ -1425,30 +1410,18 @@ impl EdgeDockWindow {
                             MotionMode::Off => 0.0_f32,
                         };
                         if strip_enter_ms > 0.0 {
-                            let started = Instant::now();
-                            let mut last_pos = (offscreen_strip.x, offscreen_strip.y);
-                            loop {
-                                if win32::current_edge_geometry_seq() != seq {
-                                    break;
-                                }
-                                let p = (started.elapsed().as_secs_f32() * 1000.0 / strip_enter_ms)
-                                    .min(1.0);
-                                let frame = win32::interpolate_rect_by_motion(
-                                    offscreen_strip,
-                                    strip_rect,
-                                    p,
-                                    motion_mode,
-                                    false,
-                                );
-                                if (frame.x, frame.y) != last_pos {
-                                    win32::move_client_screen_pos(hwnd, frame.x, frame.y);
-                                    last_pos = (frame.x, frame.y);
-                                }
-                                if p >= 1.0 {
-                                    break;
-                                }
-                                bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
-                            }
+                            let _ = run_vsync_slide(
+                                hwnd,
+                                seq,
+                                offscreen_strip,
+                                strip_rect,
+                                strip_enter_ms,
+                                motion_mode,
+                                false,
+                                None,
+                                &bg_exec,
+                            )
+                            .await;
                         } else {
                             win32::move_client_screen_pos(hwnd, strip_rect.x, strip_rect.y);
                         }
@@ -1467,7 +1440,9 @@ impl EdgeDockWindow {
 
             // 第三步：原生窗口彻底落位后再解除动画锁，并对刚收起态加装防抖冷却与“离开唤醒带再武装”门锁
             let _ = weak_view.update_in(cx, |this, window, cx| {
-                this.retract_animating = false;
+                if !this.finish_anim(seq) {
+                    return;
+                }
                 if commit_strip {
                     this.edge_wake_dwell_since = None;
                     this.retract_cooldown_until =
@@ -1517,7 +1492,7 @@ impl EdgeDockWindow {
         };
         let (to_w, to_h) = self.compute_geometry_for_side(to_side, cx);
         let Some(target_dock) =
-            win32::compute_edge_dock_rect(hwnd, to_side, to_w, to_h, dock_x, dock_y)
+            win32::compute_edge_dock_rect(hwnd, to_side, to_w, to_h, dock_x, dock_y, false)
         else {
             return;
         };
@@ -1529,20 +1504,23 @@ impl EdgeDockWindow {
         let enter_rect = compute_offscreen_tucked_rect(work, target_dock, to_side, 0);
 
         self.last_expanded_rect = Some(target_dock);
-        self.retract_animating = true;
+        let seq = win32::next_edge_geometry_seq();
+        self.active_anim_seq = Some(seq);
         // 阶段一退出滑移期间锁定旧方向排版，避免在旧窗口尺寸内提前翻转为新方向导致挤压闪帧
         self.visual_side_override = Some(from_side);
         window.refresh();
-        let seq = win32::next_edge_geometry_seq();
         let exit_ms = (win32::motion_window_duration_ms(motion_mode, true) * 3 / 5).max(75);
         let enter_ms = win32::motion_window_duration_ms(motion_mode, false).max(120);
 
         cx.spawn_in(window, async move |weak_view, cx| {
             let bg_exec = cx.background_executor().clone();
             if win32::current_edge_geometry_seq() != seq {
-                let _ = weak_view.update(cx, |this, _| {
-                    this.retract_animating = false;
-                    this.visual_side_override = None;
+                let _ = weak_view.update_in(cx, |this, window, cx| {
+                    if this.finish_anim(seq)
+                        && this.store.read(cx).edge_sync_gen != this.last_sync_gen
+                    {
+                        this.sync_native_window(window, cx);
+                    }
                 });
                 return;
             }
@@ -1552,37 +1530,23 @@ impl EdgeDockWindow {
             win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, true);
 
             // 阶段一：旧边丝滑收出
-            let started_exit = Instant::now();
-            let mut last_pos = (cur_rect.x, cur_rect.y);
-            loop {
-                if win32::current_edge_geometry_seq() != seq {
-                    let _ = weak_view.update_in(cx, |this, window, cx| {
-                        this.retract_animating = false;
-                        this.visual_side_override = None;
-                        if this.store.read(cx).edge_sync_gen != this.last_sync_gen {
-                            this.sync_native_window(window, cx);
-                        }
-                    });
-                    return;
-                }
-                let p = (started_exit.elapsed().as_secs_f32() * 1000.0 / exit_ms as f32).min(1.0);
-                let frame =
-                    win32::interpolate_rect_by_motion(cur_rect, exit_rect, p, motion_mode, true);
-                if (frame.x, frame.y) != last_pos {
-                    win32::move_client_screen_pos(hwnd, frame.x, frame.y);
-                    last_pos = (frame.x, frame.y);
-                }
-                if p >= 1.0 {
-                    break;
-                }
-                bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
-            }
-
-            if win32::current_edge_geometry_seq() != seq {
+            if !run_vsync_slide(
+                hwnd,
+                seq,
+                cur_rect,
+                exit_rect,
+                exit_ms as f32,
+                motion_mode,
+                true,
+                None,
+                &bg_exec,
+            )
+            .await
+            {
                 let _ = weak_view.update_in(cx, |this, window, cx| {
-                    this.retract_animating = false;
-                    this.visual_side_override = None;
-                    if this.store.read(cx).edge_sync_gen != this.last_sync_gen {
+                    if this.finish_anim(seq)
+                        && this.store.read(cx).edge_sync_gen != this.last_sync_gen
+                    {
                         this.sync_native_window(window, cx);
                     }
                 });
@@ -1591,43 +1555,47 @@ impl EdgeDockWindow {
 
             // 解除方向锁定并通知 GPUI 重排，随后在借用期外屏外一次性完成新方向换尺并等待 1 个 VSync
             let _ = weak_view.update_in(cx, |this, window, cx| {
-                this.visual_side_override = None;
-                window.refresh();
-                cx.notify();
+                if this.active_anim_seq == Some(seq) {
+                    this.visual_side_override = None;
+                    window.refresh();
+                    cx.notify();
+                }
             });
+            if win32::current_edge_geometry_seq() != seq {
+                let _ = weak_view.update_in(cx, |this, window, cx| {
+                    if this.finish_anim(seq)
+                        && this.store.read(cx).edge_sync_gen != this.last_sync_gen
+                    {
+                        this.sync_native_window(window, cx);
+                    }
+                });
+                return;
+            }
             win32::set_client_screen_rect(hwnd, enter_rect);
             bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
 
             // 阶段二：新边丝滑滑入（保留屏外起始坐标与 Spring 轻微回弹，绝不被工作区提前截断为瞬移）
-            let started_enter = Instant::now();
-            last_pos = (enter_rect.x, enter_rect.y);
-            loop {
-                if win32::current_edge_geometry_seq() != seq {
-                    let _ = weak_view.update_in(cx, |this, window, cx| {
-                        this.retract_animating = false;
-                        this.visual_side_override = None;
-                        if this.store.read(cx).edge_sync_gen != this.last_sync_gen {
-                            this.sync_native_window(window, cx);
-                        }
-                    });
-                    return;
-                }
-                let p = (started_enter.elapsed().as_secs_f32() * 1000.0 / enter_ms as f32).min(1.0);
-                let frame = win32::interpolate_rect_by_motion(
-                    enter_rect,
-                    target_dock,
-                    p,
-                    motion_mode,
-                    false,
-                );
-                if (frame.x, frame.y) != last_pos {
-                    win32::move_client_screen_pos(hwnd, frame.x, frame.y);
-                    last_pos = (frame.x, frame.y);
-                }
-                if p >= 1.0 {
-                    break;
-                }
-                bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+            if !run_vsync_slide(
+                hwnd,
+                seq,
+                enter_rect,
+                target_dock,
+                enter_ms as f32,
+                motion_mode,
+                false,
+                None,
+                &bg_exec,
+            )
+            .await
+            {
+                let _ = weak_view.update_in(cx, |this, window, cx| {
+                    if this.finish_anim(seq)
+                        && this.store.read(cx).edge_sync_gen != this.last_sync_gen
+                    {
+                        this.sync_native_window(window, cx);
+                    }
+                });
+                return;
             }
 
             if win32::current_edge_geometry_seq() == seq {
@@ -1636,8 +1604,9 @@ impl EdgeDockWindow {
             }
 
             let _ = weak_view.update_in(cx, |this, window, cx| {
-                this.retract_animating = false;
-                this.visual_side_override = None;
+                if !this.finish_anim(seq) {
+                    return;
+                }
                 if this.store.read(cx).edge_sync_gen != this.last_sync_gen {
                     this.sync_native_window(window, cx);
                 } else {
@@ -1767,7 +1736,7 @@ impl EdgeDockWindow {
                                     s.config.appearance.edge_autohide_delay_ms,
                                 )
                             };
-                            if !enabled || fs_hidden || this.retract_animating {
+                            if !enabled || fs_hidden || this.is_animating() {
                                 outside_ms = 0;
                                 this.edge_wake_dwell_since = None;
                                 if fs_hidden {
@@ -1784,7 +1753,7 @@ impl EdgeDockWindow {
                                 let expanded_rect = this.last_expanded_rect.or_else(|| {
                                     let (edge_w, edge_h) = this.compute_current_geometry(cx);
                                     win32::compute_edge_dock_rect(
-                                        hwnd, side, edge_w, edge_h, dock_x, dock_y,
+                                        hwnd, side, edge_w, edge_h, dock_x, dock_y, false,
                                     )
                                 });
                                 let cursor_in_wake_band = win32::is_cursor_near_dock_edge(
@@ -1917,4 +1886,47 @@ pub fn spawn_edge_dock_window(store: Entity<AppStore>, cx: &mut App) {
         cx.new(|cx| EdgeDockWindow::new(store, window, cx))
     })
     .detach();
+}
+
+/// 统一硬件 VSync 窗口滑移循环：按 `seq` 守卫取消，返回 `true` 表示完整跑完，`false` 表示被更新的几何请求抢占
+#[allow(clippy::too_many_arguments)]
+async fn run_vsync_slide(
+    hwnd: isize,
+    seq: u64,
+    from: PhysicalRect,
+    to: PhysicalRect,
+    duration_ms: f32,
+    motion_mode: MotionMode,
+    is_retracting: bool,
+    clamp_work: Option<PhysicalRect>,
+    bg_exec: &gpui::BackgroundExecutor,
+) -> bool {
+    let started = Instant::now();
+    let mut last_pos = (from.x, from.y);
+    loop {
+        if win32::current_edge_geometry_seq() != seq {
+            return false;
+        }
+        let progress = (started.elapsed().as_secs_f32() * 1000.0 / duration_ms).min(1.0);
+        let frame =
+            win32::interpolate_rect_by_motion(from, to, progress, motion_mode, is_retracting);
+        let (fx, fy) = if let Some(work) = clamp_work {
+            (
+                frame.x.clamp(work.x, (work.right() - to.width).max(work.x)),
+                frame
+                    .y
+                    .clamp(work.y, (work.bottom() - to.height).max(work.y)),
+            )
+        } else {
+            (frame.x, frame.y)
+        };
+        if (fx, fy) != last_pos {
+            win32::move_client_screen_pos(hwnd, fx, fy);
+            last_pos = (fx, fy);
+        }
+        if progress >= 1.0 {
+            return true;
+        }
+        bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+    }
 }

@@ -20,7 +20,7 @@ use crate::platform::{
     compute_edge_tooltip_rect_in_work, detect_dock_side_with_hysteresis,
 };
 use crate::ui::color_ladder::resolve_slot_ambient_strip_color;
-use crate::ui::format::{format_account_meta_line, format_account_meta_line_with_state};
+use crate::ui::format::format_account_meta_line_with_state;
 use crate::ui::store::merge_single_account_quota_update;
 use crate::ui::theme;
 use crate::ui::views::context_menu::{ContextMenuSnapshot, compute_context_menu_height_px};
@@ -30,7 +30,7 @@ use crate::ui::views::edge_dock::{
 };
 use crate::ui::views::edge_tooltip::estimate_popover_card_height_px;
 use crate::ui::views::settings_accounts::merge_discovered_kettu_accounts;
-use crate::ui::widgets::quota_bar::collect_quota_bar_specs;
+use crate::ui::widgets::quota_bar::collect_single_pool_bar_specs;
 
 fn make_window(label: &str, used_pct: f32, reset_at: Option<i64>) -> QuotaWindow {
     QuotaWindow {
@@ -146,7 +146,6 @@ dock_side = "right"
     assert_eq!(config.appearance.material, PanelMaterial::Acrylic);
     assert_eq!(config.appearance.view_mode, ViewMode::Used);
     assert_eq!(config.appearance.auto_poll_secs, 60);
-    assert!(!config.appearance.edge_hover_peek);
     assert!(!config.appearance.global_hotkey);
 }
 
@@ -344,7 +343,10 @@ fn kettu_account_respects_custom_title_tier_and_subtitle_overrides() {
     assert_eq!(quota.user_alias.as_deref(), Some("主力"));
     assert_eq!(quota.tier_badge.as_deref(), Some("Ultra 20x"));
     assert_eq!(quota.subtitle_override.as_deref(), Some("日常编码主力"));
-    assert!(format_account_meta_line(&quota, 1_010).starts_with("日常编码主力 ·"));
+    assert!(
+        format_account_meta_line_with_state(&quota, 1_010, false, false)
+            .starts_with("日常编码主力 ·")
+    );
 
     // 同步 Kettu 去重不得产生重复项，也不得覆盖用户已修改字段
     let mut accounts = vec![custom_acc.clone()];
@@ -568,22 +570,13 @@ fn agy_pool_view_switches_between_claude_and_gemini_cleanly() {
     assert_eq!(g_pool, Some("Gemini"));
     assert_eq!(g_focus.used_pct, 15.0);
 
-    // 主面板、托盘浮层与悬停单卡均完整保留全部双池，传入 None 时均等主权重无偏置；传入单池时仅高亮对应池
-    let specs_all_equal = collect_quota_bar_specs(&quota, ViewMode::Remaining, None);
-    assert_eq!(specs_all_equal.len(), 2);
-    assert_eq!(specs_all_equal[0].title, "Gemini");
-    assert_eq!(specs_all_equal[1].title, "Claude / GPT");
-    assert!(!specs_all_equal[0].highlighted_pool && !specs_all_equal[1].highlighted_pool);
-
-    let specs_claude =
-        collect_quota_bar_specs(&quota, ViewMode::Remaining, Some(AgyPoolView::Claude));
-    assert!(!specs_claude[0].highlighted_pool);
-    assert!(specs_claude[1].highlighted_pool);
-
-    let specs_gemini =
-        collect_quota_bar_specs(&quota, ViewMode::Remaining, Some(AgyPoolView::Gemini));
-    assert!(specs_gemini[0].highlighted_pool);
-    assert!(!specs_gemini[1].highlighted_pool);
+    // 主面板、托盘浮层与悬停单卡按池收集进度条，双池标题规范且互不干扰
+    let gemini_specs = collect_single_pool_bar_specs(&quota.pools[0], ViewMode::Remaining);
+    let claude_specs = collect_single_pool_bar_specs(&quota.pools[1], ViewMode::Remaining);
+    assert_eq!(gemini_specs.len(), 1);
+    assert_eq!(gemini_specs[0].title, "Gemini");
+    assert_eq!(claude_specs.len(), 1);
+    assert_eq!(claude_specs[0].title, "Claude / GPT");
 }
 
 #[test]
@@ -1627,54 +1620,279 @@ fn fresher_direct_cache_wins_over_older_l1_within_ttl() {
     );
 }
 
+struct TempTestDir(std::path::PathBuf);
+
+impl TempTestDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("ringpulse-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
-fn agy_file_token_storage_isolates_named_instances_and_keeps_default_keyring() {
-    use crate::data::fetch::should_force_agy_file_token_storage;
+fn agy_file_token_storage_and_missing_token_short_circuit() {
+    use crate::data::fetch::{agy_oauth_token_path, resolve_agy_file_token_storage};
 
-    let temp_root = std::env::temp_dir().join(format!(
-        "ringpulse-agy-isolation-test-{}",
-        std::process::id()
-    ));
-    let default_dir = temp_root.join("default-home");
-    let default_with_file_dir = temp_root.join("default-with-file");
-    let isolated_dir = temp_root.join("isolated-empty");
-    let _ = std::fs::remove_dir_all(&temp_root);
-    std::fs::create_dir_all(&default_dir).expect("mkdir default");
-    std::fs::create_dir_all(
-        default_with_file_dir
-            .join(".gemini")
-            .join("antigravity-cli"),
-    )
-    .expect("mkdir default_with_file");
-    std::fs::write(
-        default_with_file_dir
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("antigravity-oauth-token"),
-        "{}",
-    )
-    .expect("write token");
-    std::fs::create_dir_all(&isolated_dir).expect("mkdir isolated");
+    let tmp = TempTestDir::new("agy-token-storage");
+    let empty_dir = tmp.path().join("empty");
+    let valid_dir = tmp.path().join("valid");
+    let dir_as_token = tmp.path().join("dir-as-token");
+    std::fs::create_dir_all(&empty_dir).expect("mkdir empty");
+    let token_file = agy_oauth_token_path(&valid_dir);
+    std::fs::create_dir_all(token_file.parent().expect("parent")).expect("mkdir token parent");
+    std::fs::write(&token_file, "{}").expect("write token");
+    // 同名目录而非文件时，is_file() 必须返回 false
+    std::fs::create_dir_all(agy_oauth_token_path(&dir_as_token)).expect("mkdir dir_as_token");
 
-    let mut isolated_acc = AccountConfig::new_blank(1);
-    isolated_acc.provider = ProviderKind::Antigravity;
-    isolated_acc.instance_key = Some("antigravity~ros".into());
-    assert!(
-        should_force_agy_file_token_storage(&isolated_acc, &isolated_dir),
-        "named ~ instance must ALWAYS force file token storage so it never reads global Windows Credential Manager"
+    let mut iso_acc = AccountConfig::new_blank(1);
+    iso_acc.provider = ProviderKind::Antigravity;
+    iso_acc.instance_key = Some("antigravity~2077".into());
+    assert_eq!(
+        resolve_agy_file_token_storage(&iso_acc, &empty_dir),
+        None,
+        "isolated instance without token file must short-circuit before spawning agy.exe"
+    );
+    assert_eq!(
+        resolve_agy_file_token_storage(&iso_acc, &dir_as_token),
+        None,
+        "directory at token path is not a file and must short-circuit"
+    );
+    assert_eq!(
+        resolve_agy_file_token_storage(&iso_acc, &valid_dir),
+        Some(true),
+        "isolated instance with token file must force file token storage"
     );
 
     let mut default_acc = AccountConfig::new_blank(2);
     default_acc.provider = ProviderKind::Antigravity;
     default_acc.instance_key = Some("antigravity".into());
-    assert!(
-        !should_force_agy_file_token_storage(&default_acc, &default_dir),
-        "default instance without token file must allow Windows Credential Manager keyring"
+    assert_eq!(
+        resolve_agy_file_token_storage(&default_acc, &empty_dir),
+        Some(false),
+        "default instance without token file allows Windows Credential Manager keyring"
     );
-    assert!(
-        should_force_agy_file_token_storage(&default_acc, &default_with_file_dir),
-        "default instance with explicit token file should use file token storage"
+    assert_eq!(
+        resolve_agy_file_token_storage(&default_acc, &valid_dir),
+        Some(true),
+        "default instance with explicit token file uses file token storage"
     );
 
-    let _ = std::fs::remove_dir_all(&temp_root);
+    let mut none_key_acc = AccountConfig::new_blank(3);
+    none_key_acc.provider = ProviderKind::Antigravity;
+    none_key_acc.instance_key = None;
+    assert_eq!(
+        resolve_agy_file_token_storage(&none_key_acc, &empty_dir),
+        Some(false),
+        "account without instance_key behaves as default instance"
+    );
+}
+
+#[test]
+fn duplicate_provider_email_self_check_handles_boundaries_and_auto_clears() {
+    use crate::ui::store::annotate_duplicate_provider_emails;
+
+    let make_acc = |id: &str, provider: ProviderKind, tag: Option<&str>, email: Option<&str>| {
+        let mut q = sample_quota(Vec::new());
+        q.account_id = id.into();
+        q.provider = provider;
+        q.instance_tag = tag.map(ToString::to_string);
+        q.badge_tag = tag.map(ToString::to_string);
+        q.raw_email = email.map(ToString::to_string);
+        q
+    };
+
+    // 1. 默认账号 + 2 个同邮箱隔离实例（含大小写与首尾空格）+ 1 个跨 Provider 同邮箱 + 1 个空白邮箱
+    let mut list = vec![
+        make_acc(
+            "ag-default",
+            ProviderKind::Antigravity,
+            None,
+            Some("alice@example.com"),
+        ),
+        make_acc(
+            "ag-2077",
+            ProviderKind::Antigravity,
+            Some("2077"),
+            Some(" ALICE@example.com "),
+        ),
+        make_acc(
+            "ag-alt",
+            ProviderKind::Antigravity,
+            Some("alt"),
+            Some("alice@example.com"),
+        ),
+        make_acc(
+            "codex-main",
+            ProviderKind::Codex,
+            None,
+            Some("alice@example.com"),
+        ),
+        make_acc(
+            "ag-blank",
+            ProviderKind::Antigravity,
+            Some("blank"),
+            Some("   "),
+        ),
+    ];
+    list[2].error = Some("网络超时".into());
+
+    annotate_duplicate_provider_emails(&mut list);
+    assert!(
+        list[0].error.is_none(),
+        "primary default account stays clean"
+    );
+    assert!(
+        list[1]
+            .error
+            .as_deref()
+            .is_some_and(|m| m.contains("疑似串号") && m.contains("默认账号")),
+        "duplicate isolated account should be flagged: {:?}",
+        list[1].error
+    );
+    assert_eq!(
+        list[2].error.as_deref(),
+        Some("网络超时"),
+        "existing real sync error must not be overwritten by duplicate warning"
+    );
+    assert!(
+        list[3].error.is_none(),
+        "cross-provider same email must not trigger warning"
+    );
+    assert!(list[4].error.is_none(), "blank email must be ignored");
+
+    // 2. 重登分化邮箱后，串号告警自动清除；真实错误保持不变
+    list[1].raw_email = Some("carol@example.com".into());
+    annotate_duplicate_provider_emails(&mut list);
+    assert!(list[1].error.is_none());
+    assert_eq!(list[2].error.as_deref(), Some("网络超时"));
+
+    // 3. 无默认账号时，多个隔离实例同邮箱：保留首个为主实例，后续提示引用首个 [tag]
+    let mut iso_only = vec![
+        make_acc(
+            "ag-a",
+            ProviderKind::Antigravity,
+            Some("work"),
+            Some("bob@example.com"),
+        ),
+        make_acc(
+            "ag-b",
+            ProviderKind::Antigravity,
+            Some("team"),
+            Some("BOB@example.com"),
+        ),
+    ];
+    annotate_duplicate_provider_emails(&mut iso_only);
+    assert!(iso_only[0].error.is_none());
+    assert!(
+        iso_only[1]
+            .error
+            .as_deref()
+            .is_some_and(|m| m.contains("疑似串号") && m.contains("[work]")),
+        "should reference primary isolated tag: {:?}",
+        iso_only[1].error
+    );
+}
+
+#[test]
+fn physical_rect_intersects_and_tiny_high_dpi_clamp_never_panics() {
+    use crate::platform::compute_edge_dock_physical_size;
+
+    let main = PhysicalRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1040,
+    };
+    let left_neg = PhysicalRect {
+        x: -1920,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    assert!(
+        !main.intersects(left_neg),
+        "touching edge must not intersect"
+    );
+    assert!(main.intersects(PhysicalRect {
+        x: 100,
+        y: 100,
+        width: 50,
+        height: 50,
+    }));
+    assert!(left_neg.intersects(PhysicalRect {
+        x: -100,
+        y: 10,
+        width: 200,
+        height: 40,
+    }));
+
+    // 高 DPI 极小工作区（原本会触发 i32::clamp min > max panic）
+    let tiny = PhysicalRect {
+        x: -320,
+        y: 0,
+        width: 320,
+        height: 240,
+    };
+    for side in [
+        DockSide::Left,
+        DockSide::Right,
+        DockSide::Top,
+        DockSide::Bottom,
+    ] {
+        let (w, h) = compute_edge_dock_physical_size(tiny, 2.0, side, 600.0, 400.0);
+        assert!(w > 0 && h > 0);
+        let dock = compute_edge_dock_rect_in_work(tiny, 2.0, side, 600.0, 400.0, None, None);
+        assert!(dock.width > 0 && dock.height > 0);
+        let tip = compute_edge_tooltip_rect_in_work(tiny, dock, 2.0, side, -160, 120, 360.0, 300.0);
+        assert!(tip.width > 0 && tip.height > 0);
+    }
+}
+
+#[test]
+fn config_save_seq_drops_stale_writes_and_system_proxy_skips_socks() {
+    use crate::data::config::{resolve_system_proxy_from, save_config_to_path_with_seq};
+
+    let tmp = TempTestDir::new("config-save-seq");
+    let cfg_path = tmp.path().join("config.toml");
+    let mut last_written = 0u64;
+
+    let mut newer = AppConfig::default();
+    newer.appearance.backdrop_opacity_pct = 88;
+    save_config_to_path_with_seq(&cfg_path, &newer, &mut last_written, 2).expect("write seq 2");
+    assert_eq!(last_written, 2);
+
+    let mut stale = AppConfig::default();
+    stale.appearance.backdrop_opacity_pct = 33;
+    save_config_to_path_with_seq(&cfg_path, &stale, &mut last_written, 1).expect("skip seq 1");
+    assert_eq!(last_written, 2);
+
+    let persisted: AppConfig =
+        toml::from_str(&std::fs::read_to_string(&cfg_path).expect("read")).expect("parse");
+    assert_eq!(persisted.appearance.backdrop_opacity_pct, 88);
+
+    // 统一系统代理回退：Kettu 优先且自动补 http://；socks5 自动跳过并按 env -> Windows 回退
+    assert_eq!(
+        resolve_system_proxy_from(Some("127.0.0.1:7890"), [], Some("http://127.0.0.1:8080")),
+        Some("http://127.0.0.1:7890".to_string())
+    );
+    assert_eq!(
+        resolve_system_proxy_from(
+            Some("socks5://127.0.0.1:1080"),
+            ["socks5h://127.0.0.1:1081"],
+            Some("127.0.0.1:8080"),
+        ),
+        Some("http://127.0.0.1:8080".to_string())
+    );
 }

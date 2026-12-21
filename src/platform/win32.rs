@@ -33,6 +33,7 @@ pub enum EdgeSurfaceRequest {
         height_px: f32,
         dock_x: Option<i32>,
         dock_y: Option<i32>,
+        prefer_cursor_monitor: bool,
     },
     Retracted {
         side: DockSide,
@@ -98,7 +99,7 @@ static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 static TOOLTIP_HWND: AtomicIsize = AtomicIsize::new(0);
 static EDGE_GEOMETRY_SEQ: AtomicU64 = AtomicU64::new(0);
 static PANEL_GEOMETRY_SEQ: AtomicU64 = AtomicU64::new(0);
-static PANEL_MATERIAL_CODE: AtomicU8 = AtomicU8::new(2);
+static PANEL_MATERIAL_CODE: AtomicU8 = AtomicU8::new(encode_material(PanelMaterial::Acrylic));
 static PANEL_OPACITY_PCT: AtomicU8 = AtomicU8::new(DEFAULT_BACKDROP_OPACITY_PCT);
 
 static FLYOUT_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -157,6 +158,10 @@ pub fn next_panel_geometry_seq() -> u64 {
     PANEL_GEOMETRY_SEQ.fetch_add(1, Ordering::SeqCst) + 1
 }
 
+pub fn current_panel_geometry_seq() -> u64 {
+    PANEL_GEOMETRY_SEQ.load(Ordering::SeqCst)
+}
+
 pub fn set_flyout_active(active: bool) {
     FLYOUT_ACTIVE.store(active, Ordering::SeqCst);
     if active {
@@ -176,7 +181,7 @@ pub fn was_flyout_deactivated_recently(window_ms: u64) -> bool {
     deactivated_ms > 0 && now_epoch_ms().saturating_sub(deactivated_ms) <= window_ms
 }
 
-fn encode_material(material: PanelMaterial) -> u8 {
+const fn encode_material(material: PanelMaterial) -> u8 {
     match material {
         PanelMaterial::Mica => 0,
         PanelMaterial::MicaAlt => 1,
@@ -227,7 +232,16 @@ pub fn apply_edge_surface_transition(params: EdgeTransitionParams) {
             height_px,
             dock_x,
             dock_y,
-        } => compute_edge_dock_rect(params.hwnd, side, width_px, height_px, dock_x, dock_y),
+            prefer_cursor_monitor,
+        } => compute_edge_dock_rect(
+            params.hwnd,
+            side,
+            width_px,
+            height_px,
+            dock_x,
+            dock_y,
+            prefer_cursor_monitor,
+        ),
         EdgeSurfaceRequest::Retracted {
             side,
             expanded_hint,
@@ -311,10 +325,17 @@ mod subclass {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-        HTTOPRIGHT, MINMAXINFO, SET_WINDOW_POS_FLAGS, SWP_NOSIZE, WA_INACTIVE, WINDOWPOS,
-        WM_ACTIVATE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_NCDESTROY,
-        WM_NCHITTEST, WM_WINDOWPOSCHANGING,
+        HTTOPRIGHT, MINMAXINFO, SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_NOSIZE, WA_INACTIVE,
+        WINDOWPOS, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+        WM_GETMINMAXINFO, WM_HOTKEY, WM_NCDESTROY, WM_NCHITTEST, WM_SETTINGCHANGE,
+        WM_WINDOWPOSCHANGING,
     };
+
+    fn notify_display_changed() {
+        if let Some(sender) = PLATFORM_SENDER.get() {
+            let _ = sender.try_send(PlatformEvent::DisplayChanged);
+        }
+    }
 
     const EDGE_SUBCLASS_UID: usize = 0x5250_0501;
     const PANEL_SUBCLASS_UID: usize = 0x5250_0502;
@@ -347,13 +368,15 @@ mod subclass {
             }
             WM_WINDOWPOSCHANGING => {
                 if lparam.0 != 0 {
-                    let window_pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
-                    let (desired_x, desired_y, desired_w, desired_h) =
-                        (window_pos.x, window_pos.y, window_pos.cx, window_pos.cy);
+                    let (desired_x, desired_y, desired_w, desired_h) = {
+                        let wp = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+                        (wp.x, wp.y, wp.cx, wp.cy)
+                    };
                     let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
                     let scale = dpi_scale(raw_hwnd);
                     let min_w = (MIN_EDGE_WIDTH_PX * scale).round().max(4.0) as i32;
                     let min_h = (MIN_EDGE_HEIGHT_PX * scale).round().max(4.0) as i32;
+                    let window_pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
                     if (window_pos.flags & SWP_NOSIZE) == SET_WINDOW_POS_FLAGS(0) {
                         if desired_w >= min_w && window_pos.cx > desired_w {
                             window_pos.cx = desired_w;
@@ -386,7 +409,16 @@ mod subclass {
                 }
                 hit
             }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                notify_display_changed();
+                unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+            }
+            WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => {
+                notify_display_changed();
+                unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+            }
             WM_NCDESTROY => unsafe {
+                EDGE_HWND.store(0, Ordering::SeqCst);
                 let _ = RemoveWindowSubclass(hwnd, Some(edge_subclass_proc), uid_subclass);
                 DefSubclassProc(hwnd, message, wparam, lparam)
             },
@@ -449,6 +481,15 @@ mod subclass {
                 }
                 unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
             }
+            // 仅在全局显示拓扑/工作区变化时广播 DisplayChanged，避免单窗跨屏拖拽触发 WM_DPICHANGED 误清贴边栏全屏隐藏
+            WM_DISPLAYCHANGE => {
+                notify_display_changed();
+                unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+            }
+            WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => {
+                notify_display_changed();
+                unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+            }
             WM_RINGPULSE_WAKE_MSG => {
                 if let Some(sender) = PLATFORM_SENDER.get() {
                     let _ = sender.try_send(PlatformEvent::WakeExistingInstance);
@@ -456,6 +497,7 @@ mod subclass {
                 LRESULT(0)
             }
             WM_NCDESTROY => unsafe {
+                PANEL_HWND.store(0, Ordering::SeqCst);
                 let _ = UnregisterHotKey(hwnd, GLOBAL_HOTKEY_ID);
                 let _ = RemoveWindowSubclass(hwnd, Some(panel_subclass_proc), uid_subclass);
                 DefSubclassProc(hwnd, message, wparam, lparam)

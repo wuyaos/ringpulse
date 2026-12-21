@@ -231,162 +231,81 @@ pub(super) fn render_appearance_section(
             }),
         );
 
-    let size_chips = div().flex().gap(px(4.0)).children(
-        [
+    let size_chips = appearance_chips(
+        "settings-dock-size",
+        &[
             (EdgeDockSize::Compact, "紧凑 S"),
             (EdgeDockSize::Standard, "标准 M"),
             (EdgeDockSize::Large, "舒展 L"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (size_opt, label))| {
-            render_chip(
-                "settings-dock-size",
-                idx,
-                label,
-                appearance.dock_size == size_opt,
-                cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        s.mutate_appearance(cx, |app| app.dock_size = size_opt);
-                    });
-                }),
-            )
-        }),
+        ],
+        appearance.dock_size,
+        false,
+        |app, val| app.dock_size = val,
+        cx,
     );
-
-    let countdown_chips = div().flex().gap(px(4.0)).children(
-        [
+    let countdown_chips = appearance_chips(
+        "settings-countdown-mode",
+        &[
             (EdgeCountdownMode::DualStacked, "双行"),
             (EdgeCountdownMode::DualInline, "单行"),
             (EdgeCountdownMode::SingleFocus, "主焦点"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (mode, label))| {
-            render_chip(
-                "settings-countdown-mode",
-                idx,
-                label,
-                appearance.edge_countdown_mode == mode,
-                cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        s.mutate_appearance(cx, |app| app.edge_countdown_mode = mode);
-                    });
-                }),
-            )
-        }),
+        ],
+        appearance.edge_countdown_mode,
+        false,
+        |app, val| app.edge_countdown_mode = val,
+        cx,
     );
-
-    let agy_pool_chips = div().flex().gap(px(4.0)).children(
-        [
+    let agy_pool_chips = appearance_chips(
+        "settings-agy-pool",
+        &[
             (AgyPoolView::Claude, "Claude"),
             (AgyPoolView::Gemini, "Gemini"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (pool_opt, label))| {
-            render_chip(
-                "settings-agy-pool",
-                idx,
-                label,
-                appearance.agy_pool_view == pool_opt,
-                cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        s.mutate_appearance(cx, |app| app.agy_pool_view = pool_opt);
-                    });
-                }),
-            )
-        }),
+        ],
+        appearance.agy_pool_view,
+        false,
+        |app, val| app.agy_pool_view = val,
+        cx,
     );
-
-    let view_chips = div().flex().gap(px(4.0)).children(
-        [(ViewMode::Remaining, "剩余"), (ViewMode::Used, "已用")]
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (mode, label))| {
-                render_chip(
-                    "settings-view-mode",
-                    idx,
-                    label,
-                    appearance.view_mode == mode,
-                    cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |s, cx| {
-                            s.mutate_appearance(cx, |app| app.view_mode = mode);
-                        });
-                    }),
-                )
-            }),
+    let view_chips = appearance_chips(
+        "settings-view-mode",
+        &[(ViewMode::Remaining, "剩余"), (ViewMode::Used, "已用")],
+        appearance.view_mode,
+        false,
+        |app, val| app.view_mode = val,
+        cx,
     );
-
-    let center_chips = div().flex().gap(px(4.0)).children(
-        [
+    let center_chips = appearance_chips(
+        "settings-center-mode",
+        &[
             (CenterPctMode::Bottleneck, "最低"),
             (CenterPctMode::ShortCycle, "5h"),
             (CenterPctMode::LongCycle, "7d"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (mode, label))| {
-            render_chip(
-                "settings-center-mode",
-                idx,
-                label,
-                appearance.center_pct_mode == mode,
-                cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        s.mutate_appearance(cx, |app| app.center_pct_mode = mode);
-                    });
-                }),
-            )
-        }),
+        ],
+        appearance.center_pct_mode,
+        false,
+        |app, val| app.center_pct_mode = val,
+        cx,
     );
-
-    let motion_chips = div()
-        .flex()
-        .flex_wrap()
-        .justify_end()
-        .gap(px(4.0))
-        .children(
-            [
-                (MotionMode::Fluent, "流畅"),
-                (MotionMode::Spring, "弹簧"),
-                (MotionMode::Crisp, "疾速"),
-                (MotionMode::Off, "关闭"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (mode, label))| {
-                render_chip(
-                    "settings-motion-mode",
-                    idx,
-                    label,
-                    appearance.motion_mode == mode,
-                    cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |s, cx| {
-                            s.mutate_appearance(cx, |app| app.motion_mode = mode);
-                        });
-                    }),
-                )
-            }),
-        );
-
-    let autohide_delay_chips = div().flex().gap(px(4.0)).children(
-        [(300u64, "300ms"), (600, "600ms"), (1000, "1.0s")]
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (ms, label))| {
-                render_chip(
-                    "settings-autohide-delay",
-                    idx,
-                    label,
-                    appearance.edge_autohide_delay_ms == ms,
-                    cx.listener(move |this, _, _, cx| {
-                        this.store.update(cx, |s, cx| {
-                            s.mutate_appearance(cx, |app| app.edge_autohide_delay_ms = ms);
-                        });
-                    }),
-                )
-            }),
+    let motion_chips = appearance_chips(
+        "settings-motion-mode",
+        &[
+            (MotionMode::Fluent, "流畅"),
+            (MotionMode::Spring, "弹簧"),
+            (MotionMode::Crisp, "疾速"),
+            (MotionMode::Off, "关闭"),
+        ],
+        appearance.motion_mode,
+        true,
+        |app, val| app.motion_mode = val,
+        cx,
+    );
+    let autohide_delay_chips = appearance_chips(
+        "settings-autohide-delay",
+        &[(300u64, "300ms"), (600, "600ms"), (1000, "1.0s")],
+        appearance.edge_autohide_delay_ms,
+        false,
+        |app, val| app.edge_autohide_delay_ms = val,
+        cx,
     );
 
     div()
@@ -428,14 +347,12 @@ pub(super) fn render_appearance_section(
                     card.child(setting_row_desc(
                         "贴边自动隐藏",
                         "离开后缩为 8px 胶囊条，悬停呼出",
-                        Switch::new("settings-edge-autohide")
-                            .checked(appearance.edge_auto_hide)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                let val = *checked;
-                                this.store.update(cx, |s, cx| {
-                                    s.mutate_appearance(cx, |app| app.edge_auto_hide = val);
-                                });
-                            })),
+                        appearance_switch(
+                            "settings-edge-autohide",
+                            appearance.edge_auto_hide,
+                            |app, val| app.edge_auto_hide = val,
+                            cx,
+                        ),
                     ))
                     .when(appearance.edge_auto_hide, |card| {
                         card.child(setting_divider())
@@ -445,69 +362,100 @@ pub(super) fn render_appearance_section(
                     .child(setting_row_desc(
                         "折叠满额账号",
                         "贴边栏隐藏 100% 闲置项",
-                        Switch::new("settings-collapse-idle")
-                            .checked(appearance.collapse_idle_in_dock)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                let val = *checked;
-                                this.store.update(cx, |s, cx| {
-                                    s.mutate_appearance(cx, |app| app.collapse_idle_in_dock = val);
-                                });
-                            })),
+                        appearance_switch(
+                            "settings-collapse-idle",
+                            appearance.collapse_idle_in_dock,
+                            |app, val| app.collapse_idle_in_dock = val,
+                            cx,
+                        ),
                     ))
                     .child(setting_divider())
                 })
                 .child(setting_row_desc(
                     "主面板失焦收起",
                     "点击外部区域自动关闭主面板",
-                    Switch::new("settings-blur-collapse")
-                        .checked(appearance.panel_auto_collapse_on_blur)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            let val = *checked;
-                            this.store.update(cx, |s, cx| {
-                                s.mutate_appearance(cx, |app| {
-                                    app.panel_auto_collapse_on_blur = val
-                                });
-                            });
-                        })),
+                    appearance_switch(
+                        "settings-blur-collapse",
+                        appearance.panel_auto_collapse_on_blur,
+                        |app, val| app.panel_auto_collapse_on_blur = val,
+                        cx,
+                    ),
                 ))
                 .child(setting_divider())
                 .child(setting_row(
                     "窗口置顶",
-                    Switch::new("settings-always-on-top")
-                        .checked(appearance.always_on_top)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            let val = *checked;
-                            this.store.update(cx, |s, cx| {
-                                s.mutate_appearance(cx, |app| app.always_on_top = val);
-                            });
-                        })),
+                    appearance_switch(
+                        "settings-always-on-top",
+                        appearance.always_on_top,
+                        |app, val| app.always_on_top = val,
+                        cx,
+                    ),
                 ))
                 .child(setting_divider())
                 .child(setting_row_desc(
                     "全局热键",
                     "Alt + Q 呼出或隐藏主面板",
-                    Switch::new("settings-global-hotkey")
-                        .checked(appearance.global_hotkey)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            let val = *checked;
-                            this.store.update(cx, |s, cx| {
-                                s.mutate_appearance(cx, |app| app.global_hotkey = val);
-                            });
-                        })),
+                    appearance_switch(
+                        "settings-global-hotkey",
+                        appearance.global_hotkey,
+                        |app, val| app.global_hotkey = val,
+                        cx,
+                    ),
                 ))
                 .child(setting_divider())
                 .child(setting_row_desc(
                     "开机自启",
                     "登录系统后静默驻留托盘",
-                    Switch::new("settings-launch-login")
-                        .checked(appearance.launch_at_login)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            let val = *checked;
-                            this.store.update(cx, |s, cx| {
-                                s.mutate_appearance(cx, |app| app.launch_at_login = val);
-                            });
-                        })),
+                    appearance_switch(
+                        "settings-launch-login",
+                        appearance.launch_at_login,
+                        |app, val| app.launch_at_login = val,
+                        cx,
+                    ),
                 )),
         )
         .into_any_element()
+}
+
+fn appearance_chips<T: Copy + PartialEq + 'static>(
+    id_prefix: &'static str,
+    options: &[(T, &'static str)],
+    current: T,
+    wrap: bool,
+    setter: fn(&mut crate::data::model::AppearanceConfig, T),
+    cx: &mut Context<SettingsView>,
+) -> Div {
+    div()
+        .flex()
+        .when(wrap, |el| el.flex_wrap().justify_end())
+        .gap(px(4.0))
+        .children(options.iter().enumerate().map(|(idx, &(value, label))| {
+            render_chip(
+                id_prefix,
+                idx,
+                label,
+                current == value,
+                cx.listener(move |this, _, _, cx| {
+                    this.store.update(cx, |s, cx| {
+                        s.mutate_appearance(cx, |app| setter(app, value));
+                    });
+                }),
+            )
+        }))
+}
+
+fn appearance_switch(
+    id: &'static str,
+    checked: bool,
+    setter: fn(&mut crate::data::model::AppearanceConfig, bool),
+    cx: &mut Context<SettingsView>,
+) -> Switch {
+    Switch::new(id)
+        .checked(checked)
+        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+            let val = *checked;
+            this.store.update(cx, |s, cx| {
+                s.mutate_appearance(cx, |app| setter(app, val));
+            });
+        }))
 }

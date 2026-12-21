@@ -186,8 +186,6 @@ pub fn compute_context_menu_rect(
     height_px: f32,
     scale: f32,
 ) -> PhysicalRect {
-    let width = (width_px * scale).round() as i32;
-    let height = (height_px * scale).round() as i32;
     let margin = (8.0 * scale).round() as i32;
     let work = get_work_area_at_point(anchor_x, anchor_y).unwrap_or(PhysicalRect {
         x: 0,
@@ -195,6 +193,8 @@ pub fn compute_context_menu_rect(
         width: 1920,
         height: 1040,
     });
+    let width = ((width_px * scale).round() as i32).min((work.width - margin * 2).max(120));
+    let height = ((height_px * scale).round() as i32).min((work.height - margin * 2).max(80));
 
     let mut x = if anchor_x + width + margin <= work.right() {
         anchor_x + (4.0 * scale).round() as i32
@@ -207,10 +207,13 @@ pub fn compute_context_menu_rect(
         anchor_y - height
     };
 
-    x = x.clamp(work.x + margin, (work.right() - width - margin).max(work.x));
+    x = x.clamp(
+        work.x + margin,
+        (work.right() - width - margin).max(work.x + margin),
+    );
     y = y.clamp(
         work.y + margin,
-        (work.bottom() - height - margin).max(work.y),
+        (work.bottom() - height - margin).max(work.y + margin),
     );
     PhysicalRect {
         x,
@@ -228,9 +231,9 @@ mod native {
         GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
         MonitorFromWindow,
     };
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, IsWindowVisible,
+        GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
+        GetWindowRect, IsWindowVisible, IsZoomed, WS_CAPTION,
     };
 
     fn to_hwnd(raw: isize) -> HWND {
@@ -275,19 +278,10 @@ mod native {
         let Some((cursor_x, cursor_y)) = get_cursor_screen_pos() else {
             return false;
         };
-        let monitor = unsafe { MonitorFromWindow(to_hwnd(hwnd), MONITOR_DEFAULTTONEAREST) };
-        let Some(info) = read_monitor_info(monitor) else {
+        let Some(work) = crate::platform::win32::get_work_area(hwnd) else {
             return false;
         };
-        let dpi = unsafe { GetDpiForWindow(to_hwnd(hwnd)) };
-        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-        let work_raw = info.rcWork;
-        let work = PhysicalRect {
-            x: work_raw.left,
-            y: work_raw.top,
-            width: work_raw.right - work_raw.left,
-            height: work_raw.bottom - work_raw.top,
-        };
+        let scale = crate::platform::win32::dpi_scale(hwnd);
 
         let client_rect = crate::platform::win32::get_client_screen_rect(hwnd);
         if let Some(client) = client_rect {
@@ -335,19 +329,10 @@ mod native {
         let Some(client) = crate::platform::win32::get_client_screen_rect(hwnd) else {
             return crate::platform::win32::is_cursor_inside_window(hwnd);
         };
-        let monitor = unsafe { MonitorFromWindow(to_hwnd(hwnd), MONITOR_DEFAULTTONEAREST) };
-        let Some(info) = read_monitor_info(monitor) else {
+        let Some(work) = crate::platform::win32::get_work_area(hwnd) else {
             return crate::platform::win32::is_cursor_inside_window(hwnd);
         };
-        let dpi = unsafe { GetDpiForWindow(to_hwnd(hwnd)) };
-        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-        let work_raw = info.rcWork;
-        let work = PhysicalRect {
-            x: work_raw.left,
-            y: work_raw.top,
-            width: work_raw.right - work_raw.left,
-            height: work_raw.bottom - work_raw.top,
-        };
+        let scale = crate::platform::win32::dpi_scale(hwnd);
         is_point_in_expanded_dock_zone(cursor_x, cursor_y, work, client, side, scale)
     }
 
@@ -356,38 +341,35 @@ mod native {
         let Some((cursor_x, cursor_y)) = get_cursor_screen_pos() else {
             return false;
         };
-        let monitor = unsafe { MonitorFromWindow(to_hwnd(hwnd), MONITOR_DEFAULTTONEAREST) };
-        let Some(info) = read_monitor_info(monitor) else {
+        let Some(work) = crate::platform::win32::get_work_area(hwnd) else {
             return false;
         };
-        let dpi = unsafe { GetDpiForWindow(to_hwnd(hwnd)) };
-        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        let scale = crate::platform::win32::dpi_scale(hwnd);
         let band = (approach_px * scale).round().max(48.0) as i32;
-        let work = info.rcWork;
         match side {
             DockSide::Left => {
-                cursor_x >= work.left - band
-                    && cursor_x <= work.left + band
-                    && cursor_y >= work.top - band
-                    && cursor_y <= work.bottom + band
+                cursor_x >= work.x - band
+                    && cursor_x <= work.x + band
+                    && cursor_y >= work.y - band
+                    && cursor_y <= work.bottom() + band
             }
             DockSide::Right => {
-                cursor_x >= work.right - band
-                    && cursor_x <= work.right + band
-                    && cursor_y >= work.top - band
-                    && cursor_y <= work.bottom + band
+                cursor_x >= work.right() - band
+                    && cursor_x <= work.right() + band
+                    && cursor_y >= work.y - band
+                    && cursor_y <= work.bottom() + band
             }
             DockSide::Top => {
-                cursor_y >= work.top - band
-                    && cursor_y <= work.top + band
-                    && cursor_x >= work.left - band
-                    && cursor_x <= work.right + band
+                cursor_y >= work.y - band
+                    && cursor_y <= work.y + band
+                    && cursor_x >= work.x - band
+                    && cursor_x <= work.right() + band
             }
             DockSide::Bottom => {
-                cursor_y >= work.bottom - band
-                    && cursor_y <= work.bottom + band
-                    && cursor_x >= work.left - band
-                    && cursor_x <= work.right + band
+                cursor_y >= work.bottom() - band
+                    && cursor_y <= work.bottom() + band
+                    && cursor_x >= work.x - band
+                    && cursor_x <= work.right() + band
             }
         }
     }
@@ -399,6 +381,11 @@ mod native {
             return false;
         }
         if !unsafe { IsWindowVisible(fg).as_bool() } {
+            return false;
+        }
+        // 虚拟屏/无任务栏副屏上普通最大化窗口会占满 rcMonitor，但带有 WS_CAPTION 标题栏，绝不是全屏游戏/视频
+        let fg_style = unsafe { GetWindowLongPtrW(fg, GWL_STYLE) } as u32;
+        if unsafe { IsZoomed(fg).as_bool() } && (fg_style & WS_CAPTION.0) == WS_CAPTION.0 {
             return false;
         }
 

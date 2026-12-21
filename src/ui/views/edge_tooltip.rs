@@ -122,43 +122,21 @@ impl EdgeTooltipPopup {
                             && exit_ms > 0.0
                             && let Some(cur) = win32::get_client_screen_rect(tip_hwnd)
                         {
-                            let scale = win32::dpi_scale(tip_hwnd);
-                            let nudge = (8.0 * scale).round() as i32;
-                            let (dx, dy) = match exit_side {
-                                DockSide::Right => (nudge, 0),
-                                DockSide::Left => (-nudge, 0),
-                                DockSide::Bottom => (0, nudge),
-                                DockSide::Top => (0, -nudge),
-                            };
-                            let end_rect = win32::PhysicalRect {
-                                x: cur.x + dx,
-                                y: cur.y + dy,
-                                width: cur.width,
-                                height: cur.height,
-                            };
-                            let started = Instant::now();
-                            let mut last_pos = (cur.x, cur.y);
-                            loop {
-                                if TOOLTIP_GLIDE_SEQ.load(Ordering::SeqCst) != hide_seq {
-                                    return;
-                                }
-                                let progress =
-                                    (started.elapsed().as_secs_f32() * 1000.0 / exit_ms).min(1.0);
-                                let frame = win32::interpolate_rect_by_motion(
-                                    cur,
-                                    end_rect,
-                                    progress,
-                                    motion_mode,
-                                    true,
-                                );
-                                if (frame.x, frame.y) != last_pos {
-                                    win32::move_client_screen_pos(tip_hwnd, frame.x, frame.y);
-                                    last_pos = (frame.x, frame.y);
-                                }
-                                if progress >= 1.0 {
-                                    break;
-                                }
-                                bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+                            let end_rect =
+                                nudge_rect_towards_edge(cur, exit_side, win32::dpi_scale(tip_hwnd));
+                            if !glide_tooltip_window(
+                                tip_hwnd,
+                                cur,
+                                end_rect,
+                                exit_ms,
+                                motion_mode,
+                                true,
+                                hide_seq,
+                                &bg_exec,
+                            )
+                            .await
+                            {
+                                return;
                             }
                         }
                         if TOOLTIP_GLIDE_SEQ.load(Ordering::SeqCst) == hide_seq {
@@ -237,32 +215,18 @@ impl EdgeTooltipPopup {
                         }
                         win32::apply_dwm_backdrop(tip_hwnd, material, opacity_pct, false, true);
                         win32::show_window_no_activate(tip_hwnd);
-                        let started = Instant::now();
-                        let total_ms = tooltip_glide_duration_ms(motion_mode);
-                        let mut last_pos = (cur.x, cur.y);
-                        loop {
-                            if TOOLTIP_GLIDE_SEQ.load(Ordering::SeqCst) != seq {
-                                return;
-                            }
-                            let progress =
-                                (started.elapsed().as_secs_f32() * 1000.0 / total_ms).min(1.0);
-                            let frame = win32::interpolate_rect_by_motion(
-                                cur,
-                                target,
-                                progress,
-                                motion_mode,
-                                false,
-                            );
-                            if (frame.x, frame.y) != last_pos {
-                                win32::move_client_screen_pos(tip_hwnd, frame.x, frame.y);
-                                last_pos = (frame.x, frame.y);
-                            }
-                            if progress >= 1.0 {
-                                break;
-                            }
-                            bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
-                        }
-                        if TOOLTIP_GLIDE_SEQ.load(Ordering::SeqCst) == seq {
+                        if glide_tooltip_window(
+                            tip_hwnd,
+                            cur,
+                            target,
+                            tooltip_glide_duration_ms(motion_mode),
+                            motion_mode,
+                            false,
+                            seq,
+                            &bg_exec,
+                        )
+                        .await
+                        {
                             win32::apply_dwm_backdrop(
                                 tip_hwnd,
                                 material,
@@ -272,20 +236,8 @@ impl EdgeTooltipPopup {
                             );
                         }
                     } else if animate && !was_already_visible {
-                        let scale = win32::dpi_scale(edge_hwnd);
-                        let nudge = (8.0 * scale).round() as i32;
-                        let (dx, dy) = match side {
-                            DockSide::Right => (nudge, 0),
-                            DockSide::Left => (-nudge, 0),
-                            DockSide::Bottom => (0, nudge),
-                            DockSide::Top => (0, -nudge),
-                        };
-                        let start = win32::PhysicalRect {
-                            x: target.x + dx,
-                            y: target.y + dy,
-                            width: target.width,
-                            height: target.height,
-                        };
+                        let start =
+                            nudge_rect_towards_edge(target, side, win32::dpi_scale(edge_hwnd));
                         win32::set_client_screen_rect(tip_hwnd, start);
                         // 等待 1 个 VSync 让 GPUI 在隐身态绘完新卡片尺寸与内容，再无闪帧滑出
                         bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
@@ -293,31 +245,17 @@ impl EdgeTooltipPopup {
                             return;
                         }
                         win32::show_window_no_activate(tip_hwnd);
-                        let started = Instant::now();
-                        let total_ms = tooltip_glide_duration_ms(motion_mode);
-                        let mut last_pos = (start.x, start.y);
-                        loop {
-                            if TOOLTIP_GLIDE_SEQ.load(Ordering::SeqCst) != seq {
-                                return;
-                            }
-                            let progress =
-                                (started.elapsed().as_secs_f32() * 1000.0 / total_ms).min(1.0);
-                            let frame = win32::interpolate_rect_by_motion(
-                                start,
-                                target,
-                                progress,
-                                motion_mode,
-                                false,
-                            );
-                            if (frame.x, frame.y) != last_pos {
-                                win32::move_client_screen_pos(tip_hwnd, frame.x, frame.y);
-                                last_pos = (frame.x, frame.y);
-                            }
-                            if progress >= 1.0 {
-                                break;
-                            }
-                            bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
-                        }
+                        let _ = glide_tooltip_window(
+                            tip_hwnd,
+                            start,
+                            target,
+                            tooltip_glide_duration_ms(motion_mode),
+                            motion_mode,
+                            false,
+                            seq,
+                            &bg_exec,
+                        )
+                        .await;
                     } else {
                         win32::apply_dwm_backdrop(tip_hwnd, material, opacity_pct, false, false);
                         win32::set_client_screen_rect(tip_hwnd, target);
@@ -505,4 +443,55 @@ pub fn spawn_edge_tooltip_window(
         cx.new(|cx| EdgeTooltipPopup::new(store, window, cx))
     })
     .detach();
+}
+
+fn nudge_rect_towards_edge(
+    rect: win32::PhysicalRect,
+    side: DockSide,
+    scale: f32,
+) -> win32::PhysicalRect {
+    let nudge = (8.0 * scale).round() as i32;
+    let (dx, dy) = match side {
+        DockSide::Right => (nudge, 0),
+        DockSide::Left => (-nudge, 0),
+        DockSide::Bottom => (0, nudge),
+        DockSide::Top => (0, -nudge),
+    };
+    win32::PhysicalRect {
+        x: rect.x + dx,
+        y: rect.y + dy,
+        width: rect.width,
+        height: rect.height,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn glide_tooltip_window(
+    hwnd: isize,
+    from: win32::PhysicalRect,
+    to: win32::PhysicalRect,
+    duration_ms: f32,
+    motion_mode: MotionMode,
+    is_retracting: bool,
+    seq: u64,
+    bg_exec: &gpui::BackgroundExecutor,
+) -> bool {
+    let started = Instant::now();
+    let mut last_pos = (from.x, from.y);
+    loop {
+        if TOOLTIP_GLIDE_SEQ.load(Ordering::SeqCst) != seq {
+            return false;
+        }
+        let progress = (started.elapsed().as_secs_f32() * 1000.0 / duration_ms).min(1.0);
+        let frame =
+            win32::interpolate_rect_by_motion(from, to, progress, motion_mode, is_retracting);
+        if (frame.x, frame.y) != last_pos {
+            win32::move_client_screen_pos(hwnd, frame.x, frame.y);
+            last_pos = (frame.x, frame.y);
+        }
+        if progress >= 1.0 {
+            return true;
+        }
+        bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
+    }
 }

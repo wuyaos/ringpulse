@@ -72,61 +72,66 @@ fn format_idle_ultra_short(quota_window: &QuotaWindow) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-/// 默认精简倒计时：`1h 42m`、`2d 04h`、`35m`、满血未启动周期显示对应周期时长（如 `5h 00m` / `7d 00h`）
-pub fn format_reset_countdown(quota_window: &QuotaWindow, now_secs: i64) -> String {
+fn format_window_countdown(
+    quota_window: &QuotaWindow,
+    now_secs: i64,
+    no_reset: &str,
+    imminent: &str,
+    fmt_idle: fn(&QuotaWindow) -> String,
+    fmt_dur: fn(i64) -> String,
+) -> String {
     match quota_window.reset_at {
-        None if quota_window.used_pct <= 0.0 => format_idle_cycle_duration(quota_window),
-        None => "周期刷新".to_string(),
+        None if quota_window.used_pct <= 0.0 => fmt_idle(quota_window),
+        None => no_reset.to_string(),
         Some(reset_secs) => {
-            let remaining_secs = reset_secs - now_secs;
-            if remaining_secs <= 0 {
-                return if quota_window.used_pct <= 0.0 {
-                    format_idle_cycle_duration(quota_window)
+            let rem = reset_secs - now_secs;
+            if rem <= 0 {
+                if quota_window.used_pct <= 0.0 {
+                    fmt_idle(quota_window)
                 } else {
-                    "即将重置".to_string()
-                };
+                    imminent.to_string()
+                }
+            } else {
+                fmt_dur(rem)
             }
-            format_duration_compact(remaining_secs)
         }
     }
+}
+
+/// 默认精简倒计时：`1h 42m`、`2d 04h`、`35m`、满血未启动周期显示对应周期时长（如 `5h 00m` / `7d 00h`）
+pub fn format_reset_countdown(quota_window: &QuotaWindow, now_secs: i64) -> String {
+    format_window_countdown(
+        quota_window,
+        now_secs,
+        "周期刷新",
+        "即将重置",
+        format_idle_cycle_duration,
+        format_duration_compact,
+    )
 }
 
 /// 贴边双行紧凑倒计时（最宽 `3d 04h` / `5h 00m` <= 6 字符，小尺寸零截断）
 pub fn format_compact_dual_line(quota_window: &QuotaWindow, now_secs: i64) -> String {
-    match quota_window.reset_at {
-        None if quota_window.used_pct <= 0.0 => format_idle_cycle_duration(quota_window),
-        None => "周期内".to_string(),
-        Some(reset_secs) => {
-            let rem = reset_secs - now_secs;
-            if rem <= 0 {
-                return if quota_window.used_pct <= 0.0 {
-                    format_idle_cycle_duration(quota_window)
-                } else {
-                    "即将".to_string()
-                };
-            }
-            format_duration_compact(rem)
-        }
-    }
+    format_window_countdown(
+        quota_window,
+        now_secs,
+        "周期内",
+        "即将",
+        format_idle_cycle_duration,
+        format_duration_compact,
+    )
 }
 
 /// 贴边单行超短单单位格式化（每侧 <= 3 字符，如 `3h` / `5h` / `7d` / `42m` / `0m`）
 pub fn format_ultra_short_unit(quota_window: &QuotaWindow, now_secs: i64) -> String {
-    match quota_window.reset_at {
-        None if quota_window.used_pct <= 0.0 => format_idle_ultra_short(quota_window),
-        None => "-".to_string(),
-        Some(reset_secs) => {
-            let rem = reset_secs - now_secs;
-            if rem <= 0 {
-                return if quota_window.used_pct <= 0.0 {
-                    format_idle_ultra_short(quota_window)
-                } else {
-                    "0m".to_string()
-                };
-            }
-            format_duration_ultra_short(rem)
-        }
-    }
+    format_window_countdown(
+        quota_window,
+        now_secs,
+        "-",
+        "0m",
+        format_idle_ultra_short,
+        format_duration_ultra_short,
+    )
 }
 
 fn format_weekday_cn(weekday: Weekday) -> &'static str {
@@ -291,12 +296,6 @@ pub fn format_account_heading(quota: &AccountQuota) -> String {
         Some(tag) => format!("{} [{tag}]", quota.provider_title),
         None => quota.provider_title.clone(),
     }
-}
-
-/// 卡片副标题（优先用户备注/副标题覆盖，其次脱敏邮箱或套餐名，绝不印出内部术语）
-#[cfg(test)]
-pub fn format_account_meta_line(quota: &AccountQuota, now_secs: i64) -> String {
-    format_account_meta_line_with_state(quota, now_secs, false, false)
 }
 
 /// 支持单账号手动刷新中的「刷新中...」与临时网络失败保底的「· 重试」温和提示

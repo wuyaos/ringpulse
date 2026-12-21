@@ -310,7 +310,7 @@ fn resolve_http_client(policy: &EffectivePolicy) -> Result<Client, String> {
         .timeout(Duration::from_secs(12))
         .pool_max_idle_per_host(1)
         .pool_idle_timeout(Duration::from_secs(30))
-        .user_agent(concat!("ringpulse/", env!("CARGO_PKG_VERSION")));
+        .user_agent(format!("RingPulse/{}", crate::data::updater::APP_VERSION));
 
     match &policy.proxy_url {
         Some(url) => {
@@ -477,6 +477,13 @@ async fn fetch_account_quota_with_snapshot(
         quota
     };
 
+    let read_stale_local = || {
+        pick_fresher_cache(
+            read_l1(u64::MAX / 2),
+            read_l2_local_agent_cache(account, accent_hex.clone(), u64::MAX / 2),
+        )
+    };
+
     if !force_direct {
         // 1. 同时读取未过期的 L1 Kettu、L2 本地 CLI 与内存直连缓存，按 synced_at 择更新鲜的一份
         //    （防止刚完成的手动/L3 直连快照被长 TTL 内的旧 L1/L2 缓存倒退覆盖，进而误触满血重置通知）
@@ -491,16 +498,16 @@ async fn fetch_account_quota_with_snapshot(
             return freshest;
         }
 
-        // 2. 若上次后台直连刚失败处于冷却期，在旧本地缓存与旧直连缓存中择更新鲜者返回，绝不倒退覆盖或轰炸故障接口
+        // 2. 若上次后台直连刚失败处于冷却期，在旧本地缓存与旧直连缓存中择更新鲜者返回并保留失败提示，绝不轰炸故障接口
         if let Some(last_err) = read_direct_failure_cooldown(account, policy, now_secs) {
-            let stale_local = pick_fresher_cache(
-                read_l1(u64::MAX / 2),
-                read_l2_local_agent_cache(account, accent_hex.clone(), u64::MAX / 2),
-            );
+            let stale_local = read_stale_local();
             let stale_direct =
                 read_direct_cache(account, accent_hex.clone(), policy, now_secs, false)
                     .map(hydrate_direct_identity);
-            if let Some(stale) = pick_fresher_cache(stale_local, stale_direct) {
+            if let Some(mut stale) = pick_fresher_cache(stale_local, stale_direct) {
+                if let Some(err) = last_err {
+                    stale.error = Some(format!("接口刷新失败，展示上次缓存: {err}"));
+                }
                 return stale;
             }
             return AccountQuota::empty(account, accent_hex, last_err);
@@ -515,11 +522,7 @@ async fn fetch_account_quota_with_snapshot(
             quota
         }
         Err(DirectFetchError::MissingToken) => {
-            let stale_local = pick_fresher_cache(
-                read_l1(u64::MAX / 2),
-                read_l2_local_agent_cache(account, accent_hex.clone(), u64::MAX / 2),
-            );
-            if let Some(stale) = stale_local {
+            if let Some(stale) = read_stale_local() {
                 return stale;
             }
             let hint = if account.provider.is_api_key_provider() {
@@ -532,14 +535,10 @@ async fn fetch_account_quota_with_snapshot(
         Err(DirectFetchError::Failed(err)) => {
             let finished_secs = Utc::now().timestamp();
             record_direct_cache_failure(account, policy, &err, finished_secs);
-            let stale_local = pick_fresher_cache(
-                read_l1(u64::MAX / 2),
-                read_l2_local_agent_cache(account, accent_hex.clone(), u64::MAX / 2),
-            );
             let stale_direct =
                 read_direct_cache(account, accent_hex.clone(), policy, finished_secs, false)
                     .map(hydrate_direct_identity);
-            if let Some(mut stale) = pick_fresher_cache(stale_local, stale_direct) {
+            if let Some(mut stale) = pick_fresher_cache(read_stale_local(), stale_direct) {
                 stale.error = Some(format!("接口刷新失败，展示上次缓存: {err}"));
                 return stale;
             }
@@ -858,37 +857,37 @@ fn parse_kimi(json: &Value) -> Option<(QuotaPool, Option<String>)> {
     parse_generic_quota_json(json)
 }
 
-/// 判定调用 `agy usage --json` 时是否应启用文件级 OAuth 令牌隔离（`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`）：
-/// - 命名隔离实例（`instance_key` 含 `~`，如 `antigravity~11` / `antigravity~ros`）：强制开启，
-///   避免 `agy.exe` 默认读取全局 Windows 凭据管理器导致所有 Antigravity 账号串读成默认主号；
-/// - 默认实例（无 `~`）：若其 `profile_dir/.gemini/antigravity-cli/antigravity-oauth-token` 存在则开启文件隔离，
-///   否则显式移除该环境变量以正常读取系统凭据管理器中的默认主号。
-pub(crate) fn should_force_agy_file_token_storage(
-    account: &AccountConfig,
-    profile_dir: &std::path::Path,
-) -> bool {
-    let is_isolated_instance = account
-        .instance_key
-        .as_deref()
-        .is_some_and(|key| key.contains('~'));
-    if is_isolated_instance {
-        return true;
-    }
+/// 返回指定 `profile_dir` 下 Antigravity CLI 的文件级 OAuth 令牌路径
+pub(crate) fn agy_oauth_token_path(profile_dir: &std::path::Path) -> PathBuf {
     profile_dir
         .join(".gemini")
         .join("antigravity-cli")
         .join("antigravity-oauth-token")
-        .is_file()
 }
 
-fn resolve_agy_cli_path() -> Option<PathBuf> {
+/// 一步完成 Antigravity CLI 令牌隔离判定（单次磁盘 stat）：
+/// - 返回 `None`：命名隔离实例（含 `~`）缺少独立 `antigravity-oauth-token` 文件，直接短路拒绝启动 `agy.exe`；
+/// - 返回 `Some(true)`：存在独立令牌文件（隔离实例或默认实例），启用 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`；
+/// - 返回 `Some(false)`：默认实例且无独立令牌文件，允许读取系统凭据管理器中的默认主号。
+pub(crate) fn resolve_agy_file_token_storage(
+    account: &AccountConfig,
+    profile_dir: &std::path::Path,
+) -> Option<bool> {
+    let has_token = agy_oauth_token_path(profile_dir).is_file();
+    if account.is_isolated_instance() && !has_token {
+        return None;
+    }
+    Some(has_token)
+}
+
+fn resolve_agy_cli_path() -> PathBuf {
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         let default_exe = local_app_data.join("agy").join("bin").join("agy.exe");
         if default_exe.is_file() {
-            return Some(default_exe);
+            return default_exe;
         }
     }
-    Some(PathBuf::from("agy"))
+    PathBuf::from("agy")
 }
 
 /// 静默调用官方 `agy usage --json` 主动查询 Antigravity 双池实时额度（支持多实例隔离、代理注入与 15s 超时强杀）
@@ -897,12 +896,13 @@ async fn fetch_antigravity_via_cli(
     accent_hex: String,
     policy: &EffectivePolicy,
 ) -> Result<AccountQuota, DirectFetchError> {
-    let exe = resolve_agy_cli_path().ok_or(DirectFetchError::MissingToken)?;
+    let exe = resolve_agy_cli_path();
     let profile_dir = resolve_agent_home_dirs(account)
         .into_iter()
         .find(|dir| dir.is_dir())
         .ok_or(DirectFetchError::MissingToken)?;
-    let force_file_token_storage = should_force_agy_file_token_storage(account, &profile_dir);
+    let force_file_token_storage = resolve_agy_file_token_storage(account, &profile_dir)
+        .ok_or(DirectFetchError::MissingToken)?;
     let proxy_url = policy.proxy_url.clone();
 
     let raw_json = tokio::task::spawn_blocking(move || -> Result<Value, DirectFetchError> {
@@ -920,34 +920,18 @@ async fn fetch_antigravity_via_cli(
             cmd.env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
         }
 
-        if let Some(proxy) = proxy_url.as_deref() {
-            for key in [
-                "HTTPS_PROXY",
-                "HTTP_PROXY",
-                "ALL_PROXY",
-                "https_proxy",
-                "http_proxy",
-                "all_proxy",
-            ] {
+        for key in crate::data::config::PROXY_ENV_KEYS {
+            if let Some(proxy) = proxy_url.as_deref() {
                 cmd.env(key, proxy);
-            }
-        } else {
-            for key in [
-                "HTTPS_PROXY",
-                "HTTP_PROXY",
-                "ALL_PROXY",
-                "https_proxy",
-                "http_proxy",
-                "all_proxy",
-            ] {
+            } else {
                 cmd.env_remove(key);
             }
         }
 
         #[cfg(target_os = "windows")]
         {
+            use crate::platform::CREATE_NO_WINDOW;
             use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
@@ -1054,21 +1038,11 @@ pub(crate) fn parse_agy_usage_json(json: &Value) -> Option<Vec<QuotaPool>> {
     let groups = json
         .pointer("/command/data/groups")
         .and_then(Value::as_array)?;
-    let mut ordered_names: Vec<Option<String>> = Vec::with_capacity(groups.len());
-    let mut pools_map: HashMap<Option<String>, QuotaPool> = HashMap::new();
+    let mut pools: Vec<QuotaPool> = Vec::with_capacity(groups.len());
 
     for group in groups {
         let raw_name = group.get("name").and_then(Value::as_str).unwrap_or("");
-        let lower_name = raw_name.to_ascii_lowercase();
-        let pool_name = if lower_name.contains("gemini") {
-            Some("Gemini".to_string())
-        } else if lower_name.contains("claude") || lower_name.contains("gpt") {
-            Some("Claude & GPT".to_string())
-        } else if !raw_name.trim().is_empty() {
-            Some(raw_name.trim().to_string())
-        } else {
-            None
-        };
+        let pool_name = crate::data::quota_model::canonical_pool_name(raw_name, true);
 
         let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
             continue;
@@ -1115,43 +1089,33 @@ pub(crate) fn parse_agy_usage_json(json: &Value) -> Option<Vec<QuotaPool>> {
                 reset_elapsed_in_cache: false,
             };
 
-            if !pools_map.contains_key(&pool_name) {
-                ordered_names.push(pool_name.clone());
-                pools_map.insert(
-                    pool_name.clone(),
-                    QuotaPool {
+            let idx = match pools.iter().position(|p| p.pool_name == pool_name) {
+                Some(i) => i,
+                None => {
+                    pools.push(QuotaPool {
                         pool_name: pool_name.clone(),
                         short_window: None,
                         long_window: None,
-                    },
-                );
-            }
-            if let Some(pool) = pools_map.get_mut(&pool_name) {
-                if is_short {
-                    pool.short_window = Some(win);
-                } else if is_long {
-                    pool.long_window = Some(win);
-                } else if pool.short_window.is_none() {
-                    pool.short_window = Some(win);
-                } else {
-                    pool.long_window = Some(win);
+                    });
+                    pools.len() - 1
                 }
+            };
+            let pool = &mut pools[idx];
+            if is_short {
+                pool.short_window = Some(win);
+            } else if is_long {
+                pool.long_window = Some(win);
+            } else if pool.short_window.is_none() {
+                pool.short_window = Some(win);
+            } else {
+                pool.long_window = Some(win);
             }
         }
     }
 
-    if pools_map.is_empty() {
+    if pools.is_empty() {
         return None;
     }
-    ordered_names.sort_by_key(|name| match name.as_deref() {
-        Some("Gemini") => 0,
-        Some("Claude & GPT") => 1,
-        None => 2,
-        _ => 3,
-    });
-    let pools: Vec<QuotaPool> = ordered_names
-        .into_iter()
-        .filter_map(|name| pools_map.remove(&name))
-        .collect();
-    (!pools.is_empty()).then_some(pools)
+    pools.sort_by_key(|p| crate::data::quota_model::pool_sort_key(p.pool_name.as_deref()));
+    Some(pools)
 }

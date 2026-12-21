@@ -1,10 +1,75 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::Deserialize;
 
-static CONFIG_SAVE_LOCK: Mutex<()> = Mutex::new(());
+/// 代理环境变量探测与子进程注入的统一键名列表
+pub const PROXY_ENV_KEYS: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+static CONFIG_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+static CONFIG_SAVE_LOCK: Mutex<u64> = Mutex::new(0);
+
+/// 分配单调递增的配置保存序号，用于防止异步防抖写线程乱序覆盖新配置
+pub fn next_config_save_seq() -> u64 {
+    CONFIG_SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// 规范化代理 URL（缺省协议时补全 `http://`）
+pub fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+/// 当前仅接受 HTTP / HTTPS 代理协议（reqwest 未启用 socks 特性）
+pub fn is_supported_http_proxy(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+pub(crate) fn resolve_system_proxy_from<'a>(
+    kettu_proxy: Option<&str>,
+    env_candidates: impl IntoIterator<Item = &'a str>,
+    windows_proxy: Option<&str>,
+) -> Option<String> {
+    let valid = |raw: &str| normalize_proxy_url(raw).filter(|url| is_supported_http_proxy(url));
+    kettu_proxy
+        .and_then(valid)
+        .or_else(|| env_candidates.into_iter().find_map(valid))
+        .or_else(|| windows_proxy.and_then(valid))
+}
+
+/// 统一系统代理回退解析链：Kettu 代理 -> 环境变量 -> Windows 系统代理（自动跳过不支持的 socks* 代理）
+pub fn resolve_system_proxy(
+    kettu_proxy: Option<&str>,
+    windows_proxy: Option<&str>,
+) -> Option<String> {
+    let env_vals: Vec<String> = PROXY_ENV_KEYS
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .collect();
+    resolve_system_proxy_from(
+        kettu_proxy,
+        env_vals.iter().map(String::as_str),
+        windows_proxy,
+    )
+}
 
 use crate::data::cache::{discover_kettu_accounts, read_kettu_agent_summary};
 use crate::data::model::{
@@ -72,7 +137,6 @@ pub(crate) fn migrate_legacy_config(config: &mut AppConfig, is_legacy_panel_mode
         changed = true;
     }
     if original_version < 3 {
-        config.appearance.edge_hover_peek = false;
         config.appearance.global_hotkey = false;
         if !config.appearance.animations {
             config.appearance.motion_mode = MotionMode::Off;
@@ -119,7 +183,7 @@ pub(crate) fn migrate_legacy_config(config: &mut AppConfig, is_legacy_panel_mode
     for account in &mut config.accounts {
         if account.id == "kettu-glm"
             && account.provider == ProviderKind::ZhipuCn
-            && account.name == "智谱 BigModel (国内)"
+            && account.name == ProviderKind::ZhipuCn.display_name()
             && let Some((Some(label), _)) = kettu_meta.get("glm")
             && label.to_ascii_lowercase().contains("z.ai")
         {
@@ -166,22 +230,50 @@ pub(crate) fn migrate_legacy_config(config: &mut AppConfig, is_legacy_panel_mode
 }
 
 pub fn save_config(config: &AppConfig) -> Result<(), String> {
-    let _guard = CONFIG_SAVE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let path = config_path();
+    save_config_with_seq(config, next_config_save_seq())
+}
+
+pub(crate) fn save_config_to_path_with_seq(
+    path: &std::path::Path,
+    config: &AppConfig,
+    last_written: &mut u64,
+    seq: u64,
+) -> Result<(), String> {
+    if seq < *last_written {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| format!("创建配置目录失败: {err}"))?;
     }
     let body = toml::to_string_pretty(config).map_err(|err| format!("序列化配置失败: {err}"))?;
     let tmp_path = path.with_extension("toml.tmp");
     fs::write(&tmp_path, &body).map_err(|err| format!("写入临时配置文件失败: {err}"))?;
-    if fs::rename(&tmp_path, &path).is_err() {
-        let res = fs::write(&path, &body).map_err(|err| format!("写入配置文件失败: {err}"));
-        let _ = fs::remove_file(&tmp_path);
-        return res;
+    let mut renamed = false;
+    for attempt in 0..3 {
+        if fs::rename(&tmp_path, path).is_ok() {
+            renamed = true;
+            break;
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
+    if !renamed {
+        let res = fs::write(path, &body).map_err(|err| format!("写入配置文件失败: {err}"));
+        let _ = fs::remove_file(&tmp_path);
+        res?;
+    }
+    *last_written = seq;
     Ok(())
+}
+
+/// 带单调序号的线程安全原子落盘：若已有更新序号写入磁盘则跳过旧快照，并对 Windows rename 短锁做有限重试
+pub fn save_config_with_seq(config: &AppConfig, seq: u64) -> Result<(), String> {
+    let mut last_written = CONFIG_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = config_path();
+    save_config_to_path_with_seq(&path, config, &mut last_written, seq)
 }
 
 #[derive(Debug, Deserialize)]
@@ -260,24 +352,10 @@ pub fn resolve_effective_policy_with_kettu_proxy(
                     .filter(|url| !url.is_empty())
             })
             .map(ToString::to_string),
-        ProxyMode::System => kettu_proxy
-            .and_then(crate::data::updater::normalize_proxy_url)
-            .filter(|url| crate::data::updater::is_supported_http_proxy(url))
-            .or_else(|| {
-                ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
-                    .into_iter()
-                    .find_map(|key| {
-                        std::env::var(key)
-                            .ok()
-                            .and_then(|val| crate::data::updater::normalize_proxy_url(&val))
-                            .filter(|url| crate::data::updater::is_supported_http_proxy(url))
-                    })
-            })
-            .or_else(|| {
-                crate::platform::system_integration::read_windows_system_proxy()
-                    .and_then(|val| crate::data::updater::normalize_proxy_url(&val))
-                    .filter(|url| crate::data::updater::is_supported_http_proxy(url))
-            }),
+        ProxyMode::System => {
+            let win_proxy = crate::platform::system_integration::read_windows_system_proxy();
+            resolve_system_proxy(kettu_proxy, win_proxy.as_deref())
+        }
     };
 
     EffectivePolicy {
