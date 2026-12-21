@@ -858,6 +858,29 @@ fn parse_kimi(json: &Value) -> Option<(QuotaPool, Option<String>)> {
     parse_generic_quota_json(json)
 }
 
+/// 判定调用 `agy usage --json` 时是否应启用文件级 OAuth 令牌隔离（`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`）：
+/// - 命名隔离实例（`instance_key` 含 `~`，如 `antigravity~11` / `antigravity~ros`）：强制开启，
+///   避免 `agy.exe` 默认读取全局 Windows 凭据管理器导致所有 Antigravity 账号串读成默认主号；
+/// - 默认实例（无 `~`）：若其 `profile_dir/.gemini/antigravity-cli/antigravity-oauth-token` 存在则开启文件隔离，
+///   否则显式移除该环境变量以正常读取系统凭据管理器中的默认主号。
+pub(crate) fn should_force_agy_file_token_storage(
+    account: &AccountConfig,
+    profile_dir: &std::path::Path,
+) -> bool {
+    let is_isolated_instance = account
+        .instance_key
+        .as_deref()
+        .is_some_and(|key| key.contains('~'));
+    if is_isolated_instance {
+        return true;
+    }
+    profile_dir
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token")
+        .is_file()
+}
+
 fn resolve_agy_cli_path() -> Option<PathBuf> {
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         let default_exe = local_app_data.join("agy").join("bin").join("agy.exe");
@@ -879,6 +902,7 @@ async fn fetch_antigravity_via_cli(
         .into_iter()
         .find(|dir| dir.is_dir())
         .ok_or(DirectFetchError::MissingToken)?;
+    let force_file_token_storage = should_force_agy_file_token_storage(account, &profile_dir);
     let proxy_url = policy.proxy_url.clone();
 
     let raw_json = tokio::task::spawn_blocking(move || -> Result<Value, DirectFetchError> {
@@ -889,6 +913,12 @@ async fn fetch_antigravity_via_cli(
             .stderr(Stdio::piped())
             .env("USERPROFILE", &profile_dir)
             .env("HOME", &profile_dir);
+
+        if force_file_token_storage {
+            cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        } else {
+            cmd.env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
+        }
 
         if let Some(proxy) = proxy_url.as_deref() {
             for key in [

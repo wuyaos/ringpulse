@@ -1626,3 +1626,55 @@ fn fresher_direct_cache_wins_over_older_l1_within_ttl() {
         "must preserve newer <1% direct snapshot instead of regressing to stale L1 100%"
     );
 }
+
+#[test]
+fn agy_file_token_storage_isolates_named_instances_and_keeps_default_keyring() {
+    use crate::data::fetch::should_force_agy_file_token_storage;
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "ringpulse-agy-isolation-test-{}",
+        std::process::id()
+    ));
+    let default_dir = temp_root.join("default-home");
+    let default_with_file_dir = temp_root.join("default-with-file");
+    let isolated_dir = temp_root.join("isolated-empty");
+    let _ = std::fs::remove_dir_all(&temp_root);
+    std::fs::create_dir_all(&default_dir).expect("mkdir default");
+    std::fs::create_dir_all(
+        default_with_file_dir
+            .join(".gemini")
+            .join("antigravity-cli"),
+    )
+    .expect("mkdir default_with_file");
+    std::fs::write(
+        default_with_file_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token"),
+        "{}",
+    )
+    .expect("write token");
+    std::fs::create_dir_all(&isolated_dir).expect("mkdir isolated");
+
+    let mut isolated_acc = AccountConfig::new_blank(1);
+    isolated_acc.provider = ProviderKind::Antigravity;
+    isolated_acc.instance_key = Some("antigravity~ros".into());
+    assert!(
+        should_force_agy_file_token_storage(&isolated_acc, &isolated_dir),
+        "named ~ instance must ALWAYS force file token storage so it never reads global Windows Credential Manager"
+    );
+
+    let mut default_acc = AccountConfig::new_blank(2);
+    default_acc.provider = ProviderKind::Antigravity;
+    default_acc.instance_key = Some("antigravity".into());
+    assert!(
+        !should_force_agy_file_token_storage(&default_acc, &default_dir),
+        "default instance without token file must allow Windows Credential Manager keyring"
+    );
+    assert!(
+        should_force_agy_file_token_storage(&default_acc, &default_with_file_dir),
+        "default instance with explicit token file should use file token storage"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
