@@ -1,6 +1,6 @@
 [package]
 name = "ringpulse"
-version = "0.8.8"
+version = "0.8.9"
 edition = "2024"
 description = "Lightweight native Windows desktop AI Coding Plan quota monitor built with Rust and GPUI"
 license = "MIT"
