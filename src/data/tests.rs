@@ -1896,3 +1896,175 @@ fn config_save_seq_drops_stale_writes_and_system_proxy_skips_socks() {
         Some("http://127.0.0.1:8080".to_string())
     );
 }
+
+#[test]
+fn short_window_reset_toast_suppressed_when_same_pool_long_window_at_or_below_1pct() {
+    use crate::platform::system_integration::collect_quota_toasts_at;
+
+    let now_secs = 1_797_800_000;
+    let old_5h_reset = now_secs - 10; // 5h 窗口已真实到期重置
+    let future_7d_reset = now_secs + 3 * 86_400;
+
+    // 1. 同池 7d 剩余 0% / 0.45%(<1%) / 1.0%(边界) 时，5h 真实满血重置均被抑制
+    for long_used_pct in [100.0_f32, 99.55, 99.0] {
+        let mut prev = sample_quota(vec![QuotaPool {
+            pool_name: Some("Gemini".into()),
+            short_window: Some(make_window("5h", 92.0, Some(old_5h_reset))),
+            long_window: Some(make_window("7d", long_used_pct, Some(future_7d_reset))),
+        }]);
+        prev.synced_at = now_secs - 60;
+
+        let mut next = prev.clone();
+        next.pools[0].short_window = Some(make_window("5h", 0.0, None));
+        next.synced_at = now_secs;
+
+        let mut keys = HashSet::new();
+        let toasts = collect_quota_toasts_at(
+            std::slice::from_ref(&prev),
+            std::slice::from_ref(&next),
+            &mut keys,
+            now_secs,
+        );
+        assert!(
+            toasts.is_empty(),
+            "5h reset must be suppressed when same-pool 7d used_pct={long_used_pct}, got: {toasts:?}"
+        );
+        assert!(
+            keys.is_empty(),
+            "suppressed 5h reset must not pollute notified_keys"
+        );
+    }
+
+    // 2. 跨池独立判定：Claude & GPT 7d=0% 仅抑制 Claude & GPT 5h，不影响 Gemini 5h（7d 剩余 20%）正常通知
+    let mut prev_multi = sample_quota(vec![
+        QuotaPool {
+            pool_name: Some("Gemini".into()),
+            short_window: Some(make_window("5h", 88.0, Some(old_5h_reset))),
+            long_window: Some(make_window("7d", 80.0, Some(future_7d_reset))),
+        },
+        QuotaPool {
+            pool_name: Some("Claude & GPT".into()),
+            short_window: Some(make_window("5h", 95.0, Some(old_5h_reset))),
+            long_window: Some(make_window("7d", 100.0, Some(future_7d_reset))),
+        },
+    ]);
+    prev_multi.synced_at = now_secs - 60;
+
+    let mut next_multi = prev_multi.clone();
+    next_multi.pools[0].short_window = Some(make_window("5h", 0.0, None));
+    next_multi.pools[1].short_window = Some(make_window("5h", 0.0, None));
+    next_multi.synced_at = now_secs;
+
+    let mut keys = HashSet::new();
+    let toasts = collect_quota_toasts_at(
+        std::slice::from_ref(&prev_multi),
+        std::slice::from_ref(&next_multi),
+        &mut keys,
+        now_secs,
+    );
+    assert_eq!(
+        toasts.len(),
+        1,
+        "only Gemini 5h reset should notify: {toasts:?}"
+    );
+    assert!(toasts[0].0.contains("额度已满血重置"));
+    assert!(toasts[0].1.contains("Gemini 5h"));
+
+    // 3. 7d 自身真正到期满血重置时照常通知
+    let mut prev_7d = sample_quota(vec![QuotaPool {
+        pool_name: Some("Gemini".into()),
+        short_window: Some(make_window("5h", 0.0, None)),
+        long_window: Some(make_window("7d", 100.0, Some(now_secs - 5))),
+    }]);
+    prev_7d.synced_at = now_secs - 60;
+
+    let mut next_7d = prev_7d.clone();
+    next_7d.pools[0].long_window = Some(make_window("7d", 0.0, None));
+    next_7d.synced_at = now_secs;
+
+    let mut keys_7d = HashSet::new();
+    let toasts_7d = collect_quota_toasts_at(
+        std::slice::from_ref(&prev_7d),
+        std::slice::from_ref(&next_7d),
+        &mut keys_7d,
+        now_secs,
+    );
+    assert_eq!(toasts_7d.len(), 1);
+    assert!(toasts_7d[0].1.contains("Gemini 7d"));
+
+    // 4. 紧邻 1% 上边界（7d used_pct=98.9 -> 剩余 1.1% > 1%）：5h 满血重置应正常通知
+    let mut prev_above = sample_quota(vec![QuotaPool {
+        pool_name: Some("Gemini".into()),
+        short_window: Some(make_window("5h", 92.0, Some(old_5h_reset))),
+        long_window: Some(make_window("7d", 98.9, Some(future_7d_reset))),
+    }]);
+    prev_above.synced_at = now_secs - 60;
+    let mut next_above = prev_above.clone();
+    next_above.pools[0].short_window = Some(make_window("5h", 0.0, None));
+    next_above.synced_at = now_secs;
+    let mut keys_above = HashSet::new();
+    let toasts_above = collect_quota_toasts_at(
+        std::slice::from_ref(&prev_above),
+        std::slice::from_ref(&next_above),
+        &mut keys_above,
+        now_secs,
+    );
+    assert_eq!(toasts_above.len(), 1);
+    assert!(toasts_above[0].1.contains("Gemini 5h"));
+
+    // 5. 同快照并发跳变：7d 从 85% 跌至 100%(耗尽) 且 5h 同时重置 -> 抑制 5h 重置，但 7d 耗尽照常提醒
+    let mut prev_sim = sample_quota(vec![QuotaPool {
+        pool_name: Some("Gemini".into()),
+        short_window: Some(make_window("5h", 90.0, Some(old_5h_reset))),
+        long_window: Some(make_window("7d", 85.0, Some(future_7d_reset))),
+    }]);
+    prev_sim.synced_at = now_secs - 60;
+    let mut next_sim = prev_sim.clone();
+    next_sim.pools[0].short_window = Some(make_window("5h", 0.0, None));
+    next_sim.pools[0].long_window = Some(make_window("7d", 100.0, Some(future_7d_reset)));
+    next_sim.synced_at = now_secs;
+    let mut keys_sim = HashSet::new();
+    let toasts_sim = collect_quota_toasts_at(
+        std::slice::from_ref(&prev_sim),
+        std::slice::from_ref(&next_sim),
+        &mut keys_sim,
+        now_secs,
+    );
+    assert_eq!(toasts_sim.len(), 1);
+    assert!(toasts_sim[0].0.contains("额度已耗尽"));
+    assert!(toasts_sim[0].1.contains("Gemini 7d"));
+
+    // 6. 跨周期恢复闭环：5h 重置曾被抑制 -> 7d 恢复满血 -> 5h 再次消耗并重置应正常通知
+    let t_recover = future_7d_reset + 10;
+    let mut after_7d_recover = next_sim.clone();
+    after_7d_recover.pools[0].long_window = Some(make_window("7d", 0.0, None));
+    after_7d_recover.synced_at = t_recover;
+    let _ = collect_quota_toasts_at(
+        std::slice::from_ref(&next_sim),
+        std::slice::from_ref(&after_7d_recover),
+        &mut keys_sim,
+        t_recover,
+    );
+    let mut next_5h_used = after_7d_recover.clone();
+    next_5h_used.pools[0].short_window = Some(make_window("5h", 85.0, Some(t_recover + 18_000)));
+    next_5h_used.synced_at = t_recover + 60;
+    let _ = collect_quota_toasts_at(
+        std::slice::from_ref(&after_7d_recover),
+        std::slice::from_ref(&next_5h_used),
+        &mut keys_sim,
+        t_recover + 60,
+    );
+    let t_next_5h_reset = t_recover + 18_010;
+    let mut next_5h_reset = next_5h_used.clone();
+    next_5h_reset.pools[0].short_window = Some(make_window("5h", 0.0, None));
+    next_5h_reset.synced_at = t_next_5h_reset;
+    let toasts_recovered = collect_quota_toasts_at(
+        std::slice::from_ref(&next_5h_used),
+        std::slice::from_ref(&next_5h_reset),
+        &mut keys_sim,
+        t_next_5h_reset,
+    );
+    assert_eq!(toasts_recovered.len(), 1);
+    assert!(toasts_recovered[0].0.contains("额度已满血重置"));
+    assert!(toasts_recovered[0].1.contains("Gemini 5h"));
+}

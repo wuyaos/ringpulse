@@ -603,6 +603,8 @@ use crate::ui::format::format_account_heading;
 const RESET_CLOCK_SKEW_SECS: i64 = 60;
 /// 未到旧周期重置点时，仅当新 reset_at 明确跨越至少 30 分钟进入下一周期才视为真实提前重置
 const RESET_NEW_CYCLE_MIN_ADVANCE_SECS: i64 = 1_800;
+/// 同池长周期窗口（如 7d）剩余 <= 1% 时视为实际不可用，抑制短周期窗口（如 5h）的满血重置通知
+const LONG_WINDOW_EXHAUSTED_SUPPRESS_PCT: f32 = 1.0;
 
 /// 格式化通知文案中的剩余百分比，与界面 `format_compact_pct` 保持一致（`0 < rem < 1` 显示 `<1%`）
 fn format_toast_remaining_pct(rem: f32) -> String {
@@ -683,20 +685,32 @@ pub(crate) fn collect_quota_toasts_at(
             else {
                 continue;
             };
-            for (prev_opt, next_opt) in [
-                (&prev_pool.short_window, &next_pool.short_window),
-                (&prev_pool.long_window, &next_pool.long_window),
+            let ctx = WindowToastCtx {
+                account_id: &next_quota.account_id,
+                heading: &heading,
+                pool_name: next_pool.pool_name.as_deref(),
+                now_secs,
+            };
+            let suppress_short_reset = next_pool
+                .long_window
+                .as_ref()
+                .is_some_and(|w| w.remaining_pct() <= LONG_WINDOW_EXHAUSTED_SUPPRESS_PCT);
+            for (prev_opt, next_opt, suppress_reset) in [
+                (
+                    &prev_pool.short_window,
+                    &next_pool.short_window,
+                    suppress_short_reset,
+                ),
+                (&prev_pool.long_window, &next_pool.long_window, false),
             ] {
                 if let (Some(prev_win), Some(next_win)) = (prev_opt, next_opt) {
                     check_window_toast(
+                        &ctx,
                         notified_keys,
                         &mut toasts,
-                        &next_quota.account_id,
-                        &heading,
-                        next_pool.pool_name.as_deref(),
                         prev_win,
                         next_win,
-                        now_secs,
+                        suppress_reset,
                     );
                 }
             }
@@ -705,22 +719,28 @@ pub(crate) fn collect_quota_toasts_at(
     toasts
 }
 
+struct WindowToastCtx<'a> {
+    account_id: &'a str,
+    heading: &'a str,
+    pool_name: Option<&'a str>,
+    now_secs: i64,
+}
+
 /// 四阶额度桌面通知：与 5 级健康色阶对齐（25% 注意 / 10% 告急 / 0% 耗尽 / 满血重置恢复）
-#[allow(clippy::too_many_arguments)]
 fn check_window_toast(
+    ctx: &WindowToastCtx<'_>,
     notified_keys: &mut HashSet<String>,
     toasts: &mut Vec<(String, String)>,
-    account_id: &str,
-    heading: &str,
-    pool_name: Option<&str>,
     prev_win: &QuotaWindow,
     next_win: &QuotaWindow,
-    now_secs: i64,
+    suppress_reset: bool,
 ) {
-    let scope = match pool_name {
+    let scope = match ctx.pool_name {
         Some(pool) => format!("{pool} {}", next_win.label),
         None => next_win.label.clone(),
     };
+    let account_id = ctx.account_id;
+    let heading = ctx.heading;
     let prev_rem = prev_win.remaining_pct();
     let next_rem = next_win.remaining_pct();
     let next_rem_label = format_toast_remaining_pct(next_rem);
@@ -755,9 +775,10 @@ fn check_window_toast(
                 format!("{scope} 剩余 {next_rem_label}，请注意控制消耗节奏"),
             ));
         }
-    } else if prev_rem <= 30.0
+    } else if !suppress_reset
+        && prev_rem <= 30.0
         && next_rem >= 90.0
-        && is_confirmed_quota_reset(prev_win, next_win, now_secs)
+        && is_confirmed_quota_reset(prev_win, next_win, ctx.now_secs)
     {
         let cycle_marker = prev_win.reset_at.or(next_win.reset_at);
         let key = format!("reset:{account_id}:{scope}:{cycle_marker:?}");
