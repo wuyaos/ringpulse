@@ -43,7 +43,7 @@
 
 校验示例（PowerShell）：
 ```powershell
-Get-FileHash .\ringpulse-v0.9.0-win64-portable.exe -Algorithm SHA256
+Get-FileHash .\ringpulse-v0.9.1-win64-portable.exe -Algorithm SHA256
 ```
 
 ---
@@ -77,7 +77,7 @@ cargo build --release
 ## 自动发布流程（GitHub Actions）
 
 - **持续集成（`.github/workflows/ci.yml`）**：每次推送到 `main` / `master` 或提交 Pull Request 时，自动在 `windows-latest` 上执行格式校验、Clippy（`-D warnings`）、单元测试与 Release 构建。
-- **自动打包发布（`.github/workflows/release.yml`）**：推送语义化版本标签（例如 `git tag v0.9.0 && git push origin v0.9.0`）后，自动校验 `Cargo.toml` 版本号一致性、编译 Release、打包便携版 EXE 与 Inno Setup 用户级安装包、生成 `SHA256SUMS.txt` 并自动发布 GitHub Release。
+- **自动打包发布（`.github/workflows/release.yml`）**：推送语义化版本标签（例如 `git tag v0.9.1 && git push origin v0.9.1`）后，自动校验 `Cargo.toml` 版本号一致性、编译 Release、打包便携版 EXE 与 Inno Setup 用户级安装包、生成 `SHA256SUMS.txt` 并自动发布 GitHub Release。
 
 ---
 
