@@ -78,12 +78,14 @@ pub fn init_system_tray(sender: async_channel::Sender<TrayAction>) {
                 MouseButton::Left => {
                     let _ = sender.try_send(TrayAction::ToggleFlyout);
                 }
+                MouseButton::Middle => {
+                    let _ = sender.try_send(TrayAction::ForceRefresh);
+                }
                 MouseButton::Right => {
                     let (x, y) = win32::get_cursor_screen_pos()
                         .unwrap_or((position.x.round() as i32, position.y.round() as i32));
                     let _ = sender.try_send(TrayAction::OpenContextMenu { x, y });
                 }
-                _ => {}
             }
         }
     }));

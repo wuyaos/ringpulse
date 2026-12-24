@@ -3,6 +3,7 @@
 
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -17,6 +18,9 @@ use super::settings_panels::{
     card_box, section_label, setting_divider, setting_row, setting_row_desc,
 };
 use super::settings_view::SettingsView;
+
+const PANEL_TOP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/></svg>"#;
+const FLOATING_WINDOW_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="14" x="3" y="5" rx="2"/><path d="M3 10h18"/></svg>"#;
 
 pub(super) fn render_appearance_section(
     view: &SettingsView,
@@ -43,6 +47,7 @@ pub(super) fn render_appearance_section(
         (PanelMaterial::Solid, "纯色", "不透明深底"),
     ];
 
+    let preview_opacity = opacity_pct.max(48);
     let material_cards =
         div()
             .grid()
@@ -67,8 +72,80 @@ pub(super) fn render_appearance_section(
                                 theme::text_primary(),
                             )
                         };
+                        let mat_opacity = if mat == PanelMaterial::Solid {
+                            100
+                        } else {
+                            preview_opacity
+                        };
+                        let mini_preview = div()
+                            .relative()
+                            .w(px(32.0))
+                            .h(px(22.0))
+                            .flex_shrink_0()
+                            .rounded(px(4.0))
+                            .overflow_hidden()
+                            .bg(theme::window_root_surface(mat, mat_opacity))
+                            .border_1()
+                            .border_color(theme::edge_dock_border(mat, mat_opacity))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .bg(theme::card_surface_gradient(mat, mat_opacity)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .left(px(0.0))
+                                    .right(px(0.0))
+                                    .h(px(1.0))
+                                    .bg(theme::specular_top_highlight(mat_opacity)),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .size_full()
+                                    .px(px(4.0))
+                                    .py(px(4.5))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(3.5))
+                                            .rounded_full()
+                                            .bg(theme::bar_track_surface(mat))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(0.76))
+                                                    .rounded_full()
+                                                    .bg(theme::accent_blue()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(3.5))
+                                            .rounded_full()
+                                            .bg(theme::bar_track_surface(mat))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(0.48))
+                                                    .rounded_full()
+                                                    .bg(theme::status_healthy()),
+                                            ),
+                                    ),
+                            );
+
                         div()
                             .id(("settings-material", idx))
+                            .relative()
                             .p(px(9.0))
                             .rounded(px(theme::CONTROL_RADIUS_PX))
                             .cursor_pointer()
@@ -83,26 +160,57 @@ pub(super) fn render_appearance_section(
                                 })
                             })
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .items_center()
+                            .gap(px(9.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.store.update(cx, |s, cx| {
                                     s.mutate_appearance(cx, |app| app.material = mat);
                                 });
                             }))
+                            .child(mini_preview)
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(title_color)
-                                    .child(name),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.5))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(title_color)
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme::text_muted())
+                                            .child(desc),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(theme::text_muted())
-                                    .child(desc),
-                            )
+                            .when(active, |card| {
+                                card.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(5.0))
+                                        .right(px(5.0))
+                                        .w(px(15.0))
+                                        .h(px(15.0))
+                                        .rounded_full()
+                                        .bg(theme::accent_blue().opacity(0.22))
+                                        .border_1()
+                                        .border_color(theme::accent_blue_border())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(IconName::Check)
+                                                .xsmall()
+                                                .text_color(theme::accent_blue_text()),
+                                        ),
+                                )
+                            })
                     }),
             );
 
@@ -169,6 +277,7 @@ pub(super) fn render_appearance_section(
                 .child(
                     div()
                         .font_family(theme::FONT_MONO)
+                        .font_features(theme::tabular_nums())
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if is_solid {
@@ -201,23 +310,95 @@ pub(super) fn render_appearance_section(
         .gap(px(4.0))
         .children(
             [
-                (WindowMode::FloatingPanel, DockSide::Right, "主面板"),
-                (WindowMode::EdgeDock, DockSide::Left, "左"),
-                (WindowMode::EdgeDock, DockSide::Right, "右"),
-                (WindowMode::EdgeDock, DockSide::Top, "上"),
-                (WindowMode::EdgeDock, DockSide::Bottom, "下"),
+                (
+                    WindowMode::FloatingPanel,
+                    DockSide::Right,
+                    None,
+                    Some(FLOATING_WINDOW_SVG),
+                    "主面板",
+                ),
+                (
+                    WindowMode::EdgeDock,
+                    DockSide::Left,
+                    Some(IconName::PanelLeft),
+                    None,
+                    "左",
+                ),
+                (
+                    WindowMode::EdgeDock,
+                    DockSide::Right,
+                    Some(IconName::PanelRight),
+                    None,
+                    "右",
+                ),
+                (
+                    WindowMode::EdgeDock,
+                    DockSide::Top,
+                    None,
+                    Some(PANEL_TOP_SVG),
+                    "上",
+                ),
+                (
+                    WindowMode::EdgeDock,
+                    DockSide::Bottom,
+                    Some(IconName::PanelBottom),
+                    None,
+                    "下",
+                ),
             ]
             .into_iter()
             .enumerate()
-            .map(|(idx, (mode, side, label))| {
+            .map(|(idx, (mode, side, icon_opt, svg_opt, label))| {
                 let active = appearance.window_mode == mode
                     && (mode == WindowMode::FloatingPanel || appearance.dock_side == side);
-                render_chip(
-                    "settings-dock-mode",
-                    idx,
-                    label,
-                    active,
-                    cx.listener(move |this, _, _, cx| {
+                let (background, border, text_color) = if active {
+                    (
+                        theme::accent_blue_soft(),
+                        theme::accent_blue_border(),
+                        theme::accent_blue_text(),
+                    )
+                } else {
+                    (
+                        theme::subtle_control_bg(),
+                        theme::border_stroke(),
+                        theme::text_secondary(),
+                    )
+                };
+                let icon_el = match (icon_opt, svg_opt) {
+                    (Some(name), _) => Icon::new(name).xsmall().text_color(text_color),
+                    (None, Some(svg)) => Icon::default().data(svg).xsmall().text_color(text_color),
+                    (None, None) => Icon::default()
+                        .data(PANEL_TOP_SVG)
+                        .xsmall()
+                        .text_color(text_color),
+                };
+                div()
+                    .id(("settings-dock-mode", idx))
+                    .px(px(8.0))
+                    .py(px(3.5))
+                    .rounded(px(theme::CONTROL_RADIUS_PX))
+                    .cursor_pointer()
+                    .border_1()
+                    .bg(background)
+                    .border_color(border)
+                    .hover(move |style| {
+                        if active {
+                            style
+                        } else {
+                            style.border_color(theme::border_stroke_hover())
+                        }
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.5))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(text_color)
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.store.update(cx, |s, cx| {
                             s.mutate_appearance(cx, |app| {
                                 app.window_mode = mode;
@@ -226,8 +407,9 @@ pub(super) fn render_appearance_section(
                                 }
                             });
                         });
-                    }),
-                )
+                    }))
+                    .child(icon_el)
+                    .child(label)
             }),
         );
 

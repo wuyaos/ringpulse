@@ -325,9 +325,9 @@ mod subclass {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-        HTTOPRIGHT, MINMAXINFO, SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_NOSIZE, WA_INACTIVE,
-        WINDOWPOS, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
-        WM_GETMINMAXINFO, WM_HOTKEY, WM_NCDESTROY, WM_NCHITTEST, WM_SETTINGCHANGE,
+        HTTOPRIGHT, IsWindowVisible, MINMAXINFO, SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_NOSIZE,
+        WA_INACTIVE, WINDOWPOS, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+        WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_NCDESTROY, WM_NCHITTEST, WM_SETTINGCHANGE,
         WM_WINDOWPOSCHANGING,
     };
 
@@ -410,15 +410,21 @@ mod subclass {
                 hit
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                notify_display_changed();
+                if raw_hwnd == EDGE_HWND.load(Ordering::SeqCst) {
+                    notify_display_changed();
+                }
                 unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
             }
             WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => {
-                notify_display_changed();
+                if raw_hwnd == EDGE_HWND.load(Ordering::SeqCst) {
+                    notify_display_changed();
+                }
                 unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
             }
             WM_NCDESTROY => unsafe {
-                EDGE_HWND.store(0, Ordering::SeqCst);
+                let _ = EDGE_HWND.compare_exchange(raw_hwnd, 0, Ordering::SeqCst, Ordering::SeqCst);
+                let _ =
+                    TOOLTIP_HWND.compare_exchange(raw_hwnd, 0, Ordering::SeqCst, Ordering::SeqCst);
                 let _ = RemoveWindowSubclass(hwnd, Some(edge_subclass_proc), uid_subclass);
                 DefSubclassProc(hwnd, message, wparam, lparam)
             },
@@ -497,7 +503,8 @@ mod subclass {
                 LRESULT(0)
             }
             WM_NCDESTROY => unsafe {
-                PANEL_HWND.store(0, Ordering::SeqCst);
+                let _ =
+                    PANEL_HWND.compare_exchange(raw_hwnd, 0, Ordering::SeqCst, Ordering::SeqCst);
                 let _ = UnregisterHotKey(hwnd, GLOBAL_HOTKEY_ID);
                 let _ = RemoveWindowSubclass(hwnd, Some(panel_subclass_proc), uid_subclass);
                 DefSubclassProc(hwnd, message, wparam, lparam)
@@ -524,6 +531,13 @@ mod subclass {
         }
     }
 
+    pub fn is_window_visible(raw: isize) -> bool {
+        if raw == 0 {
+            return false;
+        }
+        unsafe { IsWindowVisible(to_hwnd(raw)).as_bool() }
+    }
+
     pub fn set_global_hotkey(raw: isize, enabled: bool) {
         let hwnd = to_hwnd(raw);
         unsafe {
@@ -545,6 +559,9 @@ mod subclass {
     use super::*;
     pub fn install_edge_window_subclass(_: isize) {}
     pub fn install_panel_window_subclass(_: isize, _: async_channel::Sender<PlatformEvent>) {}
+    pub fn is_window_visible(_: isize) -> bool {
+        false
+    }
     pub fn set_global_hotkey(_: isize, _: bool) {}
 }
 

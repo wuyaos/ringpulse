@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::data::model::{DockSide, MotionMode, PanelMaterial};
+use crate::data::model::{DockSide, MotionMode, PanelMaterial, ProviderKind, ViewMode};
 use crate::platform::win32::{
     self, EdgeSurfaceRequest, EdgeTransitionParams, PhysicalRect, WindowShowAction,
 };
@@ -24,7 +24,10 @@ const EDGE_SIDE_FLIP_COOLDOWN_MS: u64 = 180;
 const EDGE_WAKE_DWELL_MS: u64 = 110;
 const POST_RETRACT_WAKE_COOLDOWN_MS: u64 = 450;
 const HOVER_TOOLTIP_ENTER_DELAY_MS: u64 = 160;
+const HOVER_SAFE_TRIANGLE_DELAY_MS: u64 = 120;
 const HOVER_TOOLTIP_LEAVE_GRACE_MS: u64 = 240;
+const DOUBLE_CLICK_WINDOW_MS: u64 = 300;
+const WHEEL_ACTION_THROTTLE_MS: u64 = 110;
 const AUTOHIDE_POLL_MS: u64 = 30;
 const AUTOHIDE_FAR_RETRACTED_POLL_MS: u64 = 120;
 const AUTOHIDE_APPROACH_RETRACTED_POLL_MS: u64 = 24;
@@ -108,10 +111,15 @@ fn compute_offscreen_tucked_rect(
 
 pub struct EdgeDockWindow {
     pub store: Entity<AppStore>,
+    items_scroll: ScrollHandle,
     drag: Option<EdgeDragState>,
     pressed_account_id: Option<String>,
     pending_right_click_account: Option<(String, String)>,
+    last_click: Option<(String, Instant)>,
+    last_wheel_at: Option<Instant>,
     hovered_slot_idx: Option<usize>,
+    last_hover_cursor: Option<(i32, i32)>,
+    moving_toward_tooltip: bool,
     last_sync_gen: u64,
     last_material_gen: u64,
     last_visible: bool,
@@ -160,10 +168,15 @@ impl EdgeDockWindow {
         let initial_side = store.read(cx).config.appearance.dock_side;
         let mut view = Self {
             store,
+            items_scroll: ScrollHandle::new(),
             drag: None,
             pressed_account_id: None,
             pending_right_click_account: None,
+            last_click: None,
+            last_wheel_at: None,
             hovered_slot_idx: None,
+            last_hover_cursor: None,
+            moving_toward_tooltip: false,
             last_sync_gen: 0,
             last_material_gen: 0,
             last_visible: false,
@@ -188,6 +201,10 @@ impl EdgeDockWindow {
 
     pub fn hovered_slot_idx(&self) -> Option<usize> {
         self.hovered_slot_idx
+    }
+
+    pub fn items_scroll(&self) -> &ScrollHandle {
+        &self.items_scroll
     }
 
     pub fn effective_dock_side(&self, configured_side: DockSide) -> DockSide {
@@ -218,6 +235,8 @@ impl EdgeDockWindow {
 
     fn clear_hover_immediately(&mut self, cx: &mut Context<Self>) {
         self.cancel_hover_tasks();
+        self.moving_toward_tooltip = false;
+        self.last_hover_cursor = None;
         let is_pinned = self.store.read(cx).edge_tooltip.pinned;
         if self.hovered_slot_idx.is_some()
             || (!is_pinned && self.store.read(cx).edge_tooltip.visible)
@@ -233,6 +252,7 @@ impl EdgeDockWindow {
     /// 鼠标离开微签槽位或单卡后，启动 240ms 从容缓冲延迟（期间若移回则无缝取消，否则交由单卡执行反向滑出动画）
     fn schedule_hover_hide(&mut self, cx: &mut Context<Self>) {
         self.hover_show_task = None;
+        self.moving_toward_tooltip = false;
         if self.hovered_slot_idx.is_some() {
             self.hovered_slot_idx = None;
             cx.notify();
@@ -313,20 +333,29 @@ impl EdgeDockWindow {
         let edge_rect = win32::get_client_screen_rect(hwnd)?;
         let scale = win32::dpi_scale(hwnd);
         let s = self.store.read(cx);
+        let side = s.config.appearance.dock_side;
         let (visible, _) =
             filter_edge_dock_accounts(&s.quotas, s.config.appearance.collapse_idle_in_dock);
-        let (offset_x, offset_y) = compute_slot_center_point_logical_px(
+        let (base_x, base_y) = compute_slot_center_point_logical_px(
             &visible,
             idx,
-            s.config.appearance.dock_side,
+            side,
             s.config.appearance.dock_size,
             s.config.appearance.edge_countdown_mode,
             s.config.appearance.agy_pool_view,
         );
-        Some((
-            edge_rect.x + (offset_x * scale).round() as i32,
-            edge_rect.y + (offset_y * scale).round() as i32,
-        ))
+        // GPUI ScrollHandle::offset() 范围为 [-scroll_max, 0]，直接叠加即为可见区域内的逻辑坐标
+        let scroll_offset = self.items_scroll.offset();
+        let (offset_x, offset_y) = if side.is_horizontal() {
+            (base_x + f32::from(scroll_offset.x), base_y)
+        } else {
+            (base_x, base_y + f32::from(scroll_offset.y))
+        };
+        let screen_x =
+            (edge_rect.x + (offset_x * scale).round() as i32).clamp(edge_rect.x, edge_rect.right());
+        let screen_y = (edge_rect.y + (offset_y * scale).round() as i32)
+            .clamp(edge_rect.y, edge_rect.bottom());
+        Some((screen_x, screen_y))
     }
 
     fn compute_geometry_for_side(&self, side: DockSide, cx: &App) -> (f32, f32) {
@@ -540,8 +569,6 @@ impl EdgeDockWindow {
         if self.store.read(cx).is_edge_retracted || self.is_animating() || self.drag.is_some() {
             return;
         }
-        self.pressed_account_id = account_id;
-        cx.notify();
         let (current_side, orig_dock_x, orig_dock_y) = {
             let app = &self.store.read(cx).config.appearance;
             (app.dock_side, app.dock_x, app.dock_y)
@@ -550,6 +577,8 @@ impl EdgeDockWindow {
             (win32::edge_hwnd(), win32::get_cursor_screen_pos())
             && let Some(rect) = win32::get_client_screen_rect(hwnd)
         {
+            self.pressed_account_id = account_id;
+            cx.notify();
             self.drag = Some(EdgeDragState {
                 press_screen_x: press_x,
                 press_screen_y: press_y,
@@ -822,16 +851,34 @@ impl EdgeDockWindow {
         op
     }
 
-    /// 左键松开时位移 <5px 视为纯单击圆环；否则触发 DWM VSync 磁吸滑归目标边并恢复磨砂
+    /// 左键松开时位移 <5px 视为单击（或 300ms 内同圆环双击直达主面板聚焦）；否则触发 DWM VSync 磁吸滑归目标边并恢复磨砂
     pub fn on_drag_release(&mut self, cx: &mut Context<Self>) {
         self.drag_poll_task = None;
+        let pressed_id = self.pressed_account_id.take();
         let Some(drag) = self.drag.take() else {
+            if pressed_id.is_some() {
+                cx.notify();
+            }
             return;
         };
-        let pressed_id = self.pressed_account_id.take();
         cx.notify();
         if !drag.dragging {
             if let Some(acc_id) = pressed_id {
+                let is_double_click = self.last_click.as_ref().is_some_and(|(prev_id, at)| {
+                    prev_id == &acc_id
+                        && at.elapsed() <= Duration::from_millis(DOUBLE_CLICK_WINDOW_MS)
+                });
+                if is_double_click {
+                    self.last_click = None;
+                    self.cancel_hover_tasks();
+                    self.hovered_slot_idx = None;
+                    self.store.update(cx, |s, cx| {
+                        s.hide_edge_tooltip(cx);
+                        s.open_main_panel_focused(acc_id, true, cx);
+                    });
+                    return;
+                }
+                self.last_click = Some((acc_id.clone(), Instant::now()));
                 let slot_idx = {
                     let s = self.store.read(cx);
                     let (visible, _) = filter_edge_dock_accounts(
@@ -847,11 +894,15 @@ impl EdgeDockWindow {
                         s.toggle_pin_edge_tooltip(acc_id, cx_pos, cy_pos, cx);
                     });
                 }
-            } else if self.store.read(cx).edge_tooltip.pinned {
-                self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+            } else {
+                self.last_click = None;
+                if self.store.read(cx).edge_tooltip.pinned {
+                    self.store.update(cx, |s, cx| s.hide_edge_tooltip(cx));
+                }
             }
             return;
         }
+        self.last_click = None;
         if let Some(hwnd) = win32::edge_hwnd() {
             let (material, opacity_pct, motion_mode) = {
                 let s = self.store.read(cx);
@@ -964,7 +1015,108 @@ impl EdgeDockWindow {
         }
     }
 
-    /// 悬停第 idx 个账号圆环时，仅唤起单卡预览悬浮窗（首次 160ms 防划过抖动，同栏跨槽 0ms 跟手滑移，离开后 240ms 缓冲再动画收起）
+    /// 中键按下圆环槽位：直接触发该账号独立刷新
+    pub fn on_slot_middle_click(&mut self, account_id: String, cx: &mut Context<Self>) {
+        if self.store.read(cx).is_edge_retracted || self.is_animating() || self.drag.is_some() {
+            return;
+        }
+        self.store.update(cx, |s, cx| {
+            s.trigger_single_account_refresh(account_id, cx);
+        });
+    }
+
+    /// 非滚动态贴边胶囊滚轮交互：
+    /// - 单卡固定态：滚轮无缝切换上/下一个账号单卡并同步定位；
+    /// - 未固定态且无需滚动：有 Antigravity 账号时循环切换 `AgyPoolView`，否则切换 `ViewMode`（剩余 ↔ 已用）。
+    pub fn on_dock_scroll_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.store.read(cx).is_edge_retracted
+            || self.is_animating()
+            || self.drag.is_some()
+            || is_context_menu_open()
+        {
+            return;
+        }
+        if self
+            .last_wheel_at
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(WHEEL_ACTION_THROTTLE_MS))
+        {
+            return;
+        }
+        let delta_px = event.delta.pixel_delta(px(24.0));
+        let dy = f32::from(delta_px.y);
+        let dx = f32::from(delta_px.x);
+        let primary = if dy.abs() >= dx.abs() { dy } else { dx };
+        if primary.abs() < 0.5 {
+            return;
+        }
+        let step: isize = if primary > 0.0 { -1 } else { 1 };
+
+        let (is_pinned, pinned_account_id, visible_ids, is_scrollable, has_agy) = {
+            let s = self.store.read(cx);
+            let (visible, _) =
+                filter_edge_dock_accounts(&s.quotas, s.config.appearance.collapse_idle_in_dock);
+            let ids: Vec<String> = visible.iter().map(|q| q.account_id.clone()).collect();
+            let scrollable = crate::ui::views::edge_dock::is_edge_dock_scrollable(
+                ids.len(),
+                s.config.appearance.dock_side,
+            );
+            let agy = s
+                .quotas
+                .iter()
+                .any(|q| q.provider == ProviderKind::Antigravity);
+            (
+                s.edge_tooltip.pinned && s.edge_tooltip.visible,
+                s.edge_tooltip.account_id.clone(),
+                ids,
+                scrollable,
+                agy,
+            )
+        };
+
+        if is_pinned {
+            if visible_ids.len() >= 2 {
+                let cur_idx = pinned_account_id
+                    .as_deref()
+                    .and_then(|id| visible_ids.iter().position(|item| item == id))
+                    .unwrap_or(0);
+                let next_idx =
+                    (cur_idx as isize + step).rem_euclid(visible_ids.len() as isize) as usize;
+                let next_id = visible_ids[next_idx].clone();
+                if let Some((cx_pos, cy_pos)) = self.compute_slot_screen_center(next_idx, cx) {
+                    self.last_wheel_at = Some(Instant::now());
+                    cx.stop_propagation();
+                    self.store.update(cx, |s, cx| {
+                        s.toggle_pin_edge_tooltip(next_id, cx_pos, cy_pos, cx);
+                    });
+                }
+            }
+            return;
+        }
+
+        if !is_scrollable {
+            self.last_wheel_at = Some(Instant::now());
+            cx.stop_propagation();
+            if has_agy {
+                self.store.update(cx, |s, cx| {
+                    s.mutate_appearance(cx, |app| {
+                        app.agy_pool_view = app.agy_pool_view.toggle();
+                    });
+                });
+            } else {
+                self.store.update(cx, |s, cx| {
+                    s.mutate_appearance(cx, |app| {
+                        app.view_mode = if app.view_mode == ViewMode::Remaining {
+                            ViewMode::Used
+                        } else {
+                            ViewMode::Remaining
+                        };
+                    });
+                });
+            }
+        }
+    }
+
+    /// 悬停第 idx 个账号圆环时，仅唤起单卡预览悬浮窗（首次 160ms 防划过抖动，斜向朝单卡移动加 120ms Safe Triangle 防误切，离开后 240ms 缓冲再动画收起）
     pub fn on_slot_hover(
         &mut self,
         idx: usize,
@@ -1007,8 +1159,36 @@ impl EdgeDockWindow {
         });
     }
 
+    fn update_hover_cursor_direction(&mut self, cur_x: i32, cur_y: i32, cx: &App) {
+        if let Some((prev_x, prev_y)) = self.last_hover_cursor {
+            let dx = cur_x - prev_x;
+            let dy = cur_y - prev_y;
+            if dx != 0 || dy != 0 {
+                let (tip_visible, side) = {
+                    let s = self.store.read(cx);
+                    (s.edge_tooltip.visible, s.config.appearance.dock_side)
+                };
+                self.moving_toward_tooltip = tip_visible
+                    && match side {
+                        DockSide::Right => dx < 0,
+                        DockSide::Left => dx > 0,
+                        DockSide::Top => dy > 0,
+                        DockSide::Bottom => dy < 0,
+                    };
+            } else {
+                self.moving_toward_tooltip = false;
+            }
+        }
+        self.last_hover_cursor = Some((cur_x, cur_y));
+    }
+
     fn apply_hovered_slot(&mut self, idx: usize, account_id: String, cx: &mut Context<Self>) {
         self.hover_hide_task = None;
+        if let Some((cur_x, cur_y)) = win32::get_cursor_screen_pos()
+            && self.last_hover_cursor != Some((cur_x, cur_y))
+        {
+            self.update_hover_cursor_direction(cur_x, cur_y, cx);
+        }
         let slot_changed = self.hovered_slot_idx != Some(idx);
         let (tooltip_already_visible, tooltip_pinned, same_tooltip_account) = {
             let tip = &self.store.read(cx).edge_tooltip;
@@ -1029,9 +1209,35 @@ impl EdgeDockWindow {
         if !slot_changed && tooltip_already_visible && same_tooltip_account {
             return;
         }
+        if !slot_changed && self.hover_show_task.is_some() {
+            return;
+        }
         if tooltip_already_visible {
-            self.hover_show_task = None;
-            self.show_tooltip_for_slot_now(idx, account_id, cx);
+            if !same_tooltip_account && self.moving_toward_tooltip {
+                // Safe Triangle 防误切：光标正斜向移向单卡按钮时，跨槽切换加 120ms 防抖
+                self.hover_show_task = Some(cx.spawn(async move |weak_view, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(HOVER_SAFE_TRIANGLE_DELAY_MS))
+                        .await;
+                    let _ = weak_view.update(cx, |this, cx| {
+                        this.hover_show_task = None;
+                        let blocked = this.drag.is_some()
+                            || this.is_animating()
+                            || is_context_menu_open()
+                            || this.store.read(cx).edge_tooltip.pinned
+                            || matches!(
+                                this.store.read(cx).panel_mode,
+                                PanelMode::Main | PanelMode::Settings
+                            );
+                        if !blocked && this.hovered_slot_idx == Some(idx) {
+                            this.show_tooltip_for_slot_now(idx, account_id, cx);
+                        }
+                    });
+                }));
+            } else {
+                self.hover_show_task = None;
+                self.show_tooltip_for_slot_now(idx, account_id, cx);
+            }
         } else if slot_changed || self.hover_show_task.is_none() {
             self.hover_show_task = Some(cx.spawn(async move |weak_view, cx| {
                 cx.background_executor()
@@ -1090,6 +1296,7 @@ impl EdgeDockWindow {
         let Some(rect) = win32::get_client_screen_rect(hwnd) else {
             return false;
         };
+        self.update_hover_cursor_direction(cur_x, cur_y, cx);
         let inside_edge =
             cur_x >= rect.x && cur_x <= rect.right() && cur_y >= rect.y && cur_y <= rect.bottom();
         let in_popover = self.is_cursor_in_popover_or_bridge(rect, cur_x, cur_y, cx);
@@ -1112,6 +1319,7 @@ impl EdgeDockWindow {
 
         if in_popover && !inside_edge {
             self.hover_hide_task = None;
+            self.hover_show_task = None;
             if self.hovered_slot_idx.is_some() {
                 self.hovered_slot_idx = None;
                 cx.notify();
@@ -1164,8 +1372,13 @@ impl EdgeDockWindow {
     }
 
     pub fn on_right_click(&mut self, cx: &mut Context<Self>) {
+        if self.is_dragging() {
+            self.pending_right_click_account = None;
+            return;
+        }
         self.cancel_hover_tasks();
         self.hovered_slot_idx = None;
+        cx.notify();
         let target_account = self.pending_right_click_account.take();
         self.store.update(cx, |s, cx| {
             s.open_context_menu_at_cursor(target_account, cx)
@@ -1787,8 +2000,9 @@ impl EdgeDockWindow {
                                         }
                                     }
                                 } else {
-                                    // 仅当光标明确离开唤醒带后才解除“需离开再武装”门锁（带内按左键绝不误清）
+                                    // 光标明确离开唤醒带后立即解除门锁并清空冷却，反悔回移时 110ms 秒出不罚站
                                     this.require_leave_wake_band = false;
+                                    this.retract_cooldown_until = None;
                                     // 三级距边自适应降频：远离贴边 120ms 极低唤醒，进入 120px 接近带提速至 24ms 保证一碰即出
                                     next_poll_ms = if win32::is_cursor_approaching_dock_edge(
                                         hwnd, side, 120.0,

@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
@@ -23,7 +23,7 @@ use crate::platform::system_integration::{
 };
 use crate::platform::win32::{self, PlatformEvent};
 use crate::tray::{TrayAction, update_tray_indicator};
-use crate::ui::format::{format_tray_tooltip, now_unix_secs};
+use crate::ui::format::{format_account_clipboard_summary, format_tray_tooltip, now_unix_secs};
 use crate::ui::theme;
 use crate::ui::views::context_menu::{
     ContextMenuSnapshot, is_context_menu_open, open_context_menu_window,
@@ -131,6 +131,32 @@ pub enum PanelMode {
     TrayFlyout,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelSortMode {
+    #[default]
+    Custom,
+    LowestRemaining,
+    SoonestReset,
+}
+
+impl PanelSortMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Custom => "默认顺序",
+            Self::LowestRemaining => "剩余最低",
+            Self::SoonestReset => "最快重置",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Custom => Self::LowestRemaining,
+            Self::LowestRemaining => Self::SoonestReset,
+            Self::SoonestReset => Self::Custom,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EdgeTooltipState {
     pub visible: bool,
@@ -148,6 +174,7 @@ pub struct AppStore {
     pub transient_retry_account_ids: HashSet<String>,
     single_refresh_cooldown_ms: HashMap<String, u64>,
     pub active_provider_filter: Option<ProviderKind>,
+    pub panel_sort_mode: PanelSortMode,
     pub clock_now_secs: i64,
     pub last_refresh_secs: Option<i64>,
     pub entrance_generation: u64,
@@ -158,6 +185,9 @@ pub struct AppStore {
     pub panel_opened_from_edge: bool,
     pub settings_return_target: Option<(PanelMode, bool)>,
     pub requested_settings_section: Option<SettingsSection>,
+    pub requested_edit_account_id: Option<String>,
+    pub status_flash: Option<(String, Instant)>,
+    status_flash_seq: u64,
     pub edge_user_hidden: bool,
     pub is_edge_retracted: bool,
     pub fullscreen_hidden: bool,
@@ -182,6 +212,7 @@ pub struct AppStore {
     saved_seq: Arc<std::sync::atomic::AtomicU64>,
     save_debounce_task: Option<Task<()>>,
     highlight_clear_task: Option<Task<()>>,
+    status_flash_task: Option<Task<()>>,
     ticker_task: Option<Task<()>>,
     ticker_interval_secs: u64,
     has_initial_quota_snapshot: bool,
@@ -242,6 +273,7 @@ impl AppStore {
             transient_retry_account_ids: HashSet::new(),
             single_refresh_cooldown_ms: HashMap::new(),
             active_provider_filter: None,
+            panel_sort_mode: PanelSortMode::default(),
             clock_now_secs: now_unix_secs(),
             last_refresh_secs: None,
             entrance_generation: 1,
@@ -252,6 +284,9 @@ impl AppStore {
             panel_opened_from_edge: false,
             settings_return_target: None,
             requested_settings_section: None,
+            requested_edit_account_id: None,
+            status_flash: None,
+            status_flash_seq: 0,
             edge_user_hidden: false,
             is_edge_retracted: initial_retracted,
             fullscreen_hidden: false,
@@ -276,6 +311,7 @@ impl AppStore {
             saved_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             save_debounce_task: None,
             highlight_clear_task: None,
+            status_flash_task: None,
             ticker_task: None,
             ticker_interval_secs: 0,
             has_initial_quota_snapshot: false,
@@ -662,11 +698,27 @@ impl AppStore {
         }
     }
 
+    /// 关闭当前残留的独立右键快捷菜单窗，并递增代数取消任何在途异步弹出
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        self.context_menu_gen = self.context_menu_gen.wrapping_add(1);
+        if let Some(handle) = self.context_menu_window.take() {
+            cx.spawn(async move |_, cx| {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            })
+            .detach();
+        }
+    }
+
     /// 关闭独立 PanelWindow（仅隐藏自身，绝不影响屏幕边常驻的 EdgeDockWindow！）
     pub fn hide_panel(&mut self, cx: &mut Context<Self>) {
+        self.close_context_menu(cx);
         self.panel_mode = PanelMode::Hidden;
         self.panel_opened_from_edge = false;
         self.settings_return_target = None;
+        self.requested_settings_section = None;
+        self.requested_edit_account_id = None;
         self.highlighted_account_id = None;
         self.focused_edge_account_id = None;
         self.panel_sync_gen = self.panel_sync_gen.wrapping_add(1);
@@ -681,6 +733,7 @@ impl AppStore {
         bump_entrance: bool,
         cx: &mut Context<Self>,
     ) {
+        self.close_context_menu(cx);
         self.hide_edge_tooltip(cx);
         self.panel_mode = mode;
         self.panel_opened_from_edge = from_edge;
@@ -701,7 +754,31 @@ impl AppStore {
     }
 
     pub fn open_main_panel(&mut self, from_edge: bool, cx: &mut Context<Self>) {
-        self.activate_panel(PanelMode::Main, from_edge, true, cx);
+        let bump_entrance = self.panel_mode != PanelMode::Main;
+        self.activate_panel(PanelMode::Main, from_edge, bump_entrance, cx);
+    }
+
+    /// 打开/激活主面板并滚动聚焦 + 脉冲高亮指定账号卡片
+    pub fn open_main_panel_focused(
+        &mut self,
+        account_id: String,
+        from_edge: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(filter_kind) = self.active_provider_filter
+            && self
+                .quotas
+                .iter()
+                .find(|q| q.account_id == account_id)
+                .is_some_and(|q| q.provider != filter_kind)
+        {
+            self.active_provider_filter = None;
+        }
+        let bump_entrance = self.panel_mode != PanelMode::Main;
+        self.activate_panel(PanelMode::Main, from_edge, bump_entrance, cx);
+        self.focused_edge_account_id = Some(account_id.clone());
+        self.set_highlighted_account(Some(account_id), cx);
+        cx.notify();
     }
 
     pub fn open_settings_panel(&mut self, cx: &mut Context<Self>) {
@@ -713,6 +790,75 @@ impl AppStore {
             };
         }
         self.activate_panel(PanelMode::Settings, false, false, cx);
+    }
+
+    /// 跳转到设置页「账号管理」并预选指定账号进入编辑态
+    pub fn open_account_in_settings(&mut self, account_id: String, cx: &mut Context<Self>) {
+        self.requested_settings_section = Some(SettingsSection::Accounts);
+        self.requested_edit_account_id = Some(account_id);
+        self.open_settings_panel(cx);
+    }
+
+    pub fn take_requested_edit_account_id(&mut self) -> Option<String> {
+        self.requested_edit_account_id.take()
+    }
+
+    pub fn cycle_panel_sort_mode(&mut self, cx: &mut Context<Self>) {
+        self.panel_sort_mode = self.panel_sort_mode.next();
+        self.entrance_generation = self.entrance_generation.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub fn current_status_flash(&self) -> Option<&str> {
+        let (msg, deadline) = self.status_flash.as_ref()?;
+        (Instant::now() < *deadline).then_some(msg.as_str())
+    }
+
+    pub fn flash_status(
+        &mut self,
+        msg: impl Into<String>,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let deadline = Instant::now() + duration;
+        self.status_flash_seq = self.status_flash_seq.wrapping_add(1);
+        let seq = self.status_flash_seq;
+        self.status_flash = Some((msg.into(), deadline));
+        self.status_flash_task = Some(cx.spawn(async move |weak_store, cx| {
+            cx.background_executor()
+                .timer(duration + Duration::from_millis(50))
+                .await;
+            let _ = weak_store.update(cx, |this, cx| {
+                if this.status_flash_seq == seq {
+                    this.status_flash = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn copy_account_status(&mut self, account_id: &str, cx: &mut Context<Self>) {
+        let Some(quota) = self.quotas.iter().find(|q| q.account_id == account_id) else {
+            return;
+        };
+        let text = format_account_clipboard_summary(quota, self.config.appearance.view_mode);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.flash_status("✓ 已复制额度摘要", Duration::from_secs(2), cx);
+    }
+
+    pub fn toggle_notifications_enabled(&mut self, cx: &mut Context<Self>) {
+        let mut next_enabled = false;
+        self.mutate_appearance(cx, |app| {
+            app.quota_notifications = !app.quota_notifications;
+            next_enabled = app.quota_notifications;
+        });
+        let msg = if next_enabled {
+            "已开启桌面通知"
+        } else {
+            "已静音桌面通知"
+        };
+        self.flash_status(msg, Duration::from_secs(2), cx);
     }
 
     pub fn open_about_panel(&mut self, cx: &mut Context<Self>) {
@@ -738,11 +884,20 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         self.hide_edge_tooltip(cx);
-        if let Some(old_handle) = self.context_menu_window.take() {
-            let _ = old_handle.update(cx, |_, window, _| {
-                window.remove_window();
-            });
-        }
+        let prev_handle = self.context_menu_window.take();
+        let target_provider = target_account.as_ref().and_then(|(id, _)| {
+            self.quotas
+                .iter()
+                .find(|q| q.account_id == *id)
+                .map(|q| q.provider)
+                .or_else(|| {
+                    self.config
+                        .accounts
+                        .iter()
+                        .find(|a| a.id == *id)
+                        .map(|a| a.provider)
+                })
+        });
         let snapshot = ContextMenuSnapshot {
             material: self.config.appearance.material,
             backdrop_opacity_pct: self.config.appearance.backdrop_opacity_pct,
@@ -754,6 +909,8 @@ impl AppStore {
             view_mode: self.config.appearance.view_mode,
             available_update_version: self.available_update_version().map(ToString::to_string),
             target_account,
+            target_provider,
+            notifications_enabled: self.config.appearance.quota_notifications,
         };
         self.context_menu_gen = self.context_menu_gen.wrapping_add(1);
         let menu_gen = self.context_menu_gen;
@@ -767,6 +924,29 @@ impl AppStore {
             weak_store,
             cx,
         );
+        // 先打开新右键菜单使 CONTEXT_MENU_OPEN_COUNT 递增后再移除旧窗，消除 is_context_menu_open() 归零空窗
+        if let Some(old_handle) = prev_handle {
+            cx.spawn(async move |weak_store, cx| {
+                for _ in 0..20 {
+                    let ready = weak_store
+                        .update(cx, |store, _| {
+                            store.context_menu_gen != menu_gen
+                                || store.context_menu_window.is_some()
+                        })
+                        .unwrap_or(true);
+                    if ready {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(10))
+                        .await;
+                }
+                let _ = old_handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn open_context_menu_at_cursor(
@@ -1320,12 +1500,15 @@ impl AppStore {
             {
                 self.hide_panel(cx);
             }
-            // Alt+Q：已在前台则收起，被其他窗口遮挡时先置前激活，隐藏态则打开主面板
+            // Alt+Q：已在前台则收起，被其他窗口遮挡时先置前激活（非贴边模式下跟随光标屏居中），隐藏态则打开主面板
             PlatformEvent::GlobalHotkeyPressed => {
                 if self.panel_mode == PanelMode::Main {
                     if win32::panel_hwnd().is_some_and(win32::is_window_foreground) {
                         self.hide_panel(cx);
                     } else {
+                        if !self.panel_opened_from_edge || !self.edge_should_be_visible() {
+                            self.display_change_gen = self.display_change_gen.wrapping_add(1);
+                        }
                         self.panel_focus_gen = self.panel_focus_gen.wrapping_add(1);
                         cx.notify();
                     }

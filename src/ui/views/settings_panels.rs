@@ -23,16 +23,21 @@ pub(super) fn section_label(title: &'static str) -> impl IntoElement {
 }
 
 pub(super) fn setting_divider() -> impl IntoElement {
-    div().w_full().h(px(1.0)).bg(theme::border_stroke())
+    div()
+        .w_full()
+        .h(px(1.0))
+        .bg(theme::subtle_gradient_divider())
 }
 
 pub(super) fn card_box(material: PanelMaterial, opacity_pct: u8) -> Div {
     div()
+        .relative()
+        .overflow_hidden()
         .w_full()
         .px(px(14.0))
         .py(px(10.0))
         .rounded(px(theme::CARD_RADIUS_PX))
-        .bg(theme::card_surface(material, opacity_pct))
+        .bg(theme::card_surface_gradient(material, opacity_pct))
         .border_1()
         .border_color(theme::card_border_for_material(
             material,
@@ -42,6 +47,15 @@ pub(super) fn card_box(material: PanelMaterial, opacity_pct: u8) -> Div {
         .flex()
         .flex_col()
         .gap(px(8.0))
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(1.0))
+                .bg(theme::specular_top_highlight(opacity_pct)),
+        )
 }
 
 pub(super) fn setting_row(label: &'static str, right: impl IntoElement) -> impl IntoElement {
@@ -59,7 +73,7 @@ pub(super) fn setting_row(label: &'static str, right: impl IntoElement) -> impl 
                 .text_color(theme::text_primary())
                 .child(label),
         )
-        .child(right)
+        .child(div().min_w_0().child(right))
 }
 
 pub(super) fn setting_row_desc(
@@ -93,47 +107,69 @@ pub(super) fn render_network_section(
         )
     };
 
-    let proxy_banner =
-        div()
-            .px(px(14.0))
-            .py(px(10.0))
-            .rounded(px(theme::CARD_RADIUS_PX))
-            .bg(theme::card_surface(material, opacity_pct))
-            .border_1()
-            .border_color(theme::card_border_for_material(
-                material,
-                opacity_pct,
-                false,
-            ))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(
-                        if kettu_proxy.is_some() {
+    let proxy_banner = div()
+        .relative()
+        .overflow_hidden()
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(theme::CARD_RADIUS_PX))
+        .bg(theme::card_surface_gradient(material, opacity_pct))
+        .border_1()
+        .border_color(theme::card_border_for_material(
+            material,
+            opacity_pct,
+            false,
+        ))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(1.0))
+                .bg(theme::specular_top_highlight(opacity_pct)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(if kettu_proxy.is_some() {
                             theme::status_healthy()
                         } else {
                             theme::text_muted()
-                        },
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(theme::text_secondary())
-                            .child(match kettu_proxy {
-                                Some(url) => format!(
-                                    "Kettu 代理：{}",
-                                    crate::data::updater::redact_url_for_display(&url)
-                                ),
-                                None => "未检测到 Kettu 代理，将使用系统代理或环境变量".to_string(),
-                            }),
-                    ),
-            );
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.5))
+                        .text_color(theme::text_secondary())
+                        .child(match kettu_proxy {
+                            Some(url) => format!(
+                                "Kettu 代理：{}",
+                                crate::data::updater::redact_url_for_display(&url)
+                            ),
+                            None => "未检测到 Kettu 代理，将使用系统代理或环境变量".to_string(),
+                        }),
+                ),
+        );
 
     let poll_chips = div().flex().gap(px(4.0)).children(
         [

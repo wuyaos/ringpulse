@@ -4,7 +4,7 @@
 //!   凭据与刷新周期字段按字防抖落盘并于回车/失焦自动重刷，后台 60s 轮询绝不打断光标与输入法。
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::motion::spring;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -14,13 +14,15 @@ use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::data::model::{MotionMode, ProviderKind};
+use crate::data::model::{AccountConfig, MotionMode, ProviderKind, resolve_account_identity};
 use crate::ui::store::{AppStore, PanelMode};
 use crate::ui::theme;
 use crate::ui::widgets::provider_logo::render_app_brand_icon;
 
 use super::settings_about::render_about_section;
-use super::settings_accounts::render_accounts_section;
+use super::settings_accounts::{
+    account_scroll_child_index, render_accounts_section, sort_accounts_enabled_first,
+};
 use super::settings_appearance::render_appearance_section;
 use super::settings_panels::render_network_section;
 
@@ -32,19 +34,57 @@ pub enum SettingsSection {
     About,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToastTone {
+    Success,
+    Warning,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SettingsToast {
+    pub message: String,
+    pub tone: ToastTone,
+}
+
+pub(super) fn is_valid_proxy_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://")
+}
+
+pub(super) fn is_valid_http_endpoint_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 pub struct SettingsView {
     pub store: Entity<AppStore>,
     pub(super) section: SettingsSection,
+    pub(super) content_scroll: ScrollHandle,
+    pub(super) pending_scroll_account_id: Option<String>,
     pub(super) account_filter: Option<ProviderKind>,
     pub(super) selected_account_idx: Option<usize>,
     pub(super) selected_account_id: Option<String>,
     pub(super) last_expanded_idx: Option<usize>,
+    pub(super) show_advanced_creds: bool,
     pub(super) pending_delete_account_id: Option<String>,
     delete_confirm_task: Option<Task<()>>,
+    pub(super) last_deleted_account: Option<(usize, AccountConfig, String, Instant)>,
+    undo_delete_clear_task: Option<Task<()>>,
     pub(super) loading_inputs_guard: bool,
     pub(super) connection_inputs_dirty: bool,
     pub(super) network_inputs_dirty: bool,
-    pub(super) toast: Option<String>,
+    pub(super) toast: Option<SettingsToast>,
     toast_clear_task: Option<Task<()>>,
     pub(super) opacity_slider: Entity<SliderState>,
     // 显示与身份信息（0ms 原地同步 quotas 元数据）
@@ -167,8 +207,26 @@ impl SettingsView {
             .detach();
         }
 
-        for conn_input in [
+        cx.subscribe_in(
             &account_refresh_mins_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if this.loading_inputs_guard {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => this.sync_connection_inputs(false, false, cx),
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        this.normalize_account_refresh_input(window, cx);
+                        this.sync_connection_inputs(true, false, cx);
+                    }
+                    InputEvent::Focus => {}
+                }
+            },
+        )
+        .detach();
+
+        for conn_input in [
             &instance_key_input,
             &api_key_input,
             &endpoint_input,
@@ -193,13 +251,18 @@ impl SettingsView {
             cx.subscribe_in(
                 net_input,
                 window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => this.apply_network_interval_inputs(false, false, cx),
-                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
-                        this.apply_network_interval_inputs(true, false, cx);
-                        this.normalize_network_interval_inputs(window, cx);
+                |this, _, event: &InputEvent, window, cx| {
+                    if this.loading_inputs_guard {
+                        return;
                     }
-                    InputEvent::Focus => {}
+                    match event {
+                        InputEvent::Change => this.apply_network_interval_inputs(false, false, cx),
+                        InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                            this.apply_network_interval_inputs(true, false, cx);
+                            this.normalize_network_interval_inputs(window, cx);
+                        }
+                        InputEvent::Focus => {}
+                    }
                 },
             )
             .detach();
@@ -216,12 +279,17 @@ impl SettingsView {
         Self {
             store,
             section: SettingsSection::Accounts,
+            content_scroll: ScrollHandle::new(),
+            pending_scroll_account_id: None,
             account_filter: None,
             selected_account_idx: None,
             selected_account_id: None,
             last_expanded_idx: None,
+            show_advanced_creds: false,
             pending_delete_account_id: None,
             delete_confirm_task: None,
+            last_deleted_account: None,
+            undo_delete_clear_task: None,
             loading_inputs_guard: false,
             connection_inputs_dirty: false,
             network_inputs_dirty: false,
@@ -246,12 +314,21 @@ impl SettingsView {
         }
     }
 
-    pub(super) fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
-        self.toast = Some(msg.into());
+    fn push_toast(
+        &mut self,
+        msg: impl Into<String>,
+        tone: ToastTone,
+        duration_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast = Some(SettingsToast {
+            message: msg.into(),
+            tone,
+        });
         cx.notify();
         self.toast_clear_task = Some(cx.spawn(async move |weak_view, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(2_600))
+                .timer(Duration::from_millis(duration_ms))
                 .await;
             let _ = weak_view.update(cx, |this, cx| {
                 this.toast = None;
@@ -259,6 +336,97 @@ impl SettingsView {
                 cx.notify();
             });
         }));
+    }
+
+    pub(super) fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.push_toast(msg, ToastTone::Success, 2_600, cx);
+    }
+
+    pub(super) fn show_warning_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.push_toast(msg, ToastTone::Warning, 3_200, cx);
+    }
+
+    pub(super) fn record_deleted_account_for_undo(
+        &mut self,
+        orig_idx: usize,
+        account: AccountConfig,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let deleted_at = Instant::now();
+        self.last_deleted_account = Some((orig_idx, account, label, deleted_at));
+        cx.notify();
+        self.undo_delete_clear_task = Some(cx.spawn(async move |weak_view, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = weak_view.update(cx, |this, cx| {
+                if this
+                    .last_deleted_account
+                    .as_ref()
+                    .is_some_and(|(_, _, _, ts)| *ts == deleted_at)
+                {
+                    this.last_deleted_account = None;
+                    this.undo_delete_clear_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn undo_last_deleted_account(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.undo_delete_clear_task = None;
+        let Some((orig_idx, account, _label, deleted_at)) = self.last_deleted_account.take() else {
+            return;
+        };
+        if deleted_at.elapsed() > Duration::from_secs(5) {
+            self.show_warning_toast("撤销已超时（超过 5 秒）", cx);
+            return;
+        }
+        let restored_id = account.id.clone();
+        let (brand_title, badge_tag, _, _) = resolve_account_identity(&account);
+        let label = match badge_tag {
+            Some(tag) => format!("{brand_title} [{tag}]"),
+            None => brand_title,
+        };
+        self.store.update(cx, |s, cx| {
+            s.mutate_config_and_refresh(cx, |cfg| {
+                let pos = orig_idx.min(cfg.accounts.len());
+                cfg.accounts.insert(pos, account);
+                sort_accounts_enabled_first(&mut cfg.accounts);
+            });
+        });
+        self.focus_and_expand_account_by_id(&restored_id, window, cx);
+        self.show_toast(format!("✓ 已恢复「{label}」"), cx);
+    }
+
+    pub(crate) fn focus_and_expand_account_by_id(
+        &mut self,
+        account_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_selected_account_inputs(false, cx);
+        self.clear_delete_confirm();
+        self.section = SettingsSection::Accounts;
+        let found = {
+            let accounts = &self.store.read(cx).config.accounts;
+            accounts
+                .iter()
+                .enumerate()
+                .find(|(_, acc)| acc.id == account_id)
+                .map(|(idx, acc)| (idx, acc.provider))
+        };
+        if let Some((idx, provider)) = found {
+            if self.account_filter.is_some_and(|kind| kind != provider) {
+                self.account_filter = None;
+            }
+            self.load_account_inputs(idx, window, cx);
+            self.pending_scroll_account_id = Some(account_id.to_string());
+        }
+        cx.notify();
     }
 
     pub(super) fn arm_delete_confirm(&mut self, account_id: String, cx: &mut Context<Self>) {
@@ -300,6 +468,43 @@ impl SettingsView {
         false
     }
 
+    fn normalize_account_refresh_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .account_refresh_mins_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let parsed = raw.parse::<u64>().ok();
+        let invalid_or_clamped = !matches!(parsed, Some(mins) if (1..=10_080).contains(&mins));
+        if !invalid_or_clamped {
+            return;
+        }
+        let normalized = match parsed {
+            Some(mins) => mins.clamp(1, 10_080).to_string(),
+            None => self
+                .resolve_selected_account_index(cx)
+                .and_then(|idx| {
+                    self.store
+                        .read(cx)
+                        .config
+                        .accounts
+                        .get(idx)
+                        .and_then(|acc| acc.refresh_interval_secs)
+                        .map(|secs| (secs / 60).max(1).to_string())
+                })
+                .unwrap_or_default(),
+        };
+        self.loading_inputs_guard = true;
+        self.account_refresh_mins_input
+            .update(cx, |state, cx| state.set_value(normalized, window, cx));
+        self.loading_inputs_guard = false;
+        self.show_warning_toast("刷新间隔需为 1–10080 分钟，已自动修正", cx);
+    }
+
     fn normalize_network_interval_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (sub_mins, cn_mins, global_mins) = {
             let defaults = &self.store.read(cx).config.defaults;
@@ -309,16 +514,29 @@ impl SettingsView {
                 (defaults.global_api_plan.refresh_interval_secs / 60).max(1),
             )
         };
+        let mut had_invalid = false;
+        self.loading_inputs_guard = true;
         for (input, valid_mins) in [
             (&self.sub_mins_input, sub_mins),
             (&self.cn_mins_input, cn_mins),
             (&self.global_mins_input, global_mins),
         ] {
             let expected = valid_mins.to_string();
-            let cur = input.read(cx).value().to_string();
-            if cur.trim() != expected {
+            let cur = input.read(cx).value().trim().to_string();
+            let is_valid = cur
+                .parse::<u64>()
+                .ok()
+                .is_some_and(|mins| (1..=10_080).contains(&mins));
+            if !is_valid {
+                had_invalid = true;
+            }
+            if cur != expected {
                 input.update(cx, |state, cx| state.set_value(expected, window, cx));
             }
+        }
+        self.loading_inputs_guard = false;
+        if had_invalid {
+            self.show_warning_toast("刷新间隔需为 1–10080 分钟，已自动修正", cx);
         }
     }
 
@@ -364,6 +582,7 @@ impl SettingsView {
         self.selected_account_idx = Some(idx);
         self.selected_account_id = Some(account.id.clone());
         self.last_expanded_idx = Some(idx);
+        self.show_advanced_creds = false;
         self.connection_inputs_dirty = false;
         self.loading_inputs_guard = true;
 
@@ -469,17 +688,27 @@ impl SettingsView {
             let Some(account) = s.config.accounts.get_mut(idx) else {
                 return;
             };
+            let next_endpoint = if endpoint.as_deref().is_none_or(is_valid_http_endpoint_url) {
+                endpoint
+            } else {
+                account.custom_endpoint.clone()
+            };
+            let next_proxy_url = if proxy_url.as_deref().is_none_or(is_valid_proxy_url) {
+                proxy_url
+            } else {
+                account.proxy_url.clone()
+            };
             let next_refresh = refresh_secs_update.unwrap_or(account.refresh_interval_secs);
             let diff = account.instance_key != instance_key
                 || account.api_key != api_key
-                || account.custom_endpoint != endpoint
-                || account.proxy_url != proxy_url
+                || account.custom_endpoint != next_endpoint
+                || account.proxy_url != next_proxy_url
                 || account.refresh_interval_secs != next_refresh;
             if diff {
                 account.instance_key = instance_key;
                 account.api_key = api_key;
-                account.custom_endpoint = endpoint;
-                account.proxy_url = proxy_url;
+                account.custom_endpoint = next_endpoint;
+                account.proxy_url = next_proxy_url;
                 account.refresh_interval_secs = next_refresh;
                 account.cache_ttl_secs = next_refresh;
                 field_changed = true;
@@ -499,6 +728,53 @@ impl SettingsView {
         if show_toast {
             self.show_toast("✓ 账号配置已保存并触发刷新", cx);
         }
+    }
+
+    pub(super) fn test_and_refresh_selected_account(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.normalize_account_refresh_input(window, cx);
+        self.sync_display_inputs_live(cx);
+        self.sync_connection_inputs(false, false, cx);
+        let Some(idx) = self.resolve_selected_account_index(cx) else {
+            return;
+        };
+        let Some(account) = self.store.read(cx).config.accounts.get(idx).cloned() else {
+            return;
+        };
+        if !account.enabled {
+            self.show_warning_toast("请先启用此订阅账号后再测试刷新", cx);
+            return;
+        }
+        if account.provider.is_api_key_provider()
+            && account
+                .api_key
+                .as_deref()
+                .is_none_or(|val| val.trim().is_empty())
+            && account
+                .instance_key
+                .as_deref()
+                .is_none_or(|val| val.trim().is_empty())
+        {
+            self.show_warning_toast("请先填写 API Key 后再测试刷新", cx);
+            return;
+        }
+        if self
+            .store
+            .read(cx)
+            .is_account_in_refresh_cooldown(&account.id)
+        {
+            self.show_warning_toast("刚刷新过，请 5 秒后再试", cx);
+            return;
+        }
+        self.connection_inputs_dirty = false;
+        let account_id = account.id.clone();
+        self.store.update(cx, |s, cx| {
+            s.trigger_single_account_refresh(account_id, cx);
+        });
+        self.show_toast("✓ 已触发单账号测试刷新", cx);
     }
 
     pub(super) fn flush_selected_account_inputs(
@@ -579,6 +855,9 @@ impl SettingsView {
             .value()
             .trim()
             .to_string();
+        if !is_valid_proxy_url(&raw) {
+            return;
+        }
         let next = (!raw.is_empty()).then_some(raw);
         let changed = self.store.read(cx).config.update.custom_proxy_url != next;
         if changed {
@@ -599,6 +878,7 @@ impl SettingsView {
             self.flush_pending_text_inputs(cx);
             self.clear_delete_confirm();
             self.section = section;
+            self.content_scroll.set_offset(point(px(0.0), px(0.0)));
             self.toast = None;
             self.toast_clear_task = None;
             cx.notify();
@@ -785,6 +1065,7 @@ impl SettingsView {
                             .child(
                                 div()
                                     .font_family(theme::FONT_MONO)
+                                    .font_features(theme::tabular_nums())
                                     .text_size(px(10.5))
                                     .text_color(if self.section == SettingsSection::About {
                                         theme::accent_blue_text()
@@ -827,19 +1108,155 @@ impl Render for SettingsView {
             SettingsSection::Network => "网络",
             SettingsSection::About => "关于",
         };
-        let body = match self.section {
-            SettingsSection::Accounts => render_accounts_section(self, window, cx),
-            SettingsSection::Appearance => render_appearance_section(self, cx),
-            SettingsSection::Network => render_network_section(self, cx),
-            SettingsSection::About => render_about_section(self, cx),
+
+        let scroll_content = if self.section == SettingsSection::Accounts {
+            let items = render_accounts_section(self, window, cx);
+            if let Some(target_id) = self.pending_scroll_account_id.take() {
+                let child_ix = {
+                    let accounts = &self.store.read(cx).config.accounts;
+                    account_scroll_child_index(accounts, self.account_filter, &target_id)
+                };
+                if let Some(ix) = child_ix {
+                    let scroll = self.content_scroll.clone();
+                    window.on_next_frame(move |_window, _cx| {
+                        scroll.scroll_to_item(ix);
+                    });
+                }
+            }
+            div()
+                .id("settings-content-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.content_scroll)
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .children(items)
+                .into_any_element()
+        } else {
+            let body = match self.section {
+                SettingsSection::Appearance => render_appearance_section(self, cx),
+                SettingsSection::Network => render_network_section(self, cx),
+                SettingsSection::About => render_about_section(self, cx),
+                SettingsSection::Accounts => unreachable!(),
+            };
+            div()
+                .id("settings-content-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.content_scroll)
+                .p(px(14.0))
+                .child(body)
+                .into_any_element()
         };
-        let status_label = self
-            .toast
-            .clone()
-            .unwrap_or_else(|| "✓ 已自动保存".to_string());
+
+        let undo_pill: Option<AnyElement> = self
+            .last_deleted_account
+            .as_ref()
+            .filter(|(_, _, _, ts)| ts.elapsed() <= Duration::from_secs(5))
+            .map(|(_, _, label, _)| {
+                div()
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(2.5))
+                    .rounded_full()
+                    .bg(theme::status_warning().opacity(0.15))
+                    .border_1()
+                    .border_color(theme::status_warning().opacity(0.42))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .max_w(px(150.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::status_warning())
+                            .child(format!("已删除「{label}」")),
+                    )
+                    .child(
+                        div()
+                            .id("settings-undo-delete")
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme::subtle_control_hover())
+                            .hover(|style| style.bg(theme::accent_blue_soft()))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.undo_last_deleted_account(window, cx);
+                            }))
+                            .child("撤销"),
+                    )
+                    .into_any_element()
+            });
+
+        let status_pill: Option<AnyElement> = match &self.toast {
+            Some(toast) => {
+                let (bg, border, text_color) = match toast.tone {
+                    ToastTone::Success => (
+                        theme::status_healthy().opacity(0.14),
+                        theme::status_healthy().opacity(0.36),
+                        theme::status_healthy_text(),
+                    ),
+                    ToastTone::Warning => (
+                        theme::status_warning().opacity(0.15),
+                        theme::status_warning().opacity(0.42),
+                        theme::status_warning(),
+                    ),
+                };
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded_full()
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .max_w(px(220.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_color)
+                                .child(toast.message.clone()),
+                        )
+                        .into_any_element(),
+                )
+            }
+            None if undo_pill.is_some() => None,
+            None => Some(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .text_color(theme::text_muted())
+                    .child("自动保存")
+                    .into_any_element(),
+            ),
+        };
 
         let header = div()
             .h(px(44.0))
+            .flex_shrink_0()
             .px(px(16.0))
             .bg(theme::toolbar_surface(material, opacity_pct))
             .border_b_1()
@@ -850,6 +1267,7 @@ impl Render for SettingsView {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .flex()
                     .items_center()
@@ -864,15 +1282,12 @@ impl Render for SettingsView {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme::status_healthy_text())
-                            .child(status_label),
-                    )
+                    .children(undo_pill)
+                    .children(status_pill)
                     .child(
                         Button::new("settings-close-x")
                             .ghost()
@@ -905,15 +1320,7 @@ impl Render for SettingsView {
                     .flex()
                     .flex_col()
                     .child(header)
-                    .child(
-                        div()
-                            .id("settings-content-scroll")
-                            .flex_1()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .p(px(14.0))
-                            .child(body),
-                    ),
+                    .child(scroll_content),
             )
     }
 }

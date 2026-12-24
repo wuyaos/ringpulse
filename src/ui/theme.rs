@@ -32,6 +32,13 @@ pub const SPINNER_CYCLE_MS: u64 = 850;
 pub const FONT_SANS: &str = "Segoe UI Variable Text";
 pub const FONT_MONO: &str = "Cascadia Mono";
 
+/// 启用 OpenType `tnum` 等宽数字特性（缓存共享 Arc，零每帧堆分配）
+pub fn tabular_nums() -> FontFeatures {
+    static TNUM: std::sync::LazyLock<std::sync::Arc<Vec<(String, u32)>>> =
+        std::sync::LazyLock::new(|| std::sync::Arc::new(vec![("tnum".to_string(), 1)]));
+    FontFeatures(TNUM.clone())
+}
+
 /// FNV-1a 确定性字符串哈希，为账号圆环/进度条弹簧绑定稳定身份键（筛选或重排不串味）
 pub fn stable_id_hash(key: &str) -> usize {
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -195,6 +202,7 @@ pub fn sidebar_surface(material: PanelMaterial, opacity_pct: u8) -> Hsla {
 }
 
 /// 内部卡片表面层（随 `opacity_pct` 0%..=100% 单调线性缩放，彻底消除低于 55% 突变黑底的反常现象；0% 时完全透明）
+#[cfg(test)]
 pub fn card_surface(material: PanelMaterial, opacity_pct: u8) -> Hsla {
     match material {
         PanelMaterial::Solid => rgba(0x272a31ff).into(),
@@ -202,6 +210,70 @@ pub fn card_surface(material: PanelMaterial, opacity_pct: u8) -> Hsla {
         PanelMaterial::MicaAlt => scale_rgba(0xffffff, 0x16, opacity_pct),
         PanelMaterial::Mica => scale_rgba(0xffffff, 0x0e, opacity_pct),
     }
+}
+
+/// 内部卡片 180° 微妙垂直光学渐变（顶部略亮、底部沉稳，0% 全透明直透桌面）
+pub fn card_surface_gradient(material: PanelMaterial, opacity_pct: u8) -> Background {
+    let (top, bottom) = match material {
+        PanelMaterial::Solid => (rgba(0x2c3038ff).into(), rgba(0x23262dff).into()),
+        PanelMaterial::Acrylic => (
+            scale_rgba(0xffffff, 0x17, opacity_pct),
+            scale_rgba(0xffffff, 0x0b, opacity_pct),
+        ),
+        PanelMaterial::MicaAlt => (
+            scale_rgba(0xffffff, 0x1c, opacity_pct),
+            scale_rgba(0xffffff, 0x10, opacity_pct),
+        ),
+        PanelMaterial::Mica => (
+            scale_rgba(0xffffff, 0x13, opacity_pct),
+            scale_rgba(0xffffff, 0x09, opacity_pct),
+        ),
+    };
+    linear_gradient(
+        180.0,
+        linear_color_stop(top, 0.0),
+        linear_color_stop(bottom, 1.0),
+    )
+}
+
+/// 卡片/弹窗顶边 1px 镜面高光棱（90° 水平渐变，随不透明度比例缩放）
+pub fn specular_top_highlight(opacity_pct: u8) -> Background {
+    let peak = scale_rgba(0xffffff, 0x26, opacity_pct);
+    let fade = scale_rgba(0xffffff, 0x05, opacity_pct);
+    linear_gradient(
+        90.0,
+        linear_color_stop(peak, 0.0),
+        linear_color_stop(fade, 1.0),
+    )
+}
+
+/// 90° 水平渐隐细分割线（替代硬直实线，增强玻璃面板层次感）
+pub fn subtle_gradient_divider() -> Background {
+    linear_gradient(
+        90.0,
+        linear_color_stop(rgba(0xffffff1c), 0.0),
+        linear_color_stop(rgba(0xffffff04), 1.0),
+    )
+}
+
+/// 卡片 Hover 态柔和浮起阴影
+pub fn card_hover_shadows() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: rgba(0x00000038).into(),
+            offset: point(px(0.0), px(4.0)),
+            blur_radius: px(12.0),
+            spread_radius: px(-2.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: rgba(0x00000022).into(),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(3.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+    ]
 }
 
 /// 卡片 Hover 态同步单调线性缩放（0% 全透明模式下也保留极克制的微光悬停反馈）
@@ -424,6 +496,10 @@ pub fn status_healthy_text() -> Hsla {
 
 pub fn status_warning() -> Hsla {
     rgb(0xf59e0b).into()
+}
+
+pub fn status_exhausted_dot() -> Hsla {
+    rgb(0xfb7185).into()
 }
 
 pub fn status_exhausted_text() -> Hsla {

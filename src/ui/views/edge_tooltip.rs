@@ -11,9 +11,13 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::data::model::{AccountQuota, DockSide, MotionMode, PanelMaterial};
 use crate::platform::win32;
+use crate::ui::format::format_edge_alias;
 use crate::ui::store::AppStore;
 use crate::ui::theme;
-use crate::ui::widgets::quota_card::{CardLayoutMode, CardRenderParams, render_quota_card};
+use crate::ui::widgets::quota_card::{
+    CardLayoutMode, CardQuickActions, CardRenderParams,
+    estimate_popover_error_banner_extra_height_px, render_quota_card_with_actions,
+};
 
 static TOOLTIP_GLIDE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -298,7 +302,11 @@ pub fn estimate_popover_card_height_px(quota: &AccountQuota) -> f32 {
         })
         .sum();
     let pool_gaps_h = (quota.pools.len().saturating_sub(1) as f32) * 8.0;
-    (HEADER_CHROME_PX + pools_h + pool_gaps_h + 4.0).max(106.0)
+    let error_banner_extra = estimate_popover_error_banner_extra_height_px(quota);
+    // 预留 6px 紧急倒计时胶囊余量（防双行紧急胶囊微微撑高导致底部微裁切）
+    const URGENT_PILL_MARGIN_PX: f32 = 6.0;
+    (HEADER_CHROME_PX + pools_h + pool_gaps_h + error_banner_extra + 4.0 + URGENT_PILL_MARGIN_PX)
+        .max(106.0)
 }
 
 impl Render for EdgeTooltipPopup {
@@ -314,6 +322,7 @@ impl Render for EdgeTooltipPopup {
             is_refreshing,
             in_refresh_cooldown,
             needs_retry_hint,
+            same_provider_count,
             quota_opt,
         ) = {
             let store = self.store.read(cx);
@@ -323,16 +332,22 @@ impl Render for EdgeTooltipPopup {
                 .as_deref()
                 .and_then(|id| store.quotas.iter().find(|q| q.account_id == id))
                 .cloned();
-            let (is_refreshing, in_cooldown, needs_retry_hint) = quota
+            let (is_refreshing, in_cooldown, needs_retry_hint, same_provider_count) = quota
                 .as_ref()
                 .map(|q| {
+                    let same_cnt = store
+                        .quotas
+                        .iter()
+                        .filter(|item| item.provider == q.provider)
+                        .count();
                     (
                         store.refreshing_account_ids.contains(&q.account_id),
                         store.is_account_in_refresh_cooldown(&q.account_id),
                         store.transient_retry_account_ids.contains(&q.account_id),
+                        same_cnt,
                     )
                 })
-                .unwrap_or((false, false, false));
+                .unwrap_or((false, false, false, 1));
             (
                 store.config.appearance.material,
                 store.config.appearance.backdrop_opacity_pct,
@@ -344,6 +359,7 @@ impl Render for EdgeTooltipPopup {
                 is_refreshing,
                 in_cooldown,
                 needs_retry_hint,
+                same_provider_count,
                 quota,
             )
         };
@@ -356,9 +372,16 @@ impl Render for EdgeTooltipPopup {
                 .into_any_element();
         };
 
-        let weak_store = self.store.downgrade();
-        let acc_id = quota.account_id.clone();
-        render_quota_card(
+        let weak_store_refresh = self.store.downgrade();
+        let weak_store_ctx = self.store.downgrade();
+        let weak_store_edit = self.store.downgrade();
+        let weak_store_unpin = self.store.downgrade();
+        let acc_id_refresh = quota.account_id.clone();
+        let acc_id_ctx = quota.account_id.clone();
+        let acc_id_edit = quota.account_id.clone();
+        let alias_ctx = format_edge_alias(&quota, same_provider_count);
+
+        let card = render_quota_card_with_actions(
             0,
             &quota,
             CardRenderParams {
@@ -376,15 +399,48 @@ impl Render for EdgeTooltipPopup {
                 opacity: 1.0,
                 offset_y_px: 0.0,
                 on_refresh: Some(Box::new(move |_window, cx| {
-                    let _ = weak_store.update(cx, |s, cx| {
-                        s.trigger_single_account_refresh(acc_id.clone(), cx)
+                    let _ = weak_store_refresh.update(cx, |s, cx| {
+                        s.trigger_single_account_refresh(acc_id_refresh.clone(), cx)
                     });
                 })),
             },
+            {
+                let mut actions =
+                    CardQuickActions::new().with_right_click(move |_event, _window, cx| {
+                        let _ = weak_store_ctx.update(cx, |s, cx| {
+                            s.open_context_menu_at_cursor(
+                                Some((acc_id_ctx.clone(), alias_ctx.clone())),
+                                cx,
+                            );
+                        });
+                    });
+                if is_pinned {
+                    actions = actions
+                        .always_visible()
+                        .with_edit_account(move |_window, cx| {
+                            let _ = weak_store_edit.update(cx, |s, cx| {
+                                s.hide_edge_tooltip(cx);
+                                s.open_account_in_settings(acc_id_edit.clone(), cx);
+                            });
+                        })
+                        .with_close(move |_window, cx| {
+                            let _ = weak_store_unpin.update(cx, |s, cx| {
+                                s.hide_edge_tooltip(cx);
+                            });
+                        });
+                }
+                actions
+            },
             window,
             cx,
-        )
-        .into_any_element()
+        );
+
+        div()
+            .id("edge-tooltip-shell")
+            .relative()
+            .size_full()
+            .child(card)
+            .into_any_element()
     }
 }
 

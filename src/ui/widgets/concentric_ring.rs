@@ -12,7 +12,7 @@ use crate::data::model::{
     AccountQuota, AgyPoolView, CenterPctMode, MotionMode, PanelMaterial, ProviderKind, QuotaWindow,
     ViewMode,
 };
-use crate::ui::color_ladder::{resolve_pct_text_color, resolve_ring_color};
+use crate::ui::color_ladder::{resolve_pct_text_color, resolve_ring_gradient_stops};
 use crate::ui::format::{format_compact_pct, resolve_display_pct};
 use crate::ui::theme;
 use crate::ui::widgets::provider_logo::render_provider_logo;
@@ -20,10 +20,12 @@ use crate::ui::widgets::provider_logo::render_provider_logo;
 #[derive(Clone, Copy)]
 struct RingSpec {
     pct: f32,
-    color: Hsla,
+    bright_color: Hsla,
+    core_color: Hsla,
     track_color: Hsla,
     radius_px: f32,
     stroke_width_px: f32,
+    glow_scale: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,33 +58,87 @@ fn resolve_ring_pct(quota_window: &QuotaWindow, view_mode: ViewMode) -> f32 {
     }
 }
 
-fn paint_ring_arc(center_x: f32, center_y: f32, spec: RingSpec, window: &mut Window) {
-    let radius = spec.radius_px.max(2.0);
+fn build_full_circle_path(
+    center_x: f32,
+    center_y: f32,
+    radius: f32,
+    stroke_width: f32,
+) -> Option<Path> {
     let opts = StrokeOptions {
-        line_width: spec.stroke_width_px,
+        line_width: stroke_width,
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
         ..Default::default()
     };
-
-    let mut track = PathBuilder::default().with_style(PathStyle::Stroke(opts));
-    track.move_to(point(px(center_x), px(center_y - radius)));
-    track.arc_to(
+    let mut builder = PathBuilder::default().with_style(PathStyle::Stroke(opts));
+    builder.move_to(point(px(center_x), px(center_y - radius)));
+    builder.arc_to(
         point(px(radius), px(radius)),
         px(0.),
         false,
         true,
         point(px(center_x), px(center_y + radius)),
     );
-    track.arc_to(
+    builder.arc_to(
         point(px(radius), px(radius)),
         px(0.),
         false,
         true,
         point(px(center_x), px(center_y - radius)),
     );
-    if let Ok(path) = track.build() {
-        window.paint_path(path, spec.track_color);
+    builder.build().ok()
+}
+
+fn build_arc_path(
+    center_x: f32,
+    center_y: f32,
+    radius: f32,
+    clamped_pct: f32,
+    stroke_width: f32,
+    cap_ref_stroke_width: f32,
+) -> Option<Path> {
+    if clamped_pct >= 99.0 {
+        return build_full_circle_path(center_x, center_y, radius, stroke_width);
+    }
+    let opts = StrokeOptions {
+        line_width: stroke_width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    };
+    let cap_rad = ((cap_ref_stroke_width * 0.56) / radius).min(0.32);
+    let max_open_sweep = (TAU - cap_rad * 2.25).max(PI);
+    let sweep_rad = ((clamped_pct / 100.0) * TAU).min(max_open_sweep);
+    let end_rad = -FRAC_PI_2 + sweep_rad;
+    let end_x = center_x + radius * end_rad.cos();
+    let end_y = center_y + radius * end_rad.sin();
+    let mut builder = PathBuilder::default().with_style(PathStyle::Stroke(opts));
+    builder.move_to(point(px(center_x), px(center_y - radius)));
+    builder.arc_to(
+        point(px(radius), px(radius)),
+        px(0.),
+        sweep_rad > PI,
+        true,
+        point(px(end_x), px(end_y)),
+    );
+    builder.build().ok()
+}
+
+/// 三层仪表级绘制：
+/// 1. 凹槽暗轨 + 1px 极细高光槽边层次；
+/// 2. 发光光晕层（同弧路径，`stroke_width * 2.1`，`core_color.opacity(0.20)`）；
+/// 3. 核心 135° 双色渐变弧（`bright_color -> core_color`）。
+fn paint_ring_arc(center_x: f32, center_y: f32, spec: RingSpec, window: &mut Window) {
+    let radius = spec.radius_px.max(2.0);
+
+    // Layer 1a: 凹槽暗轨
+    if let Some(track) = build_full_circle_path(center_x, center_y, radius, spec.stroke_width_px) {
+        window.paint_path(track, spec.track_color);
+    }
+    // Layer 1b: 极细 0.75px 外槽高光棱，强化仪表凹槽雕刻感
+    let rim_radius = (radius + spec.stroke_width_px * 0.5 - 0.35).max(2.0);
+    if let Some(rim) = build_full_circle_path(center_x, center_y, rim_radius, 0.75) {
+        window.paint_path(rim, rgba(0xffffff14));
     }
 
     let clamped_pct = spec.pct.clamp(0.0, 100.0);
@@ -90,41 +146,33 @@ fn paint_ring_arc(center_x: f32, center_y: f32, spec: RingSpec, window: &mut Win
         return;
     }
 
-    let mut foreground = PathBuilder::default().with_style(PathStyle::Stroke(opts));
-    if clamped_pct >= 99.0 {
-        foreground.move_to(point(px(center_x), px(center_y - radius)));
-        foreground.arc_to(
-            point(px(radius), px(radius)),
-            px(0.),
-            false,
-            true,
-            point(px(center_x), px(center_y + radius)),
-        );
-        foreground.arc_to(
-            point(px(radius), px(radius)),
-            px(0.),
-            false,
-            true,
-            point(px(center_x), px(center_y - radius)),
-        );
-    } else {
-        let cap_rad = ((spec.stroke_width_px * 0.56) / radius).min(0.32);
-        let max_open_sweep = (TAU - cap_rad * 2.25).max(PI);
-        let sweep_rad = ((clamped_pct / 100.0) * TAU).min(max_open_sweep);
-        let end_rad = -FRAC_PI_2 + sweep_rad;
-        let end_x = center_x + radius * end_rad.cos();
-        let end_y = center_y + radius * end_rad.sin();
-        foreground.move_to(point(px(center_x), px(center_y - radius)));
-        foreground.arc_to(
-            point(px(radius), px(radius)),
-            px(0.),
-            sweep_rad > PI,
-            true,
-            point(px(end_x), px(end_y)),
-        );
+    // Layer 2: 柔和发光光晕层
+    if let Some(glow) = build_arc_path(
+        center_x,
+        center_y,
+        radius,
+        clamped_pct,
+        spec.stroke_width_px * spec.glow_scale,
+        spec.stroke_width_px,
+    ) {
+        window.paint_path(glow, spec.core_color.opacity(0.20));
     }
-    if let Ok(path) = foreground.build() {
-        window.paint_path(path, spec.color);
+
+    // Layer 3: 核心 135° 渐变弧
+    if let Some(foreground) = build_arc_path(
+        center_x,
+        center_y,
+        radius,
+        clamped_pct,
+        spec.stroke_width_px,
+        spec.stroke_width_px,
+    ) {
+        let arc_gradient = linear_gradient(
+            135.0,
+            linear_color_stop(spec.bright_color, 0.0),
+            linear_color_stop(spec.core_color, 1.0),
+        );
+        window.paint_path(foreground, arc_gradient);
     }
 }
 
@@ -146,23 +194,28 @@ pub fn render_concentric_ring(
     let has_dual = inner_window.is_some();
 
     let (outer_stroke_px, inner_stroke_px, ring_gap_px) = if options.diameter_px >= 52.0 {
-        (if has_dual { 4.8 } else { 5.4 }, 4.0, 2.8)
+        (if has_dual { 4.6 } else { 5.2 }, 3.8, 2.6)
     } else if options.diameter_px >= 40.0 {
-        (if has_dual { 3.8 } else { 4.5 }, 3.2, 2.6)
+        (if has_dual { 3.5 } else { 4.2 }, 2.9, 2.2)
     } else {
-        (if has_dual { 3.1 } else { 3.8 }, 2.5, 2.2)
+        (if has_dual { 2.8 } else { 3.5 }, 2.2, 1.8)
     };
 
-    let outer_radius_px = options.diameter_px * 0.5 - outer_stroke_px * 0.5 - 0.8;
+    let glow_scale = if options.diameter_px <= 32.0 {
+        1.25
+    } else {
+        1.35
+    };
+    let outer_radius_px = (options.diameter_px * 0.5 - outer_stroke_px * 0.5 - 0.8).max(4.0);
     let inner_radius_px =
         (outer_radius_px - outer_stroke_px * 0.5 - ring_gap_px - inner_stroke_px * 0.5).max(4.0);
 
-    let (target_outer_pct, outer_color) = match outer_window {
-        Some(win) => (
-            resolve_ring_pct(win, view_mode),
-            resolve_ring_color(win, false),
-        ),
-        None => (0.0, theme::text_muted()),
+    let (target_outer_pct, outer_bright_color, outer_core_color) = match outer_window {
+        Some(win) => {
+            let (bright, core) = resolve_ring_gradient_stops(win, false);
+            (resolve_ring_pct(win, view_mode), bright, core)
+        }
+        None => (0.0, theme::text_muted(), theme::text_muted()),
     };
 
     let scope_salt = match options.pool_scope {
@@ -189,15 +242,17 @@ pub fn render_concentric_ring(
     };
     let outer_spec = RingSpec {
         pct: animated_outer_pct,
-        color: outer_color,
+        bright_color: outer_bright_color,
+        core_color: outer_core_color,
         track_color,
         radius_px: outer_radius_px,
         stroke_width_px: outer_stroke_px,
+        glow_scale,
     };
 
     let inner_spec = inner_window.map(|win| {
         let target_inner_pct = resolve_ring_pct(win, view_mode);
-        let inner_color = resolve_ring_color(win, true);
+        let (inner_bright, inner_core) = resolve_ring_gradient_stops(win, true);
         let animated_inner_pct = if options.motion_mode == MotionMode::Off {
             target_inner_pct.clamp(0.0, 100.0)
         } else {
@@ -212,10 +267,12 @@ pub fn render_concentric_ring(
         };
         RingSpec {
             pct: animated_inner_pct,
-            color: inner_color,
+            bright_color: inner_bright,
+            core_color: inner_core,
             track_color,
             radius_px: inner_radius_px,
             stroke_width_px: inner_stroke_px,
+            glow_scale,
         }
     });
 
@@ -250,7 +307,6 @@ pub fn render_concentric_ring(
         None => ("--".to_string(), theme::text_muted()),
     };
 
-    let is_four_chars = center_text.len() >= 4;
     let base_font = options
         .center_font_override_px
         .unwrap_or(if options.diameter_px >= 54.0 {
@@ -260,11 +316,8 @@ pub fn render_concentric_ring(
         } else {
             9.5
         });
-    let center_font_px = if is_four_chars {
-        (base_font - 1.5).max(8.5)
-    } else {
-        base_font
-    };
+    // 同一规格圆环内所有百分比数值保持完全一致的字号，视觉整齐统一
+    let center_font_px = base_font;
 
     let mut container = div()
         .relative()
@@ -281,6 +334,8 @@ pub fn render_concentric_ring(
                 .flex()
                 .items_center()
                 .justify_center()
+                .whitespace_nowrap()
+                .line_height(relative(1.0))
                 .font_family(theme::FONT_SANS)
                 .text_size(px(center_font_px))
                 .font_weight(FontWeight::BOLD)
@@ -310,7 +365,26 @@ pub fn render_concentric_ring(
         );
     }
 
-    if options.show_error_dot && quota.error.is_some() {
+    let is_exhausted = outer_window.is_some_and(|w| w.is_exhausted())
+        || inner_window.is_some_and(|w| w.is_exhausted());
+    if options.show_error_dot && (quota.error.is_some() || is_exhausted) {
+        let dot_color = if is_exhausted {
+            theme::status_exhausted_dot()
+        } else {
+            theme::status_warning()
+        };
+        if options.motion_mode != MotionMode::Off {
+            container = container.child(
+                div()
+                    .absolute()
+                    .right(px(-3.0))
+                    .top(px(-3.0))
+                    .w(px(10.5))
+                    .h(px(10.5))
+                    .rounded_full()
+                    .bg(dot_color.opacity(0.26)),
+            );
+        }
         container = container.child(
             div()
                 .absolute()
@@ -319,7 +393,7 @@ pub fn render_concentric_ring(
                 .w(px(6.5))
                 .h(px(6.5))
                 .rounded_full()
-                .bg(theme::status_warning())
+                .bg(dot_color)
                 .border_1()
                 .border_color(theme::logo_corner_backdrop()),
         );

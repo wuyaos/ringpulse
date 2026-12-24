@@ -2,6 +2,8 @@
 //! - 启用开关、上下排序、删除与同步 Kettu 均直接写入 `AppStore` 即时同步微签栏与主面板；
 //! - 展开单账号编辑抽屉内提供独立的「保存此账号配置」按钮（并在收起/切页时自动保存）。
 
+use std::collections::HashSet;
+
 use gpui_kit::base::motion::{MotionReveal, transition};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::switch::Switch;
@@ -111,14 +113,47 @@ pub fn reorder_accounts_by_id(
     true
 }
 
+pub(super) fn account_scroll_child_index(
+    accounts: &[AccountConfig],
+    filter: Option<ProviderKind>,
+    account_id: &str,
+) -> Option<usize> {
+    let mut enabled_ids = Vec::new();
+    let mut disabled_ids = Vec::new();
+    for acc in accounts {
+        if filter.is_some_and(|kind| acc.provider != kind) {
+            continue;
+        }
+        if acc.enabled {
+            enabled_ids.push(acc.id.as_str());
+        } else {
+            disabled_ids.push(acc.id.as_str());
+        }
+    }
+    // child 0 is the toolbar
+    if let Some(pos) = enabled_ids.iter().position(|&id| id == account_id) {
+        return Some(1 + pos);
+    }
+    if let Some(pos) = disabled_ids.iter().position(|&id| id == account_id) {
+        // +1 for toolbar, +enabled_ids.len(), +1 for disabled divider
+        return Some(1 + enabled_ids.len() + 1 + pos);
+    }
+    None
+}
+
 pub(super) fn render_accounts_section(
     view: &SettingsView,
     window: &mut Window,
     cx: &mut Context<SettingsView>,
-) -> AnyElement {
-    let (config, quotas, now_secs) = {
+) -> Vec<AnyElement> {
+    let (config, quotas, refreshing_ids, now_secs) = {
         let s = view.store.read(cx);
-        (s.config.clone(), s.quotas.clone(), s.clock_now_secs)
+        (
+            s.config.clone(),
+            s.quotas.clone(),
+            s.refreshing_account_ids.clone(),
+            s.clock_now_secs,
+        )
     };
     let material = config.appearance.material;
     let opacity_pct = config.appearance.backdrop_opacity_pct;
@@ -145,78 +180,17 @@ pub(super) fn render_accounts_section(
         }
     }
 
-    let mut account_cards: Vec<AnyElement> = Vec::with_capacity(
-        enabled_indices.len() + disabled_indices.len() + usize::from(!disabled_indices.is_empty()),
-    );
-    for &idx in &enabled_indices {
-        let account = &config.accounts[idx];
-        let accent_hex = resolve_account_accent(&config, account);
-        account_cards.push(
-            render_account_expander(
-                view,
-                idx,
-                account,
-                &quotas,
-                now_secs,
-                accent_hex,
-                material,
-                opacity_pct,
-                motion_mode,
-                window,
-                cx,
-            )
-            .into_any_element(),
-        );
-    }
-
-    if !disabled_indices.is_empty() {
-        account_cards.push(
-            div()
-                .w_full()
-                .pt(px(6.0))
-                .pb(px(2.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_muted())
-                        .child(format!("已停用 ({})", disabled_indices.len())),
-                )
-                .child(div().flex_1().h(px(1.0)).bg(theme::border_stroke()))
-                .into_any_element(),
-        );
-        for &idx in &disabled_indices {
-            let account = &config.accounts[idx];
-            let accent_hex = resolve_account_accent(&config, account);
-            account_cards.push(
-                render_account_expander(
-                    view,
-                    idx,
-                    account,
-                    &quotas,
-                    now_secs,
-                    accent_hex,
-                    material,
-                    opacity_pct,
-                    motion_mode,
-                    window,
-                    cx,
-                )
-                .into_any_element(),
-            );
-        }
-    }
-
     let toolbar = div()
+        .w_full()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(8.0))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .flex_wrap()
@@ -268,16 +242,96 @@ pub(super) fn render_accounts_section(
                         .label("添加订阅")
                         .on_click(cx.listener(add_new_account)),
                 ),
-        );
+        )
+        .into_any_element();
 
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(toolbar)
-        .children(account_cards)
-        .into_any_element()
+    let mut items: Vec<AnyElement> = Vec::with_capacity(
+        1 + enabled_indices.len()
+            + disabled_indices.len()
+            + usize::from(!disabled_indices.is_empty()),
+    );
+    items.push(toolbar);
+
+    for (pos, &idx) in enabled_indices.iter().enumerate() {
+        let account = &config.accounts[idx];
+        let accent_hex = resolve_account_accent(&config, account);
+        let can_move_up = pos > 0;
+        let can_move_down = pos + 1 < enabled_indices.len();
+        items.push(
+            render_account_expander(
+                view,
+                idx,
+                account,
+                &quotas,
+                &refreshing_ids,
+                now_secs,
+                accent_hex,
+                can_move_up,
+                can_move_down,
+                material,
+                opacity_pct,
+                motion_mode,
+                window,
+                cx,
+            )
+            .into_any_element(),
+        );
+    }
+
+    if !disabled_indices.is_empty() {
+        items.push(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .pt(px(6.0))
+                .pb(px(2.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_features(theme::tabular_nums())
+                        .text_color(theme::text_muted())
+                        .child(format!("已停用 ({})", disabled_indices.len())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(1.0))
+                        .bg(theme::subtle_gradient_divider()),
+                )
+                .into_any_element(),
+        );
+        for (pos, &idx) in disabled_indices.iter().enumerate() {
+            let account = &config.accounts[idx];
+            let accent_hex = resolve_account_accent(&config, account);
+            let can_move_up = pos > 0;
+            let can_move_down = pos + 1 < disabled_indices.len();
+            items.push(
+                render_account_expander(
+                    view,
+                    idx,
+                    account,
+                    &quotas,
+                    &refreshing_ids,
+                    now_secs,
+                    accent_hex,
+                    can_move_up,
+                    can_move_down,
+                    material,
+                    opacity_pct,
+                    motion_mode,
+                    window,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+    }
+
+    items
 }
 
 /// 按 effective_kettu_key 去重，100% 保留用户已修改的别名、标题、档位、备注、色标、开关与排序
@@ -321,6 +375,7 @@ fn sync_kettu_async(_this: &mut SettingsView, cx: &mut Context<SettingsView>) {
             if added_count == 0 {
                 this.show_toast("✓ 已是最新，无新增 Kettu 实例", cx);
             } else {
+                sync_selected_index_after_reorder(this, cx);
                 this.show_toast(format!("✓ 已从 Kettu 同步 {added_count} 个新实例"), cx);
             }
         });
@@ -328,12 +383,8 @@ fn sync_kettu_async(_this: &mut SettingsView, cx: &mut Context<SettingsView>) {
     .detach();
 }
 
-fn sync_selected_index_after_reorder(
-    this: &mut SettingsView,
-    window: &mut Window,
-    cx: &mut Context<SettingsView>,
-) {
-    if let Some(sel_id) = this.selected_account_id.clone() {
+fn sync_selected_index_after_reorder(this: &mut SettingsView, cx: &mut Context<SettingsView>) {
+    if let Some(sel_id) = this.selected_account_id.as_deref() {
         let new_pos = this
             .store
             .read(cx)
@@ -342,7 +393,8 @@ fn sync_selected_index_after_reorder(
             .iter()
             .position(|acc| acc.id == sel_id);
         if let Some(pos) = new_pos {
-            this.load_account_inputs(pos, window, cx);
+            this.selected_account_idx = Some(pos);
+            this.last_expanded_idx = Some(pos);
         } else {
             this.selected_account_idx = None;
             this.selected_account_id = None;
@@ -373,24 +425,105 @@ fn add_new_account(
         s.schedule_debounced_save(cx);
         cx.notify();
     });
-    if let Some(new_idx) = this
-        .store
-        .read(cx)
-        .config
-        .accounts
-        .iter()
-        .position(|acc| acc.id == new_id)
-    {
-        this.load_account_inputs(new_idx, window, cx);
+    if !new_id.is_empty() {
+        this.focus_and_expand_account_by_id(&new_id, window, cx);
     }
     cx.notify();
+}
+
+pub(super) fn duplicate_account(
+    this: &mut SettingsView,
+    src_idx: usize,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) {
+    this.flush_selected_account_inputs(false, cx);
+    let mut new_id = String::new();
+    this.store.update(cx, |s, cx| {
+        let Some(orig) = s.config.accounts.get(src_idx).cloned() else {
+            return;
+        };
+        let next_num = s.config.accounts.len() + 1;
+        let blank = AccountConfig::new_blank(next_num);
+        let mut cloned = orig;
+        cloned.id = blank.id;
+        if let Some(alias) = cloned.alias.as_mut() {
+            *alias = format!("{alias} 副本");
+        } else if let Some(title) = cloned.custom_title.as_mut() {
+            *title = format!("{title} 副本");
+        } else {
+            cloned.alias = Some("副本".to_string());
+        }
+        new_id = cloned.id.clone();
+        s.mutate_config_and_refresh(cx, |cfg| {
+            let insert_at = (src_idx + 1).min(cfg.accounts.len());
+            cfg.accounts.insert(insert_at, cloned);
+            sort_accounts_enabled_first(&mut cfg.accounts);
+        });
+    });
+    if !new_id.is_empty() {
+        this.focus_and_expand_account_by_id(&new_id, window, cx);
+        this.show_toast("✓ 已复制账号配置", cx);
+    }
+}
+
+pub(super) fn move_account_step(
+    this: &mut SettingsView,
+    idx: usize,
+    move_up: bool,
+    cx: &mut Context<SettingsView>,
+) {
+    this.flush_selected_account_inputs(false, cx);
+    let filter = this.account_filter;
+    let mut moved = false;
+    this.store.update(cx, |s, cx| {
+        let Some(target_enabled) = s.config.accounts.get(idx).map(|a| a.enabled) else {
+            return;
+        };
+        let group_indices: Vec<usize> = s
+            .config
+            .accounts
+            .iter()
+            .enumerate()
+            .filter(|(_, acc)| {
+                acc.enabled == target_enabled && filter.is_none_or(|kind| acc.provider == kind)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let Some(pos) = group_indices.iter().position(|&i| i == idx) else {
+            return;
+        };
+        let neighbor_idx = if move_up {
+            pos.checked_sub(1)
+                .and_then(|p| group_indices.get(p).copied())
+        } else {
+            group_indices.get(pos + 1).copied()
+        };
+        if let Some(other_idx) = neighbor_idx {
+            s.mutate_config_and_refresh(cx, |cfg| {
+                cfg.accounts.swap(idx, other_idx);
+                sort_accounts_enabled_first(&mut cfg.accounts);
+            });
+            moved = true;
+        }
+    });
+    if moved {
+        sync_selected_index_after_reorder(this, cx);
+        this.show_toast(
+            if move_up {
+                "✓ 已上移订阅顺序"
+            } else {
+                "✓ 已下移订阅顺序"
+            },
+            cx,
+        );
+    }
 }
 
 fn reorder_account_by_drag(
     this: &mut SettingsView,
     dragged_id: &str,
     target_id: &str,
-    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) {
     this.flush_selected_account_inputs(false, cx);
@@ -401,22 +534,23 @@ fn reorder_account_by_drag(
         });
     });
     if moved {
-        sync_selected_index_after_reorder(this, window, cx);
+        sync_selected_index_after_reorder(this, cx);
         this.show_toast("✓ 已更新订阅排序", cx);
     }
 }
 
-fn delete_account(
-    this: &mut SettingsView,
-    del_idx: usize,
-    window: &mut Window,
-    cx: &mut Context<SettingsView>,
-) {
+fn delete_account(this: &mut SettingsView, del_idx: usize, cx: &mut Context<SettingsView>) {
     this.clear_delete_confirm();
     this.flush_selected_account_inputs(false, cx);
-    if del_idx >= this.store.read(cx).config.accounts.len() {
+    let removed = this.store.read(cx).config.accounts.get(del_idx).cloned();
+    let Some(removed_account) = removed else {
         return;
-    }
+    };
+    let (brand_title, badge_tag, _, _) = resolve_account_identity(&removed_account);
+    let label = match badge_tag {
+        Some(tag) => format!("{brand_title} [{tag}]"),
+        None => brand_title,
+    };
     this.store.update(cx, |s, cx| {
         s.mutate_config_and_refresh(cx, |cfg| {
             if del_idx < cfg.accounts.len() {
@@ -431,14 +565,15 @@ fn delete_account(
             this.last_expanded_idx = None;
         }
         Some(sel) if sel > del_idx => {
-            this.load_account_inputs(sel - 1, window, cx);
+            this.selected_account_idx = Some(sel - 1);
+            this.last_expanded_idx = Some(sel - 1);
         }
         None => {
             this.last_expanded_idx = None;
         }
         _ => {}
     }
-    this.show_toast("✓ 已删除订阅账号", cx);
+    this.record_deleted_account_for_undo(del_idx, removed_account, label, cx);
 }
 
 fn format_account_meta_subtitle(
@@ -484,14 +619,146 @@ fn format_account_meta_subtitle(
     }
 }
 
+fn render_health_capsule(
+    idx: usize,
+    account: &AccountConfig,
+    quota: Option<&AccountQuota>,
+    is_refreshing: bool,
+) -> Option<AnyElement> {
+    if is_refreshing {
+        return Some(
+            div()
+                .px(px(6.5))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(theme::accent_blue_soft())
+                .border_1()
+                .border_color(theme::accent_blue_border())
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(theme::accent_blue()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::accent_blue_text())
+                        .child("刷新中"),
+                )
+                .into_any_element(),
+        );
+    }
+
+    if !account.enabled {
+        return None;
+    }
+
+    let quota = quota?;
+    if let Some(err) = quota.error.as_deref() {
+        let err_tip = err.to_string();
+        return Some(
+            div()
+                .id(("settings-account-health-err", idx))
+                .px(px(6.5))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(theme::status_warning().opacity(0.15))
+                .border_1()
+                .border_color(theme::status_warning().opacity(0.42))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .tooltip(move |window, cx| {
+                    theme::build_wrapped_tooltip(err_tip.clone(), window, cx)
+                })
+                .child(
+                    div()
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(theme::status_warning()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::status_warning())
+                        .child("异常"),
+                )
+                .into_any_element(),
+        );
+    }
+
+    let (_, bottleneck) = quota.bottleneck()?;
+    let pct = bottleneck.remaining_pct().round().clamp(0.0, 100.0) as u32;
+    let (dot_color, text_color, bg_color, border_color) = if pct >= 50 {
+        (
+            theme::status_healthy(),
+            theme::status_healthy_text(),
+            theme::status_healthy().opacity(0.12),
+            theme::status_healthy().opacity(0.32),
+        )
+    } else if pct >= 20 {
+        (
+            theme::status_warning(),
+            theme::status_warning(),
+            theme::status_warning().opacity(0.14),
+            theme::status_warning().opacity(0.38),
+        )
+    } else {
+        (
+            theme::status_exhausted_dot(),
+            theme::status_exhausted_text(),
+            theme::status_exhausted_dot().opacity(0.14),
+            theme::status_exhausted_dot().opacity(0.38),
+        )
+    };
+
+    Some(
+        div()
+            .px(px(6.5))
+            .py(px(1.5))
+            .rounded_full()
+            .bg(bg_color)
+            .border_1()
+            .border_color(border_color)
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(dot_color))
+            .child(
+                div()
+                    .font_family(theme::FONT_MONO)
+                    .font_features(theme::tabular_nums())
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(text_color)
+                    .child(format!("{pct}%")),
+            )
+            .into_any_element(),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_account_expander(
     view: &SettingsView,
     idx: usize,
     account: &AccountConfig,
     quotas: &[AccountQuota],
+    refreshing_ids: &HashSet<String>,
     now_secs: i64,
     accent_hex: String,
+    can_move_up: bool,
+    can_move_down: bool,
     material: PanelMaterial,
     opacity_pct: u8,
     motion_mode: MotionMode,
@@ -499,11 +766,18 @@ fn render_account_expander(
     cx: &mut Context<SettingsView>,
 ) -> impl IntoElement {
     let is_expanded = view.selected_account_idx == Some(idx);
+    let is_refreshing = refreshing_ids.contains(&account.id);
+    let account_quota = quotas.iter().find(|item| item.account_id == account.id);
+    let health_capsule = render_health_capsule(idx, account, account_quota, is_refreshing);
+    let account_anim_key = theme::stable_id_hash(&account.id);
     let reveal_progress = if motion_mode == MotionMode::Off {
         if is_expanded { 1.0_f32 } else { 0.0_f32 }
     } else {
         transition(
-            (ElementId::from(("settings-account-reveal", idx)), "height"),
+            (
+                ElementId::from(("settings-account-reveal", account_anim_key)),
+                "height",
+            ),
             if is_expanded { 1.0_f32 } else { 0.0_f32 },
             theme::reveal_transition(motion_mode),
             window,
@@ -540,12 +814,24 @@ fn render_account_expander(
 
     div()
         .id(("settings-account-card", idx))
+        .relative()
+        .overflow_hidden()
         .w_full()
+        .flex_shrink_0()
         .rounded(px(theme::CARD_RADIUS_PX))
-        .bg(theme::card_surface(material, opacity_pct))
+        .bg(theme::card_surface_gradient(material, opacity_pct))
         .border_1()
         .border_color(border_color)
         .when(!account.enabled, |card| card.opacity(0.76))
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(1.0))
+                .bg(theme::specular_top_highlight(opacity_pct)),
+        )
         .drag_over::<DraggedAccount>(move |style, dragged, _window, _cx| {
             if dragged.account_id != account_id_for_drag_over {
                 style
@@ -556,14 +842,8 @@ fn render_account_expander(
             }
         })
         .on_drop(
-            cx.listener(move |this, dragged: &DraggedAccount, window, cx| {
-                reorder_account_by_drag(
-                    this,
-                    &dragged.account_id,
-                    &account_id_for_drop,
-                    window,
-                    cx,
-                );
+            cx.listener(move |this, dragged: &DraggedAccount, _window, cx| {
+                reorder_account_by_drag(this, &dragged.account_id, &account_id_for_drop, cx);
             }),
         )
         .flex()
@@ -610,7 +890,7 @@ fn render_account_expander(
                         .child(
                             Switch::new(("settings-account-toggle", idx))
                                 .checked(account.enabled)
-                                .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                                .on_click(cx.listener(move |this, checked: &bool, _window, cx| {
                                     let val = *checked;
                                     this.flush_selected_account_inputs(false, cx);
                                     this.store.update(cx, |s, cx| {
@@ -625,7 +905,7 @@ fn render_account_expander(
                                             sort_accounts_enabled_first(&mut cfg.accounts);
                                         });
                                     });
-                                    sync_selected_index_after_reorder(this, window, cx);
+                                    sync_selected_index_after_reorder(this, cx);
                                 })),
                         )
                         .child(
@@ -663,8 +943,9 @@ fn render_account_expander(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(2.0))
+                        .gap(px(4.0))
                         .flex_shrink_0()
+                        .when_some(health_capsule, |row, pill| row.child(pill))
                         .child(
                             Button::new(("settings-account-expand", idx))
                                 .ghost()
@@ -685,8 +966,8 @@ fn render_account_expander(
                                 .xsmall()
                                 .label("确认删除")
                                 .tooltip("再次点击将删除此账号（3 秒内有效）")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    delete_account(this, idx, window, cx);
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    delete_account(this, idx, cx);
                                 }))
                         } else {
                             Button::new(("settings-account-delete", idx))
@@ -701,9 +982,19 @@ fn render_account_expander(
                 ),
         )
         .when(show_body, |card| {
-            let body = render_account_detail_body(view, idx, account, cx);
+            let body = render_account_detail_body(
+                view,
+                idx,
+                account,
+                account_quota,
+                is_refreshing,
+                now_secs,
+                can_move_up,
+                can_move_down,
+                cx,
+            );
             card.child(MotionReveal::new(
-                ("settings-reveal-box", idx),
+                ("settings-reveal-box", account_anim_key),
                 reveal_progress,
                 body,
             ))

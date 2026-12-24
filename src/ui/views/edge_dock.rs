@@ -12,7 +12,9 @@ use crate::data::model::{
     MotionMode, ProviderKind,
 };
 use crate::platform::EDGE_RETRACTED_THICKNESS_PX;
-use crate::ui::color_ladder::{resolve_countdown_color, resolve_slot_ambient_strip_color};
+use crate::ui::color_ladder::{
+    resolve_countdown_color, resolve_ring_color, resolve_slot_ambient_strip_color,
+};
 use crate::ui::edge_window::EdgeDockWindow;
 use crate::ui::format::{format_compact_dual_line, format_edge_alias, format_ultra_short_unit};
 use crate::ui::theme;
@@ -55,31 +57,31 @@ fn horizontal_metrics(
     };
     match dock_size {
         EdgeDockSize::Compact => HorizontalDockMetrics {
-            bar_height_px: 46.0 + stacked_extra_h,
-            ring_size_px: 34.0,
-            ring_box_px: 38.0,
-            center_font_px: 9.5,
-            badge_size_px: 12.5,
-            text_col_width_px: 48.0 - single_trim,
-            slot_width_px: 98.0 - single_trim,
-        },
-        EdgeDockSize::Standard => HorizontalDockMetrics {
-            bar_height_px: 54.0 + stacked_extra_h,
+            bar_height_px: 50.0 + stacked_extra_h,
             ring_size_px: 40.0,
             ring_box_px: 44.0,
-            center_font_px: 11.0,
-            badge_size_px: 14.5,
-            text_col_width_px: 54.0 - single_trim,
-            slot_width_px: 110.0 - single_trim,
+            center_font_px: 9.5,
+            badge_size_px: 13.0,
+            text_col_width_px: 48.0 - single_trim,
+            slot_width_px: 104.0 - single_trim,
         },
-        EdgeDockSize::Large => HorizontalDockMetrics {
-            bar_height_px: 62.0 + stacked_extra_h,
+        EdgeDockSize::Standard => HorizontalDockMetrics {
+            bar_height_px: 58.0 + stacked_extra_h,
             ring_size_px: 46.0,
             ring_box_px: 50.0,
-            center_font_px: 12.0,
-            badge_size_px: 16.5,
+            center_font_px: 10.5,
+            badge_size_px: 15.0,
+            text_col_width_px: 54.0 - single_trim,
+            slot_width_px: 116.0 - single_trim,
+        },
+        EdgeDockSize::Large => HorizontalDockMetrics {
+            bar_height_px: 66.0 + stacked_extra_h,
+            ring_size_px: 52.0,
+            ring_box_px: 56.0,
+            center_font_px: 11.5,
+            badge_size_px: 17.0,
             text_col_width_px: 60.0 - single_trim,
-            slot_width_px: 122.0 - single_trim,
+            slot_width_px: 128.0 - single_trim,
         },
     }
 }
@@ -263,6 +265,7 @@ pub fn render_edge_dock(
     let (
         is_retracted,
         quotas,
+        refreshing_ids,
         view_mode,
         material,
         opacity_pct,
@@ -274,12 +277,14 @@ pub fn render_edge_dock(
         center_pct_mode,
         collapse_idle,
         now_secs,
+        is_tooltip_pinned,
     ) = {
         let s = edge_win.store.read(cx);
         let app = &s.config.appearance;
         (
             s.is_edge_retracted,
             s.quotas.clone(),
+            s.refreshing_account_ids.clone(),
             app.view_mode,
             app.material,
             app.backdrop_opacity_pct,
@@ -291,6 +296,7 @@ pub fn render_edge_dock(
             app.center_pct_mode,
             app.collapse_idle_in_dock,
             s.clock_now_secs,
+            s.edge_tooltip.pinned && s.edge_tooltip.visible && s.edge_tooltip.account_id.is_some(),
         )
     };
 
@@ -315,12 +321,20 @@ pub fn render_edge_dock(
                 .iter()
                 .map(|quota| {
                     let color = resolve_slot_ambient_strip_color(quota, agy_pool_view, now_secs);
+                    let alert_rim: Option<Hsla> = if color == theme::ambient_strip_critical() {
+                        Some(rgba(0xffffff66).into())
+                    } else if color == theme::ambient_strip_warning() {
+                        Some(rgba(0xffffff42).into())
+                    } else {
+                        None
+                    };
                     div()
                         .flex_1()
                         .when(is_horizontal, |seg| seg.h_full())
                         .when(!is_horizontal, |seg| seg.w_full())
                         .rounded_full()
                         .bg(color)
+                        .when_some(alert_rim, |seg, rim| seg.border_1().border_color(rim))
                         .into_any_element()
                 })
                 .collect()
@@ -351,7 +365,7 @@ pub fn render_edge_dock(
             .id("edge-dock-retracted-strip")
             .size_full()
             .overflow_hidden()
-            .bg(theme::ambient_strip_track_bg())
+            .bg(theme::transparent_surface())
             .flex()
             .when(is_horizontal, |wrap| {
                 wrap.flex_col()
@@ -445,8 +459,10 @@ pub fn render_edge_dock(
             theme::text_primary()
         };
         let account_id_for_press = quota.account_id.clone();
+        let account_id_for_middle = quota.account_id.clone();
         let account_id_for_hover = quota.account_id.clone();
         let account_id_for_ctx = quota.account_id.clone();
+        let is_refreshing = refreshing_ids.contains(&quota.account_id);
 
         // 横向（顶/底）：左圆环 + 右文字（低矮纤细）；纵向（左/右）：上圆环 + 下居中文字；均锁定圆环占位框防悬停挤字
         let (ring_box, ring_diameter, center_font, badge_size, text_max_w) = if is_horizontal {
@@ -496,7 +512,34 @@ pub fn render_edge_dock(
                         },
                         window,
                         cx,
-                    )),
+                    ))
+                    // 刷新中实时亮冰蓝指示点（左上角，与右上异常点、右下品牌角标互不遮挡）
+                    .when(is_refreshing && motion_mode != MotionMode::Off, |wrap| {
+                        wrap.child(
+                            div()
+                                .absolute()
+                                .left(px(-3.0))
+                                .top(px(-3.0))
+                                .w(px(9.5))
+                                .h(px(9.5))
+                                .rounded_full()
+                                .bg(theme::accent_blue().opacity(0.28)),
+                        )
+                    })
+                    .when(is_refreshing, |wrap| {
+                        wrap.child(
+                            div()
+                                .absolute()
+                                .left(px(-1.0))
+                                .top(px(-1.0))
+                                .w(px(5.5))
+                                .h(px(5.5))
+                                .rounded_full()
+                                .bg(theme::accent_blue())
+                                .border_1()
+                                .border_color(theme::logo_corner_backdrop()),
+                        )
+                    }),
             );
         let alias_node = div()
             .when(is_horizontal, |el| el.max_w_full())
@@ -520,6 +563,14 @@ pub fn render_edge_dock(
         );
         let mut slot = div()
             .id(("edge-account-item", idx))
+            .rounded(px(6.0))
+            .border_1()
+            .when(is_hovered, |el| {
+                el.bg(rgba(0xffffff14)).border_color(rgba(0xffffff18))
+            })
+            .when(!is_hovered, |el| {
+                el.border_color(theme::transparent_surface())
+            })
             .when(is_dragging, |el| el.cursor_grabbing())
             .when(!is_dragging, |el| el.cursor_pointer())
             .flex()
@@ -529,6 +580,13 @@ pub fn render_edge_dock(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     this.on_slot_mouse_down(Some(account_id_for_press.clone()), window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.on_slot_middle_click(account_id_for_middle.clone(), cx);
                 }),
             )
             .on_mouse_down(
@@ -604,8 +662,10 @@ pub fn render_edge_dock(
     }
 
     let needs_scroll = is_edge_dock_scrollable(visible_quotas.len(), dock_side);
+    let allow_scroll = needs_scroll && !is_tooltip_pinned;
     let scroll_container = div()
         .id("edge-items-scroll")
+        .track_scroll(edge_win.items_scroll())
         .flex_1()
         .flex()
         .items_center()
@@ -614,16 +674,16 @@ pub fn render_edge_dock(
                 .flex_row()
                 .px(px(HORIZONTAL_PAD_X_PX))
                 .gap(px(HORIZONTAL_SLOT_GAP_PX))
-                .when(needs_scroll, |el| el.overflow_x_scroll())
+                .when(allow_scroll, |el| el.overflow_x_scroll())
         })
         .when(!is_horizontal, |el| {
             el.w_full()
                 .flex_col()
                 .px(px(2.0))
                 .gap(px(VERTICAL_SLOT_GAP_PX))
-                .when(needs_scroll, |el| el.overflow_y_scroll())
+                .when(allow_scroll, |el| el.overflow_y_scroll())
         })
-        .when(!needs_scroll, |el| el.overflow_hidden())
+        .when(!allow_scroll, |el| el.overflow_hidden())
         .when(items.is_empty(), |list| {
             list.child(
                 div()
@@ -644,7 +704,11 @@ pub fn render_edge_dock(
         .overflow_hidden()
         .bg(theme::edge_dock_surface(material, opacity_pct))
         .border_1()
-        .border_color(theme::edge_dock_border(material, opacity_pct))
+        .border_color(if is_dragging {
+            theme::accent_blue_border()
+        } else {
+            theme::edge_dock_border(material, opacity_pct)
+        })
         .when(is_dragging, |el| el.cursor_grabbing())
         .when(!is_dragging, |el| el.cursor_grab())
         .flex()
@@ -654,6 +718,9 @@ pub fn render_edge_dock(
         })
         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
             this.on_root_hover(*hovered, cx);
+        }))
+        .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+            this.on_dock_scroll_wheel(event, cx);
         }))
         // 整条微签栏任意位置（含槽间缝隙与边缘留白）按下左键均可顺畅拖动
         .on_mouse_down(
@@ -690,16 +757,36 @@ fn render_edge_countdown_block(
             if let (Some(short_w), Some(long_w)) = (short_opt, long_opt) {
                 let stacked_font = (font_px - 0.5).max(8.0);
                 let line_h = stacked_font + 1.5;
-                let render_line = |win: &crate::data::model::QuotaWindow| {
+                let render_line = |win: &crate::data::model::QuotaWindow, is_secondary: bool| {
+                    let dot_color = resolve_ring_color(win, is_secondary);
                     div()
                         .max_w(px(max_w))
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .line_height(px(line_h))
-                        .text_size(px(stacked_font))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(resolve_countdown_color(win, now_secs))
-                        .child(format_compact_dual_line(win, now_secs))
+                        .flex()
+                        .items_center()
+                        .when(centered, |row| row.justify_center())
+                        .when(!centered, |row| row.justify_start())
+                        .gap(px(2.5))
+                        .when(is_secondary, |row| row.opacity(0.76))
+                        .child(
+                            div()
+                                .w(px(3.0))
+                                .h(px(3.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(dot_color),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::FONT_MONO)
+                                .font_features(theme::tabular_nums())
+                                .line_height(px(line_h))
+                                .text_size(px(stacked_font))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(resolve_countdown_color(win, now_secs))
+                                .child(format_compact_dual_line(win, now_secs)),
+                        )
                 };
                 return div()
                     .w_full()
@@ -708,8 +795,8 @@ fn render_edge_countdown_block(
                     .when(centered, |col| col.items_center())
                     .when(!centered, |col| col.items_start())
                     .gap(px(0.5))
-                    .child(render_line(short_w))
-                    .child(render_line(long_w))
+                    .child(render_line(short_w, false))
+                    .child(render_line(long_w, true))
                     .into_any_element();
             }
         }
@@ -730,6 +817,8 @@ fn render_edge_countdown_block(
                     .when(centered, |row| row.justify_center())
                     .when(!centered, |row| row.justify_start())
                     .gap(px(1.5))
+                    .font_family(theme::FONT_MONO)
+                    .font_features(theme::tabular_nums())
                     .line_height(px(inline_font + 1.5))
                     .text_size(px(inline_font))
                     .font_weight(FontWeight::MEDIUM)
@@ -756,6 +845,8 @@ fn render_edge_countdown_block(
         .max_w(px(max_w))
         .overflow_hidden()
         .whitespace_nowrap()
+        .font_family(theme::FONT_MONO)
+        .font_features(theme::tabular_nums())
         .line_height(px(font_px + 1.5))
         .text_size(px(font_px))
         .font_weight(FontWeight::MEDIUM)

@@ -19,15 +19,18 @@ use gpui_kit::base::motion::{
 };
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, IconName, Sizable};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::data::model::{MotionMode, ViewMode};
+use crate::data::model::{MotionMode, ProviderKind, ViewMode};
 use crate::ui::theme;
+use crate::ui::widgets::provider_logo::render_provider_logo;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_provider_filter_pill(
     id_prefix: &'static str,
     idx: usize,
+    provider: Option<ProviderKind>,
     name: impl Into<SharedString>,
     count: usize,
     active: bool,
@@ -66,7 +69,8 @@ pub fn render_provider_filter_pill(
     };
     div()
         .id((id_prefix, idx))
-        .pl(px(9.0))
+        .flex_shrink_0()
+        .pl(px(if provider.is_some() { 7.0 } else { 9.0 }))
         .pr(px(6.5))
         .py(px(3.0))
         .rounded_full()
@@ -78,6 +82,9 @@ pub fn render_provider_filter_pill(
         .flex()
         .items_center()
         .gap(px(5.0))
+        .when_some(provider, |pill, kind| {
+            pill.child(render_provider_logo(kind, 12.0, false))
+        })
         .child(
             div()
                 .text_size(px(11.0))
@@ -95,6 +102,7 @@ pub fn render_provider_filter_pill(
                 .py(px(0.5))
                 .rounded_full()
                 .bg(theme::filter_count_bg(active))
+                .font_features(theme::tabular_nums())
                 .text_size(px(10.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(text_col)
@@ -109,11 +117,16 @@ pub fn render_title_subtitle(
     div()
         .flex_1()
         .min_w_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(2.0))
         .child(
             div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text_primary())
@@ -121,6 +134,10 @@ pub fn render_title_subtitle(
         )
         .child(
             div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_size(px(10.5))
                 .text_color(theme::text_muted())
                 .child(subtitle.into()),
@@ -129,6 +146,7 @@ pub fn render_title_subtitle(
 
 pub fn render_labeled_input(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
     div()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(3.0))
@@ -146,6 +164,7 @@ pub fn render_masked_labeled_input(
     input: &Entity<InputState>,
 ) -> impl IntoElement {
     div()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(3.0))

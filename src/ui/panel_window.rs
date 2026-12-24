@@ -2,24 +2,53 @@
 //! - 与常驻 `EdgeDockWindow` 彻底双窗解耦：打开或关闭本窗绝不影响屏幕边微签栏；
 //! - 严格遵循 材质调用顺序：先 `window.set_background_appearance(to_window_bg_appearance)`，再同步 DWM 属性。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::data::model::{DockSide, EdgeDockSize};
+use crate::data::model::{AccountConfig, DockSide, EdgeDockSize, ViewMode, WindowMode};
 use crate::platform::win32::{
     self, PanelSurfaceRequest, PanelTransitionParams, PlatformEvent, WindowShowAction,
 };
 use crate::ui::store::{AppStore, PanelMode};
 use crate::ui::theme;
-use crate::ui::views::floating_panel::render_floating_panel;
-use crate::ui::views::settings_view::SettingsView;
+use crate::ui::views::context_menu::is_context_menu_open;
+use crate::ui::views::floating_panel::{
+    collect_provider_counts, filter_and_sort_quotas, render_floating_panel,
+};
+use crate::ui::views::settings_accounts::sort_accounts_enabled_first;
+use crate::ui::views::settings_view::{SettingsSection, SettingsView};
 use crate::ui::views::tray_flyout::{compute_tray_flyout_logical_height_px, render_tray_flyout};
+
+static DEFERRED_BLUR_WATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_cursor_over_edge_window() -> bool {
+    let Some(edge_hwnd) = win32::edge_hwnd() else {
+        return false;
+    };
+    if !win32::is_window_visible(edge_hwnd) {
+        return false;
+    }
+    let (Some(rect), Some((cx, cy))) = (
+        win32::get_client_screen_rect(edge_hwnd),
+        win32::get_cursor_screen_pos(),
+    ) else {
+        return false;
+    };
+    cx >= rect.x
+        && cx <= rect.right()
+        && cy >= rect.y
+        && cy <= rect.bottom()
+        && win32::is_window_at_point_unobstructed(edge_hwnd, cx, cy)
+}
 
 pub struct PanelWindow {
     pub store: Entity<AppStore>,
     focus_handle: FocusHandle,
     cards_scroll: ScrollHandle,
-    last_scrolled_focus_id: Option<String>,
+    pending_scroll_idx: Option<usize>,
     settings_view: Option<Entity<SettingsView>>,
     last_sync_gen: u64,
     last_focus_gen: u64,
@@ -62,7 +91,7 @@ impl PanelWindow {
             store,
             focus_handle,
             cards_scroll: ScrollHandle::new(),
-            last_scrolled_focus_id: None,
+            pending_scroll_idx: None,
             settings_view: None,
             last_sync_gen: 0,
             last_focus_gen: 0,
@@ -135,32 +164,58 @@ impl PanelWindow {
                 let store_clone = self.store.clone();
                 self.settings_view = Some(cx.new(|cx| SettingsView::new(store_clone, window, cx)));
             }
-            let requested_section = self
-                .store
-                .update(cx, |s, _| s.requested_settings_section.take());
+            let (requested_section, requested_edit_account_id) = self.store.update(cx, |s, _| {
+                (
+                    s.requested_settings_section.take(),
+                    s.take_requested_edit_account_id(),
+                )
+            });
             if let (Some(section), Some(sv)) = (requested_section, self.settings_view.as_ref()) {
                 sv.update(cx, |view, cx| view.select_section(section, cx));
+            }
+            if let (Some(account_id), Some(sv)) =
+                (requested_edit_account_id, self.settings_view.as_ref())
+            {
+                sv.update(cx, |view, cx| {
+                    view.focus_and_expand_account_by_id(&account_id, window, cx);
+                });
             }
         } else if let Some(sv) = self.settings_view.take() {
             sv.update(cx, |view, cx| view.flush_pending_text_inputs(cx));
         }
 
+        if mode == PanelMode::Main {
+            let focused_id = self
+                .store
+                .update(cx, |s, _| s.focused_edge_account_id.take());
+            if let Some(id) = focused_id {
+                let s = self.store.read(cx);
+                self.pending_scroll_idx =
+                    filter_and_sort_quotas(&s.quotas, s.active_provider_filter, s.panel_sort_mode)
+                        .into_iter()
+                        .position(|q| q.account_id == id);
+            }
+        } else {
+            self.pending_scroll_idx = None;
+        }
+
         let mode_changed = mode != self.last_mode;
         let focus_changed = focus_gen != self.last_focus_gen;
         let display_changed = display_change_gen != self.last_display_change_gen;
+        let flyout_height_key = flyout_height_px.round() as u32;
+        let flyout_size_changed = flyout_height_key != self.last_flyout_height_px;
         if !mode_changed
             && !mat_changed
             && !focus_changed
             && !display_changed
             && sync_gen == self.last_sync_gen
+            && !(mode == PanelMode::TrayFlyout && flyout_size_changed)
         {
             return;
         }
         let from_edge_changed = from_edge != self.last_from_edge;
         let anchor_changed =
             from_edge_changed || side != self.last_side || dock_size != self.last_dock_size;
-        let flyout_height_key = flyout_height_px.round() as u32;
-        let flyout_size_changed = flyout_height_key != self.last_flyout_height_px;
         self.last_mode = mode;
         self.last_sync_gen = sync_gen;
         self.last_focus_gen = focus_gen;
@@ -275,29 +330,11 @@ impl PanelWindow {
 
 impl Render for PanelWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (mode, focused_id, focus_idx) = {
-            let s = self.store.read(cx);
-            let target_id = if s.panel_mode == PanelMode::Main {
-                s.focused_edge_account_id.clone()
-            } else {
-                None
-            };
-            let idx = target_id.as_deref().and_then(|id| {
-                s.quotas
-                    .iter()
-                    .filter(|q| {
-                        s.active_provider_filter
-                            .is_none_or(|provider| q.provider == provider)
-                    })
-                    .position(|q| q.account_id == id)
-            });
-            (s.panel_mode, target_id, idx)
-        };
-        if focused_id != self.last_scrolled_focus_id {
-            self.last_scrolled_focus_id = focused_id;
-            if let Some(ix) = focus_idx {
-                self.cards_scroll.scroll_to_item(ix);
-            }
+        let mode = self.store.read(cx).panel_mode;
+        if mode == PanelMode::Main
+            && let Some(ix) = self.pending_scroll_idx.take()
+        {
+            self.cards_scroll.scroll_to_item(ix);
         }
         let content: AnyElement = match mode {
             PanelMode::Hidden => div().size_full().into_any_element(),
@@ -321,8 +358,12 @@ impl Render for PanelWindow {
             .overflow_hidden()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 let key = event.keystroke.key.as_str();
-                let ctrl = event.keystroke.modifiers.control;
+                let mods = event.keystroke.modifiers;
+                let ctrl = mods.control;
+                let ctrl_only = ctrl && !mods.alt && !mods.shift && !mods.platform;
+                let no_mod = !mods.control && !mods.alt && !mods.shift && !mods.platform;
                 let mode = this.store.read(cx).panel_mode;
+
                 if key == "escape" {
                     if mode == PanelMode::Settings
                         && let Some(sv) = &this.settings_view
@@ -331,15 +372,109 @@ impl Render for PanelWindow {
                         return;
                     }
                     this.store.update(cx, |s, cx| s.hide_panel(cx));
-                } else if (key == "f5" || (ctrl && key == "r"))
-                    && matches!(mode, PanelMode::Main | PanelMode::TrayFlyout)
-                {
-                    this.store.update(cx, |s, cx| s.trigger_force_refresh(cx));
-                } else if ctrl
-                    && key == ","
-                    && matches!(mode, PanelMode::Main | PanelMode::TrayFlyout)
-                {
-                    this.store.update(cx, |s, cx| s.open_settings_panel(cx));
+                    return;
+                }
+
+                if matches!(mode, PanelMode::Main | PanelMode::TrayFlyout) {
+                    if (no_mod && key == "f5")
+                        || (ctrl_only && key == "r")
+                        || (no_mod && key == "r")
+                    {
+                        this.store.update(cx, |s, cx| s.trigger_force_refresh(cx));
+                    } else if no_mod && key == "v" {
+                        this.store.update(cx, |s, cx| {
+                            s.mutate_appearance(cx, |app| {
+                                app.view_mode = if app.view_mode == ViewMode::Remaining {
+                                    ViewMode::Used
+                                } else {
+                                    ViewMode::Remaining
+                                };
+                            });
+                        });
+                    } else if mode == PanelMode::Main && no_mod && key == "p" {
+                        this.store.update(cx, |s, cx| {
+                            s.mutate_appearance(cx, |app| {
+                                app.always_on_top = !app.always_on_top;
+                            });
+                        });
+                    } else if no_mod && key == "d" {
+                        this.store.update(cx, |s, cx| {
+                            let next_mode = if s.edge_should_be_visible() {
+                                WindowMode::FloatingPanel
+                            } else {
+                                s.edge_user_hidden = false;
+                                WindowMode::EdgeDock
+                            };
+                            s.mutate_appearance(cx, |app| app.window_mode = next_mode);
+                            if mode == PanelMode::TrayFlyout && next_mode == WindowMode::EdgeDock {
+                                s.hide_panel(cx);
+                            }
+                        });
+                    } else if (ctrl_only || no_mod) && matches!(key, "," | "，") {
+                        this.store.update(cx, |s, cx| s.open_settings_panel(cx));
+                    } else if mode == PanelMode::Main
+                        && no_mod
+                        && key.len() == 1
+                        && let Some(digit) = key.chars().next().and_then(|c| c.to_digit(10))
+                        && (1..=9).contains(&digit)
+                    {
+                        this.store.update(cx, |s, cx| {
+                            if digit == 1 {
+                                s.set_provider_filter(None, cx);
+                            } else {
+                                let counts = collect_provider_counts(&s.quotas);
+                                if let Some(&(kind, _)) = counts.get((digit - 2) as usize) {
+                                    s.set_provider_filter(Some(kind), cx);
+                                }
+                            }
+                        });
+                    }
+                } else if mode == PanelMode::Settings && ctrl_only {
+                    match key {
+                        "1" => {
+                            if let Some(sv) = &this.settings_view {
+                                sv.update(cx, |view, cx| {
+                                    view.select_section(SettingsSection::Accounts, cx);
+                                });
+                            }
+                        }
+                        "2" => {
+                            if let Some(sv) = &this.settings_view {
+                                sv.update(cx, |view, cx| {
+                                    view.select_section(SettingsSection::Appearance, cx);
+                                });
+                            }
+                        }
+                        "3" => {
+                            if let Some(sv) = &this.settings_view {
+                                sv.update(cx, |view, cx| {
+                                    view.select_section(SettingsSection::Network, cx);
+                                });
+                            }
+                        }
+                        "4" => {
+                            if let Some(sv) = &this.settings_view {
+                                sv.update(cx, |view, cx| {
+                                    view.select_section(SettingsSection::About, cx);
+                                });
+                            }
+                        }
+                        "n" => {
+                            this.store.update(cx, |s, cx| {
+                                let seq = s.config.accounts.len() + 1;
+                                let new_acc = AccountConfig::new_blank(seq);
+                                let id = new_acc.id.clone();
+                                s.mutate_config_and_refresh(cx, |cfg| {
+                                    cfg.accounts.push(new_acc);
+                                    sort_accounts_enabled_first(&mut cfg.accounts);
+                                });
+                                s.requested_settings_section = Some(SettingsSection::Accounts);
+                                s.requested_edit_account_id = Some(id);
+                                cx.notify();
+                            });
+                        }
+                        _ => {}
+                    }
                 }
             }))
             .child(content)
@@ -392,7 +527,61 @@ pub fn spawn_panel_window(
             win32::store_panel_hwnd(hwnd);
             win32::store_panel_backdrop_state(material, opacity_pct);
             win32::strip_native_caption_buttons(hwnd);
-            win32::install_panel_window_subclass(hwnd, platform_sender);
+            let (raw_tx, raw_rx) = async_channel::unbounded::<PlatformEvent>();
+            let forward_tx = platform_sender.clone();
+            let bg_exec = cx.background_executor().clone();
+            let bg_watch = bg_exec.clone();
+            bg_exec
+                .spawn(async move {
+                    while let Ok(event) = raw_rx.recv().await {
+                        // 跨窗点击防误关：开启「失焦收起」时若光标位于可见且未被遮挡的贴边栏内，忽略此次立即收起，
+                        // 同时启动轻量 300ms 延迟守望：若主面板保持失焦且光标已离开微签/主面板/右键菜单，补发收起避免永久卡死。
+                        if matches!(event, PlatformEvent::PanelMainDeactivated)
+                            && is_cursor_over_edge_window()
+                        {
+                            let watch_seq =
+                                DEFERRED_BLUR_WATCH_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+                            let watch_tx = forward_tx.clone();
+                            let watch_exec = bg_watch.clone();
+                            bg_watch
+                                .spawn(async move {
+                                    loop {
+                                        watch_exec.timer(Duration::from_millis(300)).await;
+                                        if DEFERRED_BLUR_WATCH_SEQ.load(Ordering::SeqCst)
+                                            != watch_seq
+                                        {
+                                            break;
+                                        }
+                                        let Some(panel_hwnd) = win32::panel_hwnd() else {
+                                            break;
+                                        };
+                                        if !win32::is_window_visible(panel_hwnd)
+                                            || win32::is_window_foreground(panel_hwnd)
+                                        {
+                                            break;
+                                        }
+                                        if is_context_menu_open()
+                                            || is_cursor_over_edge_window()
+                                            || win32::is_cursor_inside_window(panel_hwnd)
+                                        {
+                                            continue;
+                                        }
+                                        let _ = watch_tx
+                                            .send(PlatformEvent::PanelMainDeactivated)
+                                            .await;
+                                        break;
+                                    }
+                                })
+                                .detach();
+                            continue;
+                        }
+                        if forward_tx.send(event).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            win32::install_panel_window_subclass(hwnd, raw_tx);
             win32::apply_window_icon(hwnd);
             win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
             win32::set_always_on_top(hwnd, always_on_top);

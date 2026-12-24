@@ -445,6 +445,60 @@ pub fn format_tray_tooltip(quotas: &[AccountQuota], view_mode: ViewMode) -> Stri
     lines.join("\n")
 }
 
+/// 单账号一键复制的紧凑纯文本额度摘要（含 Provider/别名、各窗口剩余/已用与倒计时、异常状态）
+pub fn format_account_clipboard_summary(quota: &AccountQuota, mode: ViewMode) -> String {
+    format_account_clipboard_summary_at(quota, mode, now_unix_secs())
+}
+
+fn format_account_clipboard_summary_at(
+    quota: &AccountQuota,
+    mode: ViewMode,
+    now_secs: i64,
+) -> String {
+    let heading = format_account_heading(quota);
+    let mode_word = match mode {
+        ViewMode::Remaining => "剩余",
+        ViewMode::Used => "已用",
+    };
+
+    let mut segments = Vec::new();
+    for pool in &quota.pools {
+        for win in [&pool.short_window, &pool.long_window]
+            .into_iter()
+            .flatten()
+        {
+            let scope = match pool.pool_name.as_deref() {
+                Some(name) if !name.trim().is_empty() => format!("{} {}", name.trim(), win.label),
+                _ => win.label.clone(),
+            };
+            let pct_text = format_pct_label(win, mode);
+            let value_text = if win.is_exhausted() && mode == ViewMode::Remaining {
+                pct_text
+            } else {
+                format!("{mode_word} {pct_text}")
+            };
+            let countdown = format_reset_countdown(win, now_secs);
+            segments.push(format!("{scope} {value_text} ({countdown})"));
+        }
+    }
+
+    let windows_text = if segments.is_empty() {
+        "暂无额度数据".to_string()
+    } else {
+        segments.join(" · ")
+    };
+
+    match quota
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|msg| !msg.is_empty())
+    {
+        Some(err) => format!("{heading} | {windows_text} | 异常: {err}"),
+        None => format!("{heading} | {windows_text}"),
+    }
+}
+
 pub fn now_unix_secs() -> i64 {
     Utc::now().timestamp()
 }
@@ -607,5 +661,36 @@ mod tests {
             format_status_bar(None, 48, 5),
             "上次刷新 --:--:-- · 下次刷新 48s 后 · 5 个订阅在线"
         );
+    }
+
+    #[test]
+    fn clipboard_summary_formats_windows_and_errors() {
+        use crate::data::model::QuotaPool;
+
+        let now = 1_766_000_000_i64;
+        let mut quota = sample_quota(ProviderKind::Antigravity, Some("主力"), Some("2077"));
+        quota.pools = vec![
+            QuotaPool {
+                pool_name: Some("Claude".into()),
+                short_window: Some(sample_window("5h", 100.0, Some(now - 10))),
+                long_window: None,
+            },
+            QuotaPool {
+                pool_name: Some("Gemini".into()),
+                short_window: Some(sample_window("5h", 18.0, Some(now + 6_120))),
+                long_window: None,
+            },
+        ];
+        quota.error = Some("限流重试中".into());
+
+        let rem_summary = format_account_clipboard_summary_at(&quota, ViewMode::Remaining, now);
+        assert_eq!(
+            rem_summary,
+            "Antigravity [主力] | Claude 5h 已耗尽 (即将重置) · Gemini 5h 剩余 82% (1h 42m) | 异常: 限流重试中"
+        );
+
+        let used_summary = format_account_clipboard_summary_at(&quota, ViewMode::Used, now);
+        assert!(used_summary.contains("Claude 5h 已用 100%"));
+        assert!(used_summary.contains("Gemini 5h 已用 18%"));
     }
 }

@@ -7,7 +7,10 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::data::model::{MotionMode, PanelMaterial, QuotaPool, QuotaWindow, ViewMode};
-use crate::ui::color_ladder::{resolve_bar_color, resolve_countdown_color, resolve_pct_text_color};
+use crate::ui::color_ladder::{
+    CountdownTone, resolve_bar_gradient_stops, resolve_countdown_color, resolve_countdown_tone,
+    resolve_pct_text_color,
+};
 use crate::ui::format::{
     format_pct_label, format_reset_countdown, format_reset_exact_tooltip, format_thousands,
     resolve_display_pct,
@@ -63,16 +66,53 @@ pub fn render_quota_bar(
         .clamp(0.0, 100.0)
     };
 
-    let bar_color = resolve_bar_color(&spec.window, spec.is_long_window);
+    let (bright_stop, core_stop) = resolve_bar_gradient_stops(&spec.window, spec.is_long_window);
+    let fill_gradient = linear_gradient(
+        90.0,
+        linear_color_stop(core_stop.opacity(0.78), 0.0),
+        linear_color_stop(bright_stop, 1.0),
+    );
+
     let pct_text = format_pct_label(&spec.window, view_mode);
     let countdown_text = format_reset_countdown(&spec.window, now_secs);
+    let countdown_tone = resolve_countdown_tone(&spec.window, now_secs);
     let countdown_color = resolve_countdown_color(&spec.window, now_secs);
+    let is_urgent_countdown = matches!(
+        countdown_tone,
+        CountdownTone::ImminentReset | CountdownTone::BurnWarning | CountdownTone::BurnCritical
+    );
     let pct_color = resolve_pct_text_color(&spec.window);
 
     let title_size_px = if compact { 10.0 } else { 11.0 };
     let value_size_px = if compact { 10.0 } else { 11.0 };
     let time_size_px = if compact { 9.5 } else { 10.0 };
-    let bar_height_px = if compact { 4.0 } else { 5.0 };
+    let bar_height_px = if compact { 4.5 } else { 5.5 };
+
+    let countdown_node = if is_urgent_countdown {
+        div()
+            .px(px(4.5))
+            .py(px(0.5))
+            .rounded_full()
+            .bg(countdown_color.opacity(0.16))
+            .border_1()
+            .border_color(countdown_color.opacity(0.38))
+            .font_family(theme::FONT_MONO)
+            .font_features(theme::tabular_nums())
+            .text_size(px(time_size_px))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(countdown_color)
+            .child(countdown_text)
+            .into_any_element()
+    } else {
+        div()
+            .font_family(theme::FONT_MONO)
+            .font_features(theme::tabular_nums())
+            .text_size(px(time_size_px))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(countdown_color)
+            .child(countdown_text)
+            .into_any_element()
+    };
 
     div()
         .id((id_prefix, element_idx))
@@ -96,7 +136,7 @@ pub fn render_quota_bar(
             div()
                 .w_full()
                 .flex()
-                .items_baseline()
+                .items_center()
                 .justify_between()
                 .gap(px(4.))
                 .child(
@@ -112,6 +152,7 @@ pub fn render_quota_bar(
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_size(px(title_size_px))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_secondary())
@@ -122,40 +163,53 @@ pub fn render_quota_bar(
                     div()
                         .flex_shrink_0()
                         .flex()
-                        .items_baseline()
+                        .items_center()
                         .gap(px(5.))
                         .child(
                             div()
+                                .min_w(px(36.0))
+                                .text_right()
                                 .font_family(theme::FONT_MONO)
+                                .font_features(theme::tabular_nums())
                                 .text_size(px(value_size_px))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(pct_color)
                                 .child(pct_text),
                         )
-                        .child(
-                            div()
-                                .font_family(theme::FONT_MONO)
-                                .text_size(px(time_size_px))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(countdown_color)
-                                .child(countdown_text),
-                        ),
+                        .child(countdown_node),
                 ),
         )
         .child(
-            div()
-                .w_full()
-                .h(px(bar_height_px))
-                .rounded_full()
-                .bg(theme::bar_track_surface(bar_style.material))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .rounded_full()
-                        .bg(bar_color)
-                        .w(relative(animated_pct / 100.0)),
-                ),
+            div().relative().w_full().h(px(bar_height_px)).child(
+                div()
+                    .w_full()
+                    .h_full()
+                    .rounded_full()
+                    .bg(theme::bar_track_surface(bar_style.material))
+                    .border_1()
+                    .border_color(rgba(0xffffff10))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .h_full()
+                            .rounded_full()
+                            .bg(fill_gradient)
+                            .w(relative(animated_pct / 100.0))
+                            .when((2.0..99.5).contains(&animated_pct), |fill| {
+                                fill.child(
+                                    div()
+                                        .absolute()
+                                        .right_0()
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(px(2.0))
+                                        .rounded_full()
+                                        .bg(rgba(0xffffffc4)),
+                                )
+                            }),
+                    ),
+            ),
         )
 }
 

@@ -14,6 +14,30 @@ pub enum QuotaHealthTier {
     Critical, //  0.0% ~  9.9%
 }
 
+impl QuotaHealthTier {
+    /// 返回 5 档健康色阶的双色渐变停点 `(bright_stop, core_stop)`，用于双环渐变弧与进度条渐变填充
+    pub fn gradient_stops(self) -> (Hsla, Hsla) {
+        match self {
+            QuotaHealthTier::Abundant => (rgb(0x6ee7b7).into(), rgb(0x10b981).into()),
+            QuotaHealthTier::Good => (rgb(0x7dd3fc).into(), rgb(0x0284c7).into()),
+            QuotaHealthTier::Notice => (rgb(0xfef08a).into(), rgb(0xeab308).into()),
+            QuotaHealthTier::Warning => (rgb(0xfdba74).into(), rgb(0xea580c).into()),
+            QuotaHealthTier::Critical => (rgb(0xfda4af).into(), rgb(0xe11d48).into()),
+        }
+    }
+
+    /// 内环/长周期双色渐变停点 `(bright_stop, core_stop)`，保持与外环清晰的色温与明度区分
+    pub fn inner_gradient_stops(self) -> (Hsla, Hsla) {
+        match self {
+            QuotaHealthTier::Abundant => (rgb(0x2dd4bf).into(), rgb(0x0d9488).into()),
+            QuotaHealthTier::Good => (rgb(0x60a5fa).into(), rgb(0x2563eb).into()),
+            QuotaHealthTier::Notice => (rgb(0xfbbf24).into(), rgb(0xd97706).into()),
+            QuotaHealthTier::Warning => (rgb(0xf97316).into(), rgb(0xc2410c).into()),
+            QuotaHealthTier::Critical => (rgb(0xf43f5e).into(), rgb(0xbe123c).into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CountdownTone {
     Idle,             // 待调用（reset_at 为 None）
@@ -55,9 +79,24 @@ pub fn resolve_ring_color(window: &QuotaWindow, is_inner_ring: bool) -> Hsla {
     if is_inner_ring { secondary } else { primary }
 }
 
-pub fn resolve_bar_color(window: &QuotaWindow, is_long_window: bool) -> Hsla {
-    let (primary, secondary) = health_tier_colors(classify_health_tier(window.remaining_pct()));
-    if is_long_window { secondary } else { primary }
+/// 返回同心圆环弧线的双色渐变停点 `(bright_stop, core_stop)`
+pub fn resolve_ring_gradient_stops(window: &QuotaWindow, is_inner_ring: bool) -> (Hsla, Hsla) {
+    let tier = classify_health_tier(window.remaining_pct());
+    if is_inner_ring {
+        tier.inner_gradient_stops()
+    } else {
+        tier.gradient_stops()
+    }
+}
+
+/// 返回进度条填充层的双色渐变停点 `(bright_stop, core_stop)`
+pub fn resolve_bar_gradient_stops(window: &QuotaWindow, is_long_window: bool) -> (Hsla, Hsla) {
+    let tier = classify_health_tier(window.remaining_pct());
+    if is_long_window {
+        tier.inner_gradient_stops()
+    } else {
+        tier.gradient_stops()
+    }
 }
 
 /// 百分比数字字色：>=50% 保持纯净亮白，<50% 同步染对应档位高可读亮色
@@ -140,6 +179,26 @@ pub fn resolve_slot_ambient_strip_color(
     }
 }
 
+/// 计算周期剩余时间占比 `tau ∈ [0.0, 1.0]`（当 `reset_at` 与 `cycle_duration_secs()` 有效时返回 `Some(tau)`）
+#[cfg(test)]
+pub fn window_cycle_remaining_ratio(
+    window: &QuotaWindow,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<f32> {
+    window_cycle_remaining_ratio_at_secs(window, now.timestamp())
+}
+
+/// 以 Unix 秒级时间戳计算周期剩余时间占比 `tau ∈ [0.0, 1.0]`
+pub fn window_cycle_remaining_ratio_at_secs(window: &QuotaWindow, now_secs: i64) -> Option<f32> {
+    let reset_secs = window.reset_at?;
+    let cycle_secs = window.cycle_duration_secs()?;
+    if cycle_secs <= 0 {
+        return None;
+    }
+    let rem_secs = reset_secs - now_secs;
+    Some((rem_secs as f32 / cycle_secs as f32).clamp(0.0, 1.0))
+}
+
 /// 按周期剩余时间占比 tau 与剩余额度占比 q_rem 判定倒计时颜色阶梯
 pub fn resolve_countdown_tone(window: &QuotaWindow, now_secs: i64) -> CountdownTone {
     let Some(reset_secs) = window.reset_at else {
@@ -149,14 +208,9 @@ pub fn resolve_countdown_tone(window: &QuotaWindow, now_secs: i64) -> CountdownT
     if rem_secs <= 0 {
         return CountdownTone::ImminentReset;
     }
-    let Some(cycle_secs) = window.cycle_duration_secs() else {
+    let Some(tau) = window_cycle_remaining_ratio_at_secs(window, now_secs) else {
         return CountdownTone::Steady;
     };
-    if cycle_secs <= 0 {
-        return CountdownTone::Steady;
-    }
-
-    let tau = (rem_secs as f32 / cycle_secs as f32).clamp(0.0, 1.0);
     let q_rem = (window.remaining_pct() / 100.0).clamp(0.0, 1.0);
 
     if tau <= 0.05 {
@@ -297,5 +351,36 @@ mod tests {
         // 常规平稳期：剩余 60%，时间还剩 50%
         let steady = make_win("5h", 40.0, Some(now + 9_000));
         assert_eq!(resolve_countdown_tone(&steady, now), CountdownTone::Steady);
+    }
+
+    #[test]
+    fn gradient_stops_and_cycle_remaining_ratio_work_as_expected() {
+        for tier in [
+            QuotaHealthTier::Abundant,
+            QuotaHealthTier::Good,
+            QuotaHealthTier::Notice,
+            QuotaHealthTier::Warning,
+            QuotaHealthTier::Critical,
+        ] {
+            let (bright, core) = tier.gradient_stops();
+            assert_ne!(bright, core, "gradient stops must be distinct for {tier:?}");
+            let (inner_bright, inner_core) = tier.inner_gradient_stops();
+            assert_ne!(inner_bright, inner_core);
+        }
+
+        let now_secs = 1_766_000_000_i64;
+        let now_dt = chrono::DateTime::from_timestamp(now_secs, 0).expect("valid ts");
+        let half_5h = make_win("5h", 40.0, Some(now_secs + 9_000));
+        let tau = super::window_cycle_remaining_ratio(&half_5h, now_dt).expect("tau");
+        assert!((tau - 0.5).abs() < 0.01);
+
+        let expired = make_win("5h", 100.0, Some(now_secs - 60));
+        assert_eq!(
+            super::window_cycle_remaining_ratio(&expired, now_dt),
+            Some(0.0)
+        );
+
+        let no_reset = make_win("5h", 20.0, None);
+        assert_eq!(super::window_cycle_remaining_ratio(&no_reset, now_dt), None);
     }
 }

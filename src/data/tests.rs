@@ -1006,10 +1006,13 @@ fn single_account_refresh_merges_in_place_and_preserves_snapshot_on_error() {
         view_mode: ViewMode::Remaining,
         available_update_version: None,
         target_account: None,
+        target_provider: None,
+        notifications_enabled: true,
     };
     let edge_slot_snap = ContextMenuSnapshot {
         is_edge_dock_mode: true,
         target_account: Some(("acc-1".into(), "主力".into())),
+        target_provider: Some(ProviderKind::ClaudeCode),
         ..base_snap.clone()
     };
     assert!(

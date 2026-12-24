@@ -22,7 +22,7 @@ use super::render_option_chip as render_chip;
 use super::settings_panels::{
     card_box, section_label, setting_divider, setting_row, setting_row_desc,
 };
-use super::settings_view::SettingsView;
+use super::settings_view::{SettingsView, is_valid_proxy_url};
 
 fn platform_arch_label() -> &'static str {
     match std::env::consts::ARCH {
@@ -74,6 +74,7 @@ fn render_about_info_row(
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .font_family(theme::FONT_MONO)
+                        .font_features(theme::tabular_nums())
                         .text_size(px(10.5))
                         .text_color(theme::text_muted())
                         .child(subtitle),
@@ -171,6 +172,7 @@ pub(super) fn render_about_section(
                                     .border_1()
                                     .border_color(theme::accent_blue().opacity(0.38))
                                     .font_family(theme::FONT_MONO)
+                                    .font_features(theme::tabular_nums())
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::accent_blue_text())
@@ -301,6 +303,7 @@ pub(super) fn render_about_section(
                                 .child(
                                     div()
                                         .min_w_0()
+                                        .font_features(theme::tabular_nums())
                                         .text_size(px(10.8))
                                         .text_color(status_color)
                                         .child(status_desc),
@@ -326,18 +329,30 @@ pub(super) fn render_about_section(
                 .child(setting_row("更新代理策略", proxy_chips))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
-                            if resolved_proxy.is_some() {
-                                theme::status_healthy()
-                            } else {
-                                theme::text_muted()
-                            },
-                        ))
                         .child(
                             div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(if resolved_proxy.is_some() {
+                                    theme::status_healthy()
+                                } else {
+                                    theme::text_muted()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .font_family(theme::FONT_MONO)
                                 .text_size(px(10.5))
                                 .text_color(theme::text_muted())
@@ -345,23 +360,42 @@ pub(super) fn render_about_section(
                         ),
                 )
                 .when(proxy_mode == ProxyMode::Custom, |card| {
+                    let proxy_val = view.update_proxy_url_input.read(cx).value().to_string();
+                    let invalid = !is_valid_proxy_url(&proxy_val);
                     card.child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap(px(8.0))
+                            .flex_col()
+                            .gap(px(3.0))
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.5))
-                                    .text_color(theme::text_secondary())
-                                    .child("代理地址"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.5))
+                                            .text_color(theme::text_secondary())
+                                            .child("代理地址"),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&view.update_proxy_url_input).xsmall(),
+                                        ),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&view.update_proxy_url_input).xsmall()),
-                            ),
+                            .when(invalid, |col| {
+                                col.child(
+                                    div()
+                                        .pl(px(56.0))
+                                        .text_size(px(10.0))
+                                        .text_color(theme::status_warning())
+                                        .child(
+                                            "需以 http://、https://、socks5:// 或 socks5h:// 开头",
+                                        ),
+                                )
+                            }),
                     )
                 })
                 .child(setting_divider())
