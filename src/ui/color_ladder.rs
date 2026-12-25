@@ -201,6 +201,9 @@ pub fn window_cycle_remaining_ratio_at_secs(window: &QuotaWindow, now_secs: i64)
 
 /// 按周期剩余时间占比 tau 与剩余额度占比 q_rem 判定倒计时颜色阶梯
 pub fn resolve_countdown_tone(window: &QuotaWindow, now_secs: i64) -> CountdownTone {
+    if window.is_unused_idle() {
+        return CountdownTone::Idle;
+    }
     let Some(reset_secs) = window.reset_at else {
         return CountdownTone::Idle;
     };
@@ -241,6 +244,9 @@ pub fn resolve_countdown_color(window: &QuotaWindow, now_secs: i64) -> Hsla {
 
 /// 生成 Tooltip 消耗节奏对比行
 pub fn format_pace_comparison_line(window: &QuotaWindow, now_secs: i64) -> Option<String> {
+    if window.is_unused_idle() {
+        return None;
+    }
     let reset_secs = window.reset_at?;
     let rem_secs = reset_secs - now_secs;
     if rem_secs <= 0 {
@@ -317,11 +323,17 @@ mod tests {
     #[test]
     fn countdown_tone_handles_5h_7d_and_case_b_burn_alert() {
         let now = 1_766_000_000_i64;
-        // 待调用
+        // 待调用（无论是否带上游 reset_at，满血未使用态均保持 Idle 且无节奏对比）
         assert_eq!(
             resolve_countdown_tone(&make_win("5h", 0.0, None), now),
             CountdownTone::Idle
         );
+        let unused_with_reset = make_win("5h", 0.0, Some(now + 10 * 60));
+        assert_eq!(
+            resolve_countdown_tone(&unused_with_reset, now),
+            CountdownTone::Idle
+        );
+        assert_eq!(format_pace_comparison_line(&unused_with_reset, now), None);
         // 5h 窗口剩 12m (tau = 0.04 <= 0.05) -> 马上回血翠绿
         assert_eq!(
             resolve_countdown_tone(&make_win("5h", 88.0, Some(now + 12 * 60)), now),

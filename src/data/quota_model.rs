@@ -74,6 +74,12 @@ impl QuotaWindow {
         None
     }
 
+    /// 当前窗口是否处于「满血未使用」态（已用 <= 0% 且具备已知周期时长，如 5h / 7d）。
+    /// 该状态下周期计时器尚未启动，倒计时固定为最大满血周期时长，不随时间递减。
+    pub fn is_unused_idle(&self) -> bool {
+        self.used_pct <= 0.0 && self.cycle_duration_secs().is_some()
+    }
+
     /// 若缓存窗口的 reset_at 已经过去，自动纠偏为满血待调用态，消除旧占用与「即将重置」假死
     pub fn normalize_expired_reset(&mut self, now_secs: i64) {
         if let Some(reset_secs) = self.reset_at

@@ -80,6 +80,10 @@ fn format_window_countdown(
     fmt_idle: fn(&QuotaWindow) -> String,
     fmt_dur: fn(i64) -> String,
 ) -> String {
+    // 额度完全未使用（剩余 100%）时周期尚未启动，固定显示最大周期时长且不随时间递减
+    if quota_window.is_unused_idle() {
+        return fmt_idle(quota_window);
+    }
     match quota_window.reset_at {
         None if quota_window.used_pct <= 0.0 => fmt_idle(quota_window),
         None => no_reset.to_string(),
@@ -162,6 +166,8 @@ pub fn format_reset_exact_tooltip(
 
     let reset_line = if quota_window.reset_elapsed_in_cache {
         "上一周期已到点重置，待下次调用同步新周期".to_string()
+    } else if quota_window.is_unused_idle() {
+        "重置时间：首次调用后开始计时".to_string()
     } else {
         match quota_window
             .reset_at
@@ -579,6 +585,31 @@ mod tests {
             format_reset_countdown(&sample_window("7d", 0.0, None), base_secs),
             "7d 00h"
         );
+        // 额度未使用（used_pct == 0.0）时即使上游带了 reset_at，时间也锁定为满血最大周期且不随时间递减
+        let unused_5h = sample_window("5h", 0.0, Some(base_secs + 4 * 3_600 + 12 * 60));
+        assert_eq!(format_reset_countdown(&unused_5h, base_secs), "5h 00m");
+        assert_eq!(
+            format_reset_countdown(&unused_5h, base_secs + 3_600),
+            "5h 00m"
+        );
+        assert_eq!(
+            format_compact_dual_line(&unused_5h, base_secs + 3_600),
+            "5h 00m"
+        );
+        assert_eq!(format_ultra_short_unit(&unused_5h, base_secs + 3_600), "5h");
+        let unused_7d = sample_window("7d", 0.0, Some(base_secs + 5 * 86_400));
+        assert_eq!(
+            format_reset_countdown(&unused_7d, base_secs + 10_000),
+            "7d 00h"
+        );
+        let tip = format_reset_exact_tooltip(
+            &unused_5h,
+            ViewMode::Remaining,
+            Some("Claude"),
+            base_secs + 3_600,
+        );
+        assert!(tip.contains("首次调用后开始计时"));
+        assert!(!tip.contains("进度对比"));
     }
 
     #[test]

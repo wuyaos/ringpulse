@@ -45,6 +45,7 @@ fn earliest_reset_at(quota: &AccountQuota) -> i64 {
         .iter()
         .flat_map(|pool| [&pool.short_window, &pool.long_window])
         .flatten()
+        .filter(|win| !win.is_unused_idle())
         .filter_map(|win| win.reset_at)
         .min()
         .unwrap_or(i64::MAX)
