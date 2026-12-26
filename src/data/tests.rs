@@ -2071,3 +2071,47 @@ fn short_window_reset_toast_suppressed_when_same_pool_long_window_at_or_below_1p
     assert!(toasts_recovered[0].0.contains("额度已满血重置"));
     assert!(toasts_recovered[0].1.contains("Gemini 5h"));
 }
+
+#[test]
+fn quota_toast_clearly_identifies_default_and_tagged_accounts_with_email() {
+    use crate::platform::system_integration::collect_quota_toasts_at;
+
+    let now = 1_766_500_000_i64;
+    let mut default_prev = sample_quota(vec![QuotaPool {
+        pool_name: Some("Claude".into()),
+        short_window: Some(make_window("5h", 80.0, Some(now + 3_600))),
+        long_window: Some(make_window("7d", 40.0, Some(now + 86_400))),
+    }]);
+    default_prev.account_id = "agy-default".into();
+    default_prev.provider = ProviderKind::Antigravity;
+    default_prev.provider_title = "Antigravity".into();
+    default_prev.badge_tag = None;
+    default_prev.masked_email = Some("wff***@gmail.com".into());
+    default_prev.synced_at = now;
+
+    let mut default_next = default_prev.clone();
+    default_next.pools[0].short_window = Some(make_window("5h", 95.0, Some(now + 3_600)));
+    default_next.synced_at = now + 30;
+
+    let mut yin_prev = default_prev.clone();
+    yin_prev.account_id = "agy-yin".into();
+    yin_prev.badge_tag = Some("yin".into());
+    yin_prev.masked_email = Some("yin***la@gmail.com".into());
+
+    let mut yin_next = yin_prev.clone();
+    yin_next.pools[0].short_window = Some(make_window("5h", 100.0, Some(now + 3_600)));
+    yin_next.synced_at = now + 30;
+
+    let mut keys = HashSet::new();
+    let toasts = collect_quota_toasts_at(
+        &[default_prev, yin_prev],
+        &[default_next, yin_next],
+        &mut keys,
+        now + 30,
+    );
+    assert_eq!(toasts.len(), 2);
+    assert_eq!(toasts[0].0, "Antigravity [默认] 额度告急");
+    assert!(toasts[0].1.starts_with("wff***@gmail.com · Claude 5h"));
+    assert_eq!(toasts[1].0, "Antigravity [yin] 额度已耗尽");
+    assert!(toasts[1].1.starts_with("yin***la@gmail.com · Claude 5h"));
+}

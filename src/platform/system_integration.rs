@@ -606,6 +606,33 @@ const RESET_NEW_CYCLE_MIN_ADVANCE_SECS: i64 = 1_800;
 /// 同池长周期窗口（如 7d）剩余 <= 1% 时视为实际不可用，抑制短周期窗口（如 5h）的满血重置通知
 const LONG_WINDOW_EXHAUSTED_SUPPRESS_PCT: f32 = 1.0;
 
+/// 构造桌面通知标题中的账号标识：同供应商存在多账号时，默认实例显式标注 `[默认]`，避免分不清是哪个账号
+fn format_toast_account_heading(quota: &AccountQuota, same_provider_count: usize) -> String {
+    if quota.badge_tag.is_some() {
+        format_account_heading(quota)
+    } else if same_provider_count > 1 {
+        format!("{} [默认]", quota.provider_title)
+    } else {
+        quota.provider_title.clone()
+    }
+}
+
+/// 提取桌面通知正文中的账号识别信息（优先自定义副标题，其次脱敏邮箱）
+fn format_toast_account_identity(quota: &AccountQuota) -> Option<&str> {
+    quota
+        .subtitle_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            quota
+                .masked_email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
 /// 格式化通知文案中的剩余百分比，与界面 `format_compact_pct` 保持一致（`0 < rem < 1` 显示 `<1%`）
 fn format_toast_remaining_pct(rem: f32) -> String {
     if rem > 0.0 && rem < 1.0 {
@@ -676,7 +703,12 @@ pub(crate) fn collect_quota_toasts_at(
         {
             continue;
         }
-        let heading = format_account_heading(next_quota);
+        let same_provider_count = next_list
+            .iter()
+            .filter(|q| q.provider == next_quota.provider)
+            .count();
+        let heading = format_toast_account_heading(next_quota, same_provider_count);
+        let account_identity = format_toast_account_identity(next_quota);
         for next_pool in &next_quota.pools {
             let Some(prev_pool) = prev_quota
                 .pools
@@ -688,6 +720,7 @@ pub(crate) fn collect_quota_toasts_at(
             let ctx = WindowToastCtx {
                 account_id: &next_quota.account_id,
                 heading: &heading,
+                account_identity,
                 pool_name: next_pool.pool_name.as_deref(),
                 now_secs,
             };
@@ -722,6 +755,7 @@ pub(crate) fn collect_quota_toasts_at(
 struct WindowToastCtx<'a> {
     account_id: &'a str,
     heading: &'a str,
+    account_identity: Option<&'a str>,
     pool_name: Option<&'a str>,
     now_secs: i64,
 }
@@ -738,6 +772,10 @@ fn check_window_toast(
     let scope = match ctx.pool_name {
         Some(pool) => format!("{pool} {}", next_win.label),
         None => next_win.label.clone(),
+    };
+    let subject = match ctx.account_identity {
+        Some(ident) => format!("{ident} · {scope}"),
+        None => scope.clone(),
     };
     let account_id = ctx.account_id;
     let heading = ctx.heading;
@@ -756,7 +794,7 @@ fn check_window_toast(
         if notified_keys.insert(key) {
             toasts.push((
                 format!("{heading} 额度已耗尽"),
-                format!("{scope} 剩余 0%，请切换其他订阅继续使用"),
+                format!("{subject} 剩余 0%，请切换其他订阅继续使用"),
             ));
         }
     } else if prev_rem > 10.0 && next_rem <= 10.0 {
@@ -764,7 +802,7 @@ fn check_window_toast(
         if notified_keys.insert(key) {
             toasts.push((
                 format!("{heading} 额度告急"),
-                format!("{scope} 仅剩 {next_rem_label}，即将耗尽"),
+                format!("{subject} 仅剩 {next_rem_label}，即将耗尽"),
             ));
         }
     } else if prev_rem > 25.0 && next_rem <= 25.0 {
@@ -772,7 +810,7 @@ fn check_window_toast(
         if notified_keys.insert(key) {
             toasts.push((
                 format!("{heading} 额度注意"),
-                format!("{scope} 剩余 {next_rem_label}，请注意控制消耗节奏"),
+                format!("{subject} 剩余 {next_rem_label}，请注意控制消耗节奏"),
             ));
         }
     } else if !suppress_reset
@@ -785,7 +823,7 @@ fn check_window_toast(
         if notified_keys.insert(key) {
             toasts.push((
                 format!("{heading} 额度已满血重置"),
-                format!("{scope} 当前已恢复至 {next_rem_label}"),
+                format!("{subject} 当前已恢复至 {next_rem_label}"),
             ));
         }
     }
