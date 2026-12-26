@@ -187,7 +187,7 @@ impl EdgeTooltipPopup {
                     win32::set_popover_no_activate_style(tip_hwnd);
                     win32::set_always_on_top(tip_hwnd, true);
                     // 首次仅 8px 轻柔滑出保持最终材质，避免结束后切回 Acrylic 产生亮度跳变
-                    win32::apply_dwm_backdrop(tip_hwnd, material, opacity_pct, false, false);
+                    win32::apply_dwm_backdrop(tip_hwnd, material, opacity_pct, false);
                 }
                 if let Some(target) = win32::compute_edge_tooltip_rect(
                     edge_hwnd,
@@ -217,9 +217,8 @@ impl EdgeTooltipPopup {
                                 },
                             );
                         }
-                        win32::apply_dwm_backdrop(tip_hwnd, material, opacity_pct, false, true);
                         win32::show_window_no_activate(tip_hwnd);
-                        if glide_tooltip_window(
+                        let _ = glide_tooltip_window(
                             tip_hwnd,
                             cur,
                             target,
@@ -229,16 +228,7 @@ impl EdgeTooltipPopup {
                             seq,
                             &bg_exec,
                         )
-                        .await
-                        {
-                            win32::apply_dwm_backdrop(
-                                tip_hwnd,
-                                material,
-                                opacity_pct,
-                                false,
-                                false,
-                            );
-                        }
+                        .await;
                     } else if animate && !was_already_visible {
                         let start =
                             nudge_rect_towards_edge(target, side, win32::dpi_scale(edge_hwnd));
@@ -261,7 +251,7 @@ impl EdgeTooltipPopup {
                         )
                         .await;
                     } else {
-                        win32::apply_dwm_backdrop(tip_hwnd, material, opacity_pct, false, false);
+                        win32::apply_dwm_backdrop(tip_hwnd, material, opacity_pct, false);
                         win32::set_client_screen_rect(tip_hwnd, target);
                         win32::show_window_no_activate(tip_hwnd);
                     }
@@ -482,7 +472,7 @@ pub fn spawn_edge_tooltip_window(
                 .spawn(async move {
                     let scale = win32::dpi_scale(hwnd);
                     win32::set_popover_no_activate_style(hwnd);
-                    win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+                    win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false);
                     win32::set_client_screen_rect(
                         hwnd,
                         win32::PhysicalRect {

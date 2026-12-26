@@ -1,7 +1,7 @@
 //! Win32 双独立窗口（`EdgeDockWindow` + `PanelWindow`）与悬浮卡片窗子类化、独立异步几何队列及全局热键模块。
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::Instant;
 
 pub use super::edge_autohide::{
@@ -15,7 +15,7 @@ pub use super::{
     compute_edge_retracted_rect, compute_edge_tooltip_rect, compute_panel_beside_edge_rect,
     compute_settings_rect, compute_tray_flyout_rect, detect_dock_side_with_hysteresis,
 };
-use crate::data::model::{DEFAULT_BACKDROP_OPACITY_PCT, DockSide, PanelMaterial};
+use crate::data::model::{DockSide, PanelMaterial};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowShowAction {
@@ -99,8 +99,6 @@ static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 static TOOLTIP_HWND: AtomicIsize = AtomicIsize::new(0);
 static EDGE_GEOMETRY_SEQ: AtomicU64 = AtomicU64::new(0);
 static PANEL_GEOMETRY_SEQ: AtomicU64 = AtomicU64::new(0);
-static PANEL_MATERIAL_CODE: AtomicU8 = AtomicU8::new(encode_material(PanelMaterial::Acrylic));
-static PANEL_OPACITY_PCT: AtomicU8 = AtomicU8::new(DEFAULT_BACKDROP_OPACITY_PCT);
 
 static FLYOUT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FLYOUT_GUARD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
@@ -181,29 +179,6 @@ pub fn was_flyout_deactivated_recently(window_ms: u64) -> bool {
     deactivated_ms > 0 && now_epoch_ms().saturating_sub(deactivated_ms) <= window_ms
 }
 
-const fn encode_material(material: PanelMaterial) -> u8 {
-    match material {
-        PanelMaterial::Mica => 0,
-        PanelMaterial::MicaAlt => 1,
-        PanelMaterial::Acrylic => 2,
-        PanelMaterial::Solid => 3,
-    }
-}
-
-fn decode_material(code: u8) -> PanelMaterial {
-    match code {
-        1 => PanelMaterial::MicaAlt,
-        2 => PanelMaterial::Acrylic,
-        3 => PanelMaterial::Solid,
-        _ => PanelMaterial::Mica,
-    }
-}
-
-pub fn store_panel_backdrop_state(material: PanelMaterial, opacity_pct: u8) {
-    PANEL_MATERIAL_CODE.store(encode_material(material), Ordering::SeqCst);
-    PANEL_OPACITY_PCT.store(opacity_pct.min(100), Ordering::SeqCst);
-}
-
 /// 异步应用独立 `EdgeDockWindow` 的样式、高通透磨砂与几何，与 `PanelWindow` 彻底解耦互不干扰
 pub fn apply_edge_surface_transition(params: EdgeTransitionParams) {
     if EDGE_GEOMETRY_SEQ.load(Ordering::SeqCst) != params.seq {
@@ -222,7 +197,6 @@ pub fn apply_edge_surface_transition(params: EdgeTransitionParams) {
         backdrop_material,
         params.opacity_pct,
         params.is_retracted,
-        false,
     );
 
     let target_rect = match params.request {
@@ -266,16 +240,9 @@ pub fn apply_panel_surface_transition(params: PanelTransitionParams) {
     if !params.watch_main_blur {
         set_panel_blur_watch(false);
     }
-    store_panel_backdrop_state(params.material, params.opacity_pct);
     set_tool_window_style(params.hwnd, params.use_tool_window);
     set_always_on_top(params.hwnd, params.always_on_top);
-    apply_dwm_backdrop(
-        params.hwnd,
-        params.material,
-        params.opacity_pct,
-        false,
-        false,
-    );
+    apply_dwm_backdrop(params.hwnd, params.material, params.opacity_pct, false);
 
     let target_rect = match params.request {
         PanelSurfaceRequest::KeepRect => None,
@@ -326,9 +293,8 @@ mod subclass {
     use windows::Win32::UI::WindowsAndMessaging::{
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
         HTTOPRIGHT, IsWindowVisible, MINMAXINFO, SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_NOSIZE,
-        WA_INACTIVE, WINDOWPOS, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
-        WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_NCDESTROY, WM_NCHITTEST, WM_SETTINGCHANGE,
-        WM_WINDOWPOSCHANGING,
+        WA_INACTIVE, WINDOWPOS, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETMINMAXINFO,
+        WM_HOTKEY, WM_NCDESTROY, WM_NCHITTEST, WM_SETTINGCHANGE, WM_WINDOWPOSCHANGING,
     };
 
     fn notify_display_changed() {
@@ -463,20 +429,6 @@ mod subclass {
                     }
                 }
                 unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
-            }
-            WM_ENTERSIZEMOVE => {
-                // 拖拽期间临时切为 ACCENT_ENABLE_BLURBEHIND (3) 消除 Win11 Acrylic 拖拽掉帧
-                let mat = decode_material(PANEL_MATERIAL_CODE.load(Ordering::SeqCst));
-                let op = PANEL_OPACITY_PCT.load(Ordering::SeqCst);
-                apply_dwm_backdrop(raw_hwnd, mat, op, false, true);
-                unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
-            }
-            WM_EXITSIZEMOVE => {
-                let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
-                let mat = decode_material(PANEL_MATERIAL_CODE.load(Ordering::SeqCst));
-                let op = PANEL_OPACITY_PCT.load(Ordering::SeqCst);
-                apply_dwm_backdrop(raw_hwnd, mat, op, false, false);
-                result
             }
             WM_HOTKEY => {
                 if wparam.0 as i32 == GLOBAL_HOTKEY_ID

@@ -704,7 +704,7 @@ pub fn open_context_menu_window(
                     win32::strip_native_caption_buttons(hwnd);
                     win32::set_tool_window_style(hwnd, true);
                     win32::set_always_on_top(hwnd, true);
-                    win32::apply_dwm_backdrop(hwnd, material, effective_opacity_pct, false, false);
+                    win32::apply_dwm_backdrop(hwnd, material, effective_opacity_pct, false);
                     win32::set_client_screen_rect(hwnd, target_rect);
                     win32::show_and_focus_window(hwnd);
                 })

@@ -632,9 +632,7 @@ impl EdgeDockWindow {
                             y,
                             enter_drag_backdrop,
                         } => {
-                            if let Some((mat, op)) = enter_drag_backdrop {
-                                win32::apply_dwm_backdrop(hwnd, mat, op, false, true);
-                            }
+                            let _ = enter_drag_backdrop;
                             win32::move_client_screen_pos(hwnd, x, y);
                         }
                         DragWin32Op::ResizeRect {
@@ -642,9 +640,7 @@ impl EdgeDockWindow {
                             rect,
                             enter_drag_backdrop,
                         } => {
-                            if let Some((mat, op)) = enter_drag_backdrop {
-                                win32::apply_dwm_backdrop(hwnd, mat, op, false, true);
-                            }
+                            let _ = enter_drag_backdrop;
                             win32::set_client_screen_rect(hwnd, rect);
                             resized = true;
                         }
@@ -658,7 +654,7 @@ impl EdgeDockWindow {
                                 win32::set_client_screen_rect(hwnd, r);
                                 resized = true;
                             }
-                            win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+                            win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false);
                         }
                     }
                     if resized {
@@ -995,7 +991,7 @@ impl EdgeDockWindow {
                         win32::current_edge_geometry_seq() == seq
                     };
                     if completed && win32::current_edge_geometry_seq() == seq {
-                        win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+                        win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false);
                     }
                     let _ = weak_view.update(cx, |this, cx| {
                         if !this.finish_anim(seq) {
@@ -1010,7 +1006,7 @@ impl EdgeDockWindow {
                 })
                 .detach();
             } else {
-                win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+                win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false);
             }
         }
     }
@@ -1536,11 +1532,8 @@ impl EdgeDockWindow {
                 }
                 win32::set_retracted_strip_style(hwnd, false);
             }
-            if animate {
-                // 滑移期临时切 BlurBehind (3) 消除 Win11 Acrylic 移动 15fps 卡顿
-                win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, true);
-            } else if !to_retracted {
-                win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+            if !to_retracted {
+                win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false);
             }
             if !to_retracted {
                 win32::set_client_screen_rect(hwnd, if animate { slide_from } else { dock_rect });
@@ -1611,7 +1604,7 @@ impl EdgeDockWindow {
             if win32::current_edge_geometry_seq() == seq {
                 if commit_strip {
                     win32::set_retracted_strip_style(hwnd, true);
-                    win32::apply_dwm_backdrop(hwnd, PanelMaterial::Solid, 100, true, false);
+                    win32::apply_dwm_backdrop(hwnd, PanelMaterial::Solid, 100, true);
                     // 先在屏外切为 8px 胶囊尺寸并等 1 个 VSync 让 GPUI 绘完分段长条，再轻柔滑入屏幕边缘
                     win32::set_client_screen_rect(hwnd, offscreen_strip);
                     bg_exec.spawn(async { win32::wait_dwm_vsync() }).await;
@@ -1647,7 +1640,7 @@ impl EdgeDockWindow {
                     }
                 } else if commit_expanded {
                     win32::move_client_screen_pos(hwnd, dock_rect.x, dock_rect.y);
-                    win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+                    win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false);
                 }
             }
 
@@ -1740,7 +1733,7 @@ impl EdgeDockWindow {
             win32::set_tool_window_style(hwnd, true);
             win32::set_retracted_strip_style(hwnd, false);
             win32::set_always_on_top(hwnd, always_on_top);
-            win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, true);
+            win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false);
 
             // 阶段一：旧边丝滑收出
             if !run_vsync_slide(
@@ -1813,7 +1806,7 @@ impl EdgeDockWindow {
 
             if win32::current_edge_geometry_seq() == seq {
                 win32::move_client_screen_pos(hwnd, target_dock.x, target_dock.y);
-                win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+                win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false);
             }
 
             let _ = weak_view.update_in(cx, |this, window, cx| {

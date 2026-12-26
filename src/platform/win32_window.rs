@@ -64,7 +64,6 @@ mod native {
 
     const WCA_ACCENT_POLICY: u32 = 19;
     const ACCENT_DISABLED: i32 = 0;
-    const ACCENT_ENABLE_BLURBEHIND: i32 = 3;
     const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
 
     type SetWindowCompositionAttributeFn =
@@ -288,7 +287,6 @@ mod native {
         material: PanelMaterial,
         opacity_pct: u8,
         compact_corners: bool,
-        actively_dragging: bool,
     ) {
         let hwnd = to_hwnd(raw);
         let dark_mode: i32 = 1;
@@ -369,16 +367,11 @@ mod native {
                             }
                             PanelMaterial::Solid => unreachable!(),
                         };
-                        let (accent_state, accent_flags) = if actively_dragging {
-                            (ACCENT_ENABLE_BLURBEHIND, 2)
-                        } else {
-                            (ACCENT_ENABLE_ACRYLICBLURBEHIND, 0)
-                        };
                         apply_accent_policy(
                             hwnd,
                             AccentPolicy {
-                                accent_state,
-                                accent_flags,
+                                accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                                accent_flags: 0,
                                 gradient_color: (alpha_byte << 24) | bgr,
                                 animation_id: 0,
                             },
@@ -643,7 +636,7 @@ mod native {
     pub fn is_window_at_point_unobstructed(_: isize, _: i32, _: i32) -> bool {
         false
     }
-    pub fn apply_dwm_backdrop(_: isize, _: PanelMaterial, _: u8, _: bool, _: bool) {}
+    pub fn apply_dwm_backdrop(_: isize, _: PanelMaterial, _: u8, _: bool) {}
     pub fn wait_dwm_vsync() {
         std::thread::sleep(std::time::Duration::from_millis(8));
     }

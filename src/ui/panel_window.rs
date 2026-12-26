@@ -525,7 +525,6 @@ pub fn spawn_panel_window(
         {
             let hwnd = win32_handle.hwnd.get();
             win32::store_panel_hwnd(hwnd);
-            win32::store_panel_backdrop_state(material, opacity_pct);
             win32::strip_native_caption_buttons(hwnd);
             let (raw_tx, raw_rx) = async_channel::unbounded::<PlatformEvent>();
             let forward_tx = platform_sender.clone();
@@ -583,7 +582,7 @@ pub fn spawn_panel_window(
                 .detach();
             win32::install_panel_window_subclass(hwnd, raw_tx);
             win32::apply_window_icon(hwnd);
-            win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false, false);
+            win32::apply_dwm_backdrop(hwnd, material, opacity_pct, false);
             win32::set_always_on_top(hwnd, always_on_top);
             win32::set_global_hotkey(hwnd, global_hotkey);
         }
