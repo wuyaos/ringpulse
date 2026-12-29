@@ -13,7 +13,7 @@ pub use super::win32_window::*;
 pub use super::{
     PhysicalRect, PlatformEvent, compute_centered_panel_rect, compute_edge_dock_rect,
     compute_edge_retracted_rect, compute_edge_tooltip_rect, compute_panel_beside_edge_rect,
-    compute_settings_rect, compute_tray_flyout_rect, detect_dock_side_with_hysteresis,
+    compute_settings_rect, detect_dock_side_with_hysteresis,
 };
 use crate::data::model::{DockSide, PanelMaterial};
 
@@ -55,10 +55,6 @@ pub enum PanelSurfaceRequest {
         width_px: f32,
         height_px: f32,
     },
-    TrayFlyout {
-        width_px: f32,
-        height_px: f32,
-    },
     Settings,
 }
 
@@ -79,7 +75,6 @@ pub struct PanelTransitionParams {
     pub seq: u64,
     pub hwnd: isize,
     pub use_tool_window: bool,
-    pub is_flyout: bool,
     pub watch_main_blur: bool,
     pub always_on_top: bool,
     pub material: PanelMaterial,
@@ -100,11 +95,9 @@ static TOOLTIP_HWND: AtomicIsize = AtomicIsize::new(0);
 static EDGE_GEOMETRY_SEQ: AtomicU64 = AtomicU64::new(0);
 static PANEL_GEOMETRY_SEQ: AtomicU64 = AtomicU64::new(0);
 
-static FLYOUT_ACTIVE: AtomicBool = AtomicBool::new(false);
-static FLYOUT_GUARD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
-static FLYOUT_DEACTIVATED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static PANEL_BLUR_WATCH: AtomicBool = AtomicBool::new(false);
 static PANEL_GUARD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static PANEL_DEACTIVATED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static PLATFORM_SENDER: OnceLock<async_channel::Sender<PlatformEvent>> = OnceLock::new();
 
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -160,13 +153,6 @@ pub fn current_panel_geometry_seq() -> u64 {
     PANEL_GEOMETRY_SEQ.load(Ordering::SeqCst)
 }
 
-pub fn set_flyout_active(active: bool) {
-    FLYOUT_ACTIVE.store(active, Ordering::SeqCst);
-    if active {
-        FLYOUT_GUARD_UNTIL_MS.store(now_epoch_ms().saturating_add(260), Ordering::SeqCst);
-    }
-}
-
 pub fn set_panel_blur_watch(active: bool) {
     PANEL_BLUR_WATCH.store(active, Ordering::SeqCst);
     if active {
@@ -174,8 +160,8 @@ pub fn set_panel_blur_watch(active: bool) {
     }
 }
 
-pub fn was_flyout_deactivated_recently(window_ms: u64) -> bool {
-    let deactivated_ms = FLYOUT_DEACTIVATED_AT_MS.load(Ordering::SeqCst);
+pub fn was_panel_deactivated_recently(window_ms: u64) -> bool {
+    let deactivated_ms = PANEL_DEACTIVATED_AT_MS.load(Ordering::SeqCst);
     deactivated_ms > 0 && now_epoch_ms().saturating_sub(deactivated_ms) <= window_ms
 }
 
@@ -229,13 +215,10 @@ pub fn apply_edge_surface_transition(params: EdgeTransitionParams) {
     apply_show_action(params.hwnd, params.show_action);
 }
 
-/// 异步应用独立 `PanelWindow`（主面板 / 设置页 / 托盘浮层）的样式、高通透磨砂与几何
+/// 异步应用独立 `PanelWindow`（主面板 / 设置页）的样式、高通透磨砂与几何
 pub fn apply_panel_surface_transition(params: PanelTransitionParams) {
     if PANEL_GEOMETRY_SEQ.load(Ordering::SeqCst) != params.seq {
         return;
-    }
-    if !params.is_flyout {
-        set_flyout_active(false);
     }
     if !params.watch_main_blur {
         set_panel_blur_watch(false);
@@ -255,19 +238,12 @@ pub fn apply_panel_surface_transition(params: PanelTransitionParams) {
             width_px,
             height_px,
         } => compute_panel_beside_edge_rect(edge_hwnd(), params.hwnd, side, width_px, height_px),
-        PanelSurfaceRequest::TrayFlyout {
-            width_px,
-            height_px,
-        } => compute_tray_flyout_rect(params.hwnd, width_px, height_px),
         PanelSurfaceRequest::Settings => compute_settings_rect(params.hwnd),
     };
     if let Some(rect) = target_rect {
         set_client_screen_rect(params.hwnd, rect);
     }
     apply_show_action(params.hwnd, params.show_action);
-    if params.is_flyout {
-        set_flyout_active(true);
-    }
     if params.watch_main_blur {
         set_panel_blur_watch(true);
     }
@@ -412,19 +388,12 @@ mod subclass {
             WM_ACTIVATE => {
                 let active_state = (wparam.0 & 0xFFFF) as u32;
                 let now_ms = now_epoch_ms();
-                if active_state == WA_INACTIVE {
-                    if FLYOUT_ACTIVE.load(Ordering::SeqCst)
-                        && now_ms >= FLYOUT_GUARD_UNTIL_MS.load(Ordering::SeqCst)
-                    {
-                        FLYOUT_ACTIVE.store(false, Ordering::SeqCst);
-                        FLYOUT_DEACTIVATED_AT_MS.store(now_ms, Ordering::SeqCst);
-                        if let Some(sender) = PLATFORM_SENDER.get() {
-                            let _ = sender.try_send(PlatformEvent::FlyoutDeactivated);
-                        }
-                    } else if PANEL_BLUR_WATCH.load(Ordering::SeqCst)
-                        && now_ms >= PANEL_GUARD_UNTIL_MS.load(Ordering::SeqCst)
-                        && let Some(sender) = PLATFORM_SENDER.get()
-                    {
+                if active_state == WA_INACTIVE
+                    && PANEL_BLUR_WATCH.load(Ordering::SeqCst)
+                    && now_ms >= PANEL_GUARD_UNTIL_MS.load(Ordering::SeqCst)
+                {
+                    PANEL_DEACTIVATED_AT_MS.store(now_ms, Ordering::SeqCst);
+                    if let Some(sender) = PLATFORM_SENDER.get() {
                         let _ = sender.try_send(PlatformEvent::PanelMainDeactivated);
                     }
                 }

@@ -12,8 +12,8 @@ use crate::ui::color_ladder::{
     resolve_pct_text_color,
 };
 use crate::ui::format::{
-    format_pct_label, format_reset_countdown, format_reset_exact_tooltip, format_thousands,
-    resolve_display_pct,
+    format_pct_label, format_reset_compact_tooltip, format_reset_countdown,
+    format_reset_exact_tooltip, format_thousands, resolve_display_pct,
 };
 use crate::ui::theme;
 
@@ -88,9 +88,10 @@ pub fn render_quota_bar(
     let time_size_px = if compact { 9.5 } else { 10.0 };
     let bar_height_px = if compact { 4.5 } else { 5.5 };
 
-    let countdown_node = if is_urgent_countdown {
+    let countdown_min_w = if compact { 44.0 } else { 52.0 };
+    let countdown_inner = if is_urgent_countdown {
         div()
-            .px(px(4.5))
+            .px(px(5.0))
             .py(px(0.5))
             .rounded_full()
             .bg(countdown_color.opacity(0.16))
@@ -113,6 +114,12 @@ pub fn render_quota_bar(
             .child(countdown_text)
             .into_any_element()
     };
+    let countdown_node = div()
+        .min_w(px(countdown_min_w))
+        .flex()
+        .items_center()
+        .justify_end()
+        .child(countdown_inner);
 
     div()
         .id((id_prefix, element_idx))
@@ -121,16 +128,18 @@ pub fn render_quota_bar(
         .flex()
         .flex_col()
         .gap(px(if compact { 3.0 } else { 4.5 }))
-        .when(bar_style.enable_tooltips, |el| {
-            let exact_tooltip = format_reset_exact_tooltip(
-                &spec.window,
-                view_mode,
-                spec.pool_name.as_deref(),
-                now_secs,
-            );
-            el.tooltip(move |window, cx| {
-                theme::build_wrapped_tooltip(exact_tooltip.clone(), window, cx)
-            })
+        .tooltip({
+            let exact_tooltip = if bar_style.enable_tooltips {
+                format_reset_exact_tooltip(
+                    &spec.window,
+                    view_mode,
+                    spec.pool_name.as_deref(),
+                    now_secs,
+                )
+            } else {
+                format_reset_compact_tooltip(&spec.window, spec.pool_name.as_deref())
+            };
+            move |window, cx| theme::build_wrapped_tooltip(exact_tooltip.clone(), window, cx)
         })
         .child(
             div()
@@ -164,7 +173,7 @@ pub fn render_quota_bar(
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(5.))
+                        .gap(px(if compact { 5.0 } else { 7.0 }))
                         .child(
                             div()
                                 .min_w(px(36.0))

@@ -52,24 +52,20 @@ impl QuotaWindow {
     /// 解析窗口总周期时长（秒），用于按剩余时间占比 tau 计算倒计时颜色阶梯与消耗节奏对比
     pub fn cycle_duration_secs(&self) -> Option<i64> {
         let lower = self.label.trim().to_ascii_lowercase();
-        if lower.contains("5h") {
-            return Some(5 * 3_600);
-        }
-        if lower.contains("7d") {
-            return Some(7 * 86_400);
-        }
-        if lower.contains('月') {
-            return Some(30 * 86_400);
-        }
-        if lower.contains('周') {
-            let weeks = extract_leading_u64(&lower).unwrap_or(1).max(1) as i64;
-            return Some(weeks * 7 * 86_400);
-        }
+        // 优先匹配完整数字单位 token（避免 15h 误命中 5h、17d 误命中 7d）
         if let Some(hours) = parse_unit_suffix(&lower, 'h') {
             return Some(hours * 3_600);
         }
         if let Some(days) = parse_unit_suffix(&lower, 'd') {
             return Some(days * 86_400);
+        }
+        if lower.contains('月') {
+            return Some(30 * 86_400);
+        }
+        // 排除泛称「周期」（如「周期配额」），仅识别明确周周期
+        if lower.contains('周') && !lower.contains("周期") {
+            let weeks = extract_leading_u64(&lower).unwrap_or(1).max(1) as i64;
+            return Some(weeks * 7 * 86_400);
         }
         None
     }
@@ -205,6 +201,51 @@ impl AccountQuota {
                 .flatten()
                 .any(|win| win.used_pct > 0.5)
         })
+    }
+
+    /// 是否属于「健康满额未消耗」态（可安全在微签栏折叠；异常或无池数据账号绝不隐藏进满额胶囊）
+    pub fn is_collapsible_idle(&self) -> bool {
+        if self.error.is_some() || self.pools.is_empty() {
+            return false;
+        }
+        let mut has_window = false;
+        for pool in &self.pools {
+            for win in [&pool.short_window, &pool.long_window]
+                .into_iter()
+                .flatten()
+            {
+                has_window = true;
+                if win.used_pct > 0.0 {
+                    return false;
+                }
+            }
+        }
+        has_window
+    }
+
+    /// 是否包含在本地缓存中已跨过重置点的窗口（说明缓存尚未反映新周期真实用量）
+    pub fn has_reset_elapsed_window(&self) -> bool {
+        self.pools.iter().any(|pool| {
+            [&pool.short_window, &pool.long_window]
+                .into_iter()
+                .flatten()
+                .any(|win| win.reset_elapsed_in_cache)
+        })
+    }
+
+    /// 按微签栏实际命中的 Antigravity 模型池返回别名后缀（避免单池回退时错标为另一池）
+    pub fn resolved_edge_pool_suffix(&self, agy_pool: AgyPoolView) -> &'static str {
+        let Some(pool) = self.resolve_pool_for_edge(agy_pool) else {
+            return "";
+        };
+        let name = pool.pool_name.as_deref();
+        if AgyPoolView::Claude.matches_pool_name(name) {
+            AgyPoolView::Claude.short_suffix()
+        } else if AgyPoolView::Gemini.matches_pool_name(name) {
+            AgyPoolView::Gemini.short_suffix()
+        } else {
+            ""
+        }
     }
 
     pub fn bottleneck(&self) -> Option<(Option<&str>, &QuotaWindow)> {
@@ -428,7 +469,7 @@ fn extract_leading_u64(text: &str) -> Option<u64> {
     (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
 }
 
-fn parse_unit_suffix(lower: &str, suffix: char) -> Option<i64> {
+pub(crate) fn parse_unit_suffix(lower: &str, suffix: char) -> Option<i64> {
     for token in lower.split(|ch: char| ch.is_whitespace() || ch == '·' || ch == '-') {
         if let Some(num_str) = token.strip_suffix(suffix)
             && !num_str.is_empty()

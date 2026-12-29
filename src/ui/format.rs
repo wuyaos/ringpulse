@@ -138,6 +138,39 @@ pub fn format_ultra_short_unit(quota_window: &QuotaWindow, now_secs: i64) -> Str
     )
 }
 
+/// 微签栏周期对应微标签（如 `5h` / `7d` / `月` / `2w`），让倒计时一眼对应同心圆环内外环
+pub fn format_window_cycle_tag(quota_window: &QuotaWindow) -> String {
+    let raw = quota_window.label.trim();
+    let lower = raw.to_ascii_lowercase();
+    if let Some(hours) = crate::data::quota_model::parse_unit_suffix(&lower, 'h') {
+        return format!("{hours}h");
+    }
+    if let Some(days) = crate::data::quota_model::parse_unit_suffix(&lower, 'd') {
+        return format!("{days}d");
+    }
+    if lower.contains('月') {
+        return "月".to_string();
+    }
+    if lower.contains('周') && !lower.contains("周期") {
+        let digits: String = lower.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(weeks) = digits.parse::<u64>()
+            && weeks > 1
+        {
+            return format!("{weeks}w");
+        }
+        return "7d".to_string();
+    }
+    if raw.is_ascii() && !raw.is_empty() && raw.len() <= 3 {
+        return lower;
+    }
+    let short: String = raw.chars().take(2).collect();
+    if short.is_empty() {
+        "额".to_string()
+    } else {
+        short
+    }
+}
+
 fn format_weekday_cn(weekday: Weekday) -> &'static str {
     match weekday {
         Weekday::Mon => "周一",
@@ -148,6 +181,44 @@ fn format_weekday_cn(weekday: Weekday) -> &'static str {
         Weekday::Sat => "周六",
         Weekday::Sun => "周日",
     }
+}
+
+/// 格式化窗口精确本地重置日期与时间（如 `重置时间：2026-12-30 06:42:00（周三）`）
+pub fn format_reset_exact_line(quota_window: &QuotaWindow) -> String {
+    if quota_window.reset_elapsed_in_cache {
+        "上一周期已到点重置，待下次调用同步新周期".to_string()
+    } else if quota_window.is_unused_idle() {
+        "重置时间：首次调用后开始计时".to_string()
+    } else {
+        match quota_window
+            .reset_at
+            .and_then(|secs| DateTime::from_timestamp(secs, 0))
+        {
+            Some(utc_time) => {
+                let local_time = utc_time.with_timezone(&Local);
+                let weekday = format_weekday_cn(local_time.weekday());
+                format!(
+                    "重置时间：{}（{weekday}）",
+                    local_time.format("%Y-%m-%d %H:%M:%S")
+                )
+            }
+            None if quota_window.used_pct <= 0.0 => "重置时间：首次调用后开始计时".to_string(),
+            None => "重置时间：按上游周期自动重置".to_string(),
+        }
+    }
+}
+
+/// 微签紧凑单卡专用的两行精确重置时刻 Tooltip（适配小窗宽度，不裁切）
+pub fn format_reset_compact_tooltip(quota_window: &QuotaWindow, pool_name: Option<&str>) -> String {
+    let title = match pool_name {
+        Some(pool) => format!("{pool} · {} 窗口", quota_window.label),
+        None => format!("{} 窗口", quota_window.label),
+    };
+    format!(
+        "{title}
+{}",
+        format_reset_exact_line(quota_window)
+    )
 }
 
 /// 悬浮 Tooltip 精确本地重置时刻、完整用量明细与消耗节奏对比
@@ -163,30 +234,7 @@ pub fn format_reset_exact_tooltip(
         None => format!("{} 窗口", quota_window.label),
     };
     lines.push(title);
-
-    let reset_line = if quota_window.reset_elapsed_in_cache {
-        "上一周期已到点重置，待下次调用同步新周期".to_string()
-    } else if quota_window.is_unused_idle() {
-        "重置时间：首次调用后开始计时".to_string()
-    } else {
-        match quota_window
-            .reset_at
-            .and_then(|secs| DateTime::from_timestamp(secs, 0))
-        {
-            Some(utc_time) => {
-                let local_time = utc_time.with_timezone(&Local);
-                let weekday = format_weekday_cn(local_time.weekday());
-                format!(
-                    "重置时间：{weekday} ({}) {}",
-                    local_time.format("%m-%d"),
-                    local_time.format("%H:%M:%S")
-                )
-            }
-            None if quota_window.used_pct <= 0.0 => "重置时间：首次调用后开始计时".to_string(),
-            None => "重置时间：按上游周期自动重置".to_string(),
-        }
-    };
-    lines.push(reset_line);
+    lines.push(format_reset_exact_line(quota_window));
 
     if let Some(detail) = format_count_detail(quota_window, view_mode) {
         lines.push(detail);
@@ -393,9 +441,9 @@ pub fn format_account_tooltip(
                     .map(|utc_time| {
                         let local_time = utc_time.with_timezone(&Local);
                         format!(
-                            "{} {}",
+                            "{}（{}）",
+                            local_time.format("%Y-%m-%d %H:%M"),
                             format_weekday_cn(local_time.weekday()),
-                            local_time.format("%m-%d %H:%M")
                         )
                     })
                     .unwrap_or_else(|| format_idle_cycle_duration(quota_window))
@@ -675,8 +723,12 @@ mod tests {
         let win = sample_window("5h", 9.0, Some(now + 9_000));
         let tip = format_reset_exact_tooltip(&win, ViewMode::Remaining, Some("Gemini"), now);
         assert!(tip.contains("Gemini · 5h 窗口"));
-        assert!(tip.contains("重置时间：周"));
+        assert!(tip.contains("重置时间：202"));
+        assert!(tip.contains("（周"));
         assert!(tip.contains("剩余 455 / 500 次"));
+        let compact_tip = format_reset_compact_tooltip(&win, Some("Gemini"));
+        assert!(compact_tip.contains("Gemini · 5h 窗口"));
+        assert!(compact_tip.contains("重置时间：202"));
         assert!(tip.contains("进度对比：额度剩余 91% · 周期时间还剩 50%（余量宽裕）"));
 
         let mut elapsed = sample_window("5h", 0.0, None);
@@ -723,5 +775,52 @@ mod tests {
         let used_summary = format_account_clipboard_summary_at(&quota, ViewMode::Used, now);
         assert!(used_summary.contains("Claude 5h 已用 100%"));
         assert!(used_summary.contains("Gemini 5h 已用 18%"));
+    }
+
+    #[test]
+    fn window_cycle_tag_maps_short_and_long_labels() {
+        assert_eq!(
+            format_window_cycle_tag(&sample_window("5h", 10.0, None)),
+            "5h"
+        );
+        assert_eq!(
+            format_window_cycle_tag(&sample_window("15h", 10.0, None)),
+            "15h"
+        );
+        assert_eq!(
+            format_window_cycle_tag(&sample_window("7d", 10.0, None)),
+            "7d"
+        );
+        assert_eq!(
+            format_window_cycle_tag(&sample_window("17d", 10.0, None)),
+            "17d"
+        );
+        assert_eq!(
+            format_window_cycle_tag(&sample_window("7d 周", 10.0, None)),
+            "7d"
+        );
+        assert_eq!(
+            format_window_cycle_tag(&sample_window("2 周", 10.0, None)),
+            "2w"
+        );
+        assert_eq!(
+            format_window_cycle_tag(&sample_window("月度", 10.0, None)),
+            "月"
+        );
+        assert_eq!(
+            format_window_cycle_tag(&sample_window("3h", 10.0, None)),
+            "3h"
+        );
+        let generic = sample_window("周期配额", 10.0, None);
+        assert_eq!(format_window_cycle_tag(&generic), "周期");
+        assert_eq!(generic.cycle_duration_secs(), None);
+        assert_eq!(
+            sample_window("15h", 10.0, None).cycle_duration_secs(),
+            Some(15 * 3_600)
+        );
+        assert_eq!(
+            sample_window("17d", 10.0, None).cycle_duration_secs(),
+            Some(17 * 86_400)
+        );
     }
 }

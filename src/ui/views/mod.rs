@@ -8,7 +8,6 @@ pub(crate) mod settings_accounts;
 mod settings_appearance;
 mod settings_panels;
 pub mod settings_view;
-pub mod tray_flyout;
 
 use std::f32::consts::TAU;
 use std::time::Duration;

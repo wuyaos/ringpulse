@@ -150,6 +150,7 @@ impl EdgeDockWindow {
                 s.edge_user_hidden = true;
                 s.edge_sync_gen = s.edge_sync_gen.wrapping_add(1);
                 s.hide_edge_tooltip(cx);
+                s.sync_clock_ticker(cx);
                 cx.notify();
             });
             false
@@ -205,6 +206,26 @@ impl EdgeDockWindow {
 
     pub fn items_scroll(&self) -> &ScrollHandle {
         &self.items_scroll
+    }
+
+    /// 结合槽位上限与实际物理视口压缩情况判断是否应启用滚动（避免小屏/高 DPI 压窄微签栏后右侧/底部账号被裁掉）
+    pub fn is_items_scrollable(&self, visible_count: usize, side: DockSide, cx: &App) -> bool {
+        if crate::ui::views::edge_dock::is_edge_dock_scrollable(visible_count, side) {
+            return true;
+        }
+        let (desired_w, desired_h) = self.compute_current_geometry(cx);
+        if let Some(hwnd) = win32::edge_hwnd()
+            && let Some(rect) = win32::get_client_screen_rect(hwnd)
+        {
+            let scale = win32::dpi_scale(hwnd).max(0.5);
+            let actual_w = rect.width as f32 / scale;
+            let actual_h = rect.height as f32 / scale;
+            if side.is_horizontal() {
+                return actual_w > 1.0 && desired_w > actual_w + 2.0;
+            }
+            return actual_h > 1.0 && desired_h > actual_h + 2.0;
+        }
+        false
     }
 
     pub fn effective_dock_side(&self, configured_side: DockSide) -> DockSide {
@@ -1052,10 +1073,7 @@ impl EdgeDockWindow {
             let (visible, _) =
                 filter_edge_dock_accounts(&s.quotas, s.config.appearance.collapse_idle_in_dock);
             let ids: Vec<String> = visible.iter().map(|q| q.account_id.clone()).collect();
-            let scrollable = crate::ui::views::edge_dock::is_edge_dock_scrollable(
-                ids.len(),
-                s.config.appearance.dock_side,
-            );
+            let scrollable = self.is_items_scrollable(ids.len(), s.config.appearance.dock_side, cx);
             let agy = s
                 .quotas
                 .iter()
@@ -1338,8 +1356,7 @@ impl EdgeDockWindow {
         let (needs_scroll, hit) = {
             let s = self.store.read(cx);
             let (visible, _) = filter_edge_dock_accounts(&s.quotas, collapse_idle);
-            let scrollable =
-                crate::ui::views::edge_dock::is_edge_dock_scrollable(visible.len(), side);
+            let scrollable = self.is_items_scrollable(visible.len(), side, cx);
             let found = if scrollable {
                 None
             } else {

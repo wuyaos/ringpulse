@@ -253,11 +253,7 @@ pub fn read_l1_kettu_cache_from_snapshot(
     cache_ttl_secs: u64,
 ) -> Option<AccountQuota> {
     let parsed = &snapshot.file;
-    let key = account
-        .instance_key
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| account.provider.default_kettu_key())?;
+    let key = account.effective_kettu_key()?;
 
     let entry = parsed.agents.get(key)?;
     if entry.limits.is_empty() {

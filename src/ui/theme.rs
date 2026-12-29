@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use gpui_kit::base::motion::{Spring, Transition};
+use gpui_kit::base::motion::Spring;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 
@@ -11,7 +11,6 @@ use crate::data::model::{MotionMode, PanelMaterial};
 // 逻辑像素尺寸常量（显式 _PX 后缀）
 pub const FLOATING_PANEL_WIDTH_PX: f32 = 440.0;
 pub const FLOATING_PANEL_HEIGHT_PX: f32 = 620.0;
-pub const TRAY_FLYOUT_WIDTH_PX: f32 = 410.0;
 pub const SETTINGS_NAV_WIDTH_PX: f32 = 148.0;
 pub const CONTEXT_MENU_WIDTH_PX: f32 = 216.0;
 pub const EDGE_TOOLTIP_WIDTH_PX: f32 = 296.0;
@@ -26,7 +25,6 @@ pub const POPOVER_RING_SIZE_PX: f32 = 44.0;
 // 动效时长常量（显式 _MS 后缀）
 pub const ENTRANCE_DURATION_MS: u64 = 180;
 pub const STAGGER_INTERVAL_MS: u64 = 22;
-pub const REVEAL_DURATION_MS: u64 = 200;
 pub const SPINNER_CYCLE_MS: u64 = 850;
 
 pub const FONT_SANS: &str = "Segoe UI Variable Text";
@@ -47,15 +45,6 @@ pub fn stable_id_hash(key: &str) -> usize {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash as usize
-}
-
-pub fn reveal_transition(motion_mode: MotionMode) -> Transition {
-    let ms = match motion_mode {
-        MotionMode::Off => 0,
-        MotionMode::Crisp => 110,
-        MotionMode::Fluent | MotionMode::Spring => REVEAL_DURATION_MS,
-    };
-    Transition::new(Duration::from_millis(ms))
 }
 
 /// 分段胶囊滑块、导航条与筛选胶囊弹簧（按四档 MotionMode 动态匹配阻尼与时长）
@@ -291,9 +280,9 @@ pub fn card_surface_hover(material: PanelMaterial, opacity_pct: u8) -> Hsla {
 
 pub fn card_surface_exhausted(material: PanelMaterial) -> Hsla {
     match material {
-        PanelMaterial::Solid => rgb(0x322027).into(),
+        PanelMaterial::Solid => rgb(0x2a1d23).into(),
         PanelMaterial::MicaAlt | PanelMaterial::Mica | PanelMaterial::Acrylic => {
-            rgba(0xf43f5e24).into()
+            rgba(0xf43f5e14).into()
         }
     }
 }

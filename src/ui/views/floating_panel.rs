@@ -259,14 +259,13 @@ pub fn render_floating_panel(
         window,
         cx,
     );
-    let health_summary =
-        (!quotas.is_empty()).then(|| render_health_summary_bar(store_entity, &quotas, cx));
+    let health_summary = (!quotas.is_empty())
+        .then(|| render_health_summary_bar(store_entity, &quotas, sort_mode, cx));
     let filter_bar = render_filter_bar(
         store_entity,
         quotas.len(),
         &provider_counts,
         active_filter,
-        sort_mode,
         motion_mode,
         window,
         cx,
@@ -422,8 +421,14 @@ fn render_header(
                 )
                 .child(
                     div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(theme::subtle_control_bg())
+                        .border_1()
+                        .border_color(theme::border_stroke())
                         .font_family(theme::FONT_MONO)
-                        .text_size(px(10.0))
+                        .text_size(px(9.5))
                         .text_color(theme::text_muted())
                         .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                 ),
@@ -497,6 +502,13 @@ fn render_header(
                         })),
                 )
                 .child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(14.0))
+                        .mx(px(1.0))
+                        .bg(theme::border_stroke()),
+                )
+                .child(
                     Button::new("floating-hide")
                         .ghost()
                         .xsmall()
@@ -523,10 +535,11 @@ fn bottleneck_health_color(rem_pct: f32) -> Hsla {
     }
 }
 
-/// 顶部紧凑全局健康摘要条（约 26px）：在线数/总数 · 可点击全局瓶颈摘要 · 异常数
+/// 顶部紧凑全局健康摘要条（28px）：左侧「在线数 + 自适应最低余量定位胶囊」，右侧「异常徽章 + 排序切换」
 fn render_health_summary_bar(
     store_entity: &Entity<AppStore>,
     quotas: &[AccountQuota],
+    sort_mode: PanelSortMode,
     _cx: &mut Context<PanelWindow>,
 ) -> impl IntoElement + use<> {
     let total_count = quotas.len();
@@ -536,25 +549,89 @@ fn render_health_summary_bar(
         .filter(|q| q.error.is_some() || q.pools.is_empty())
         .count();
 
-    let global_bottleneck = quotas
+    let global_lowest = quotas
         .iter()
         .filter(|q| !q.pools.is_empty())
         .filter_map(|q| {
-            let (_, win) = q.bottleneck()?;
+            let (pool_name, win) = q.bottleneck()?;
+            let pool_short = pool_name
+                .and_then(|name| name.split_whitespace().next())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             Some((
                 q.account_id.clone(),
                 account_context_alias(q),
+                pool_short,
                 win.label.clone(),
                 win.remaining_pct(),
             ))
         })
-        .min_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(Ordering::Equal));
+        .min_by(|a, b| a.4.partial_cmp(&b.4).unwrap_or(Ordering::Equal));
 
     let weak_focus = store_entity.downgrade();
+    let is_custom_sort = sort_mode == PanelSortMode::Custom;
+    let weak_sort = store_entity.downgrade();
+    let sort_pill = div()
+        .id("floating-sort-pill")
+        .flex_shrink_0()
+        .px(px(6.5))
+        .py(px(1.5))
+        .rounded_full()
+        .cursor_pointer()
+        .border_1()
+        .bg(if is_custom_sort {
+            theme::transparent_surface()
+        } else {
+            theme::accent_blue_soft()
+        })
+        .border_color(if is_custom_sort {
+            theme::border_stroke()
+        } else {
+            theme::accent_blue_border()
+        })
+        .hover(|style| {
+            style
+                .bg(theme::subtle_control_hover())
+                .border_color(theme::border_stroke_hover())
+        })
+        .tooltip(|window, cx| {
+            theme::build_wrapped_tooltip("点击切换排序：默认顺序 / 剩余最低 / 最快重置", window, cx)
+        })
+        .on_click(move |_, _, cx| {
+            let _ = weak_sort.update(cx, |s, cx| s.cycle_panel_sort_mode(cx));
+        })
+        .flex()
+        .items_center()
+        .gap(px(3.5))
+        .child(
+            Icon::default()
+                .data(SORT_SVG)
+                .size(px(10.0))
+                .text_color(if is_custom_sort {
+                    theme::text_muted()
+                } else {
+                    theme::accent_blue()
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(10.0))
+                .font_weight(if is_custom_sort {
+                    FontWeight::NORMAL
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if is_custom_sort {
+                    theme::text_secondary()
+                } else {
+                    theme::accent_blue_text()
+                })
+                .child(sort_mode.label()),
+        );
 
     div()
         .w_full()
-        .h(px(26.0))
+        .h(px(28.0))
         .px(px(12.0))
         .border_b_1()
         .border_color(theme::border_stroke())
@@ -588,83 +665,119 @@ fn render_health_summary_bar(
                 ),
         )
         .when_some(
-            global_bottleneck,
-            |row, (acc_id, alias, win_label, rem_pct)| {
+            global_lowest,
+            |row, (acc_id, alias, pool_short, win_label, rem_pct)| {
                 let dot_color = bottleneck_health_color(rem_pct);
-                let pct_text = format!("{}%", rem_pct.round() as i32);
-                let label_text = format!("瓶颈 {alias} {win_label} · {pct_text}");
-                row.child(div().text_color(theme::text_disabled()).child("·"))
-                    .child(
-                        div()
-                            .id("floating-global-bottleneck")
-                            .min_w_0()
-                            .flex_1()
-                            .px(px(5.0))
-                            .py(px(1.5))
-                            .rounded(px(theme::CONTROL_RADIUS_PX))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(theme::subtle_control_hover()))
-                            .tooltip(|window, cx| {
-                                theme::build_wrapped_tooltip(
-                                    "点击高亮并滚动到全局瓶颈账号",
-                                    window,
-                                    cx,
-                                )
-                            })
-                            .on_click(move |_, _, cx| {
-                                let _ = weak_focus.update(cx, |s, cx| {
-                                    let from_edge = s.panel_opened_from_edge;
-                                    s.open_main_panel_focused(acc_id.clone(), from_edge, cx);
-                                });
-                            })
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .w(px(5.5))
-                                    .h(px(5.5))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(dot_color),
+                let pct_text = if rem_pct <= 0.1 {
+                    "已耗尽".to_string()
+                } else {
+                    format!("{}%", rem_pct.round() as i32)
+                };
+                let target_scope = match pool_short {
+                    Some(pool) => format!("{alias} {pool} {win_label}"),
+                    None => format!("{alias} {win_label}"),
+                };
+                let label_text = format!("最低 · {target_scope} {pct_text}");
+                let pill_bg = if rem_pct < 10.0 {
+                    theme::status_exhausted_dot().opacity(0.12)
+                } else if rem_pct < 25.0 {
+                    theme::status_warning().opacity(0.12)
+                } else {
+                    theme::transparent_surface()
+                };
+                let pill_border = if rem_pct < 10.0 {
+                    theme::status_exhausted_dot().opacity(0.32)
+                } else if rem_pct < 25.0 {
+                    theme::status_warning().opacity(0.30)
+                } else {
+                    theme::border_stroke()
+                };
+                row.child(
+                    div()
+                        .id("floating-global-bottleneck")
+                        .min_w_0()
+                        .px(px(6.5))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(pill_bg)
+                        .border_1()
+                        .border_color(pill_border)
+                        .cursor_pointer()
+                        .hover(|style| {
+                            style
+                                .bg(theme::subtle_control_hover())
+                                .border_color(theme::border_stroke_hover())
+                        })
+                        .tooltip(|window, cx| {
+                            theme::build_wrapped_tooltip(
+                                "全局剩余额度最低窗口 · 点击滚动并高亮该账号卡片",
+                                window,
+                                cx,
                             )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .font_features(theme::tabular_nums())
-                                    .text_color(if rem_pct < 10.0 {
-                                        theme::status_exhausted_text()
-                                    } else if rem_pct < 25.0 {
-                                        theme::status_warning()
-                                    } else {
-                                        theme::text_secondary()
-                                    })
-                                    .child(label_text),
-                            ),
-                    )
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_focus.update(cx, |s, cx| {
+                                let from_edge = s.panel_opened_from_edge;
+                                s.open_main_panel_focused(acc_id.clone(), from_edge, cx);
+                            });
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(4.5))
+                        .child(
+                            div()
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(dot_color),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font_features(theme::tabular_nums())
+                                .text_size(px(10.0))
+                                .text_color(if rem_pct < 10.0 {
+                                    theme::status_exhausted_text()
+                                } else if rem_pct < 25.0 {
+                                    theme::status_warning()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .child(label_text),
+                        ),
+                )
             },
         )
-        .when(error_count > 0, |row| {
-            row.child(
-                div()
-                    .ml_auto()
-                    .flex_shrink_0()
-                    .px(px(5.5))
-                    .py(px(1.0))
-                    .rounded_full()
-                    .bg(theme::status_warning().opacity(0.14))
-                    .border_1()
-                    .border_color(theme::status_warning().opacity(0.36))
-                    .font_features(theme::tabular_nums())
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::status_warning())
-                    .child(format!("异常 {error_count}")),
-            )
-        })
+        .child(
+            div()
+                .ml_auto()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .when(error_count > 0, |right| {
+                    right.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.5))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(theme::status_warning().opacity(0.14))
+                            .border_1()
+                            .border_color(theme::status_warning().opacity(0.36))
+                            .font_features(theme::tabular_nums())
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::status_warning())
+                            .child(format!("异常 {error_count}")),
+                    )
+                })
+                .child(sort_pill),
+        )
 }
 
 fn render_empty_state(
@@ -865,7 +978,6 @@ fn render_filter_bar(
     total_count: usize,
     provider_counts: &[(ProviderKind, usize)],
     active_filter: Option<ProviderKind>,
-    sort_mode: PanelSortMode,
     motion_mode: MotionMode,
     window: &mut Window,
     cx: &mut Context<PanelWindow>,
@@ -908,73 +1020,15 @@ fn render_filter_bar(
         })
         .collect();
 
-    let is_custom_sort = sort_mode == PanelSortMode::Custom;
-    let weak_sort = store_entity.downgrade();
-    let sort_pill = div()
-        .id("floating-sort-pill")
-        .ml_auto()
-        .flex_shrink_0()
-        .px(px(7.5))
-        .py(px(3.0))
-        .rounded_full()
-        .cursor_pointer()
-        .border_1()
-        .bg(if is_custom_sort {
-            theme::subtle_control_bg()
-        } else {
-            theme::accent_blue_soft()
-        })
-        .border_color(if is_custom_sort {
-            theme::border_stroke()
-        } else {
-            theme::accent_blue_border()
-        })
-        .hover(|style| style.border_color(theme::border_stroke_hover()))
-        .tooltip(|window, cx| {
-            theme::build_wrapped_tooltip("点击切换排序：默认顺序 / 剩余最低 / 最快重置", window, cx)
-        })
-        .on_click(move |_, _, cx| {
-            let _ = weak_sort.update(cx, |s, cx| s.cycle_panel_sort_mode(cx));
-        })
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .child(
-            Icon::default()
-                .data(SORT_SVG)
-                .size(px(11.0))
-                .text_color(if is_custom_sort {
-                    theme::text_muted()
-                } else {
-                    theme::accent_blue()
-                }),
-        )
-        .child(
-            div()
-                .text_size(px(10.5))
-                .font_weight(if is_custom_sort {
-                    FontWeight::NORMAL
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if is_custom_sort {
-                    theme::text_secondary()
-                } else {
-                    theme::accent_blue_text()
-                })
-                .child(sort_mode.label()),
-        );
-
     div()
         .w_full()
         .px(px(12.0))
         .pt(px(7.0))
-        .pb(px(4.0))
+        .pb(px(3.0))
         .flex()
         .items_center()
         .flex_wrap()
         .gap(px(5.0))
         .child(all_pill)
         .children(provider_pills)
-        .child(sort_pill)
 }

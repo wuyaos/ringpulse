@@ -173,11 +173,10 @@ pub enum ViewMode {
 #[serde(rename_all = "snake_case")]
 pub enum WindowMode {
     #[default]
-    #[serde(alias = "floating")]
+    #[serde(alias = "floating", alias = "tray_flyout")]
     FloatingPanel,
     #[serde(alias = "edge_docked")]
     EdgeDock,
-    TrayFlyout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -233,7 +232,7 @@ impl EdgeDockSize {
     pub fn metrics(self) -> EdgeDockMetrics {
         match self {
             Self::Compact => EdgeDockMetrics {
-                width_px: 60.0,
+                width_px: 68.0,
                 ring_size_px: 42.0,
                 center_font_px: 9.5,
                 badge_size_px: 13.5,
@@ -242,7 +241,7 @@ impl EdgeDockSize {
                 slot_height_px: 74.0,
             },
             Self::Standard => EdgeDockMetrics {
-                width_px: 72.0,
+                width_px: 78.0,
                 ring_size_px: 48.0,
                 center_font_px: 10.5,
                 badge_size_px: 16.0,
@@ -251,7 +250,7 @@ impl EdgeDockSize {
                 slot_height_px: 84.0,
             },
             Self::Large => EdgeDockMetrics {
-                width_px: 84.0,
+                width_px: 86.0,
                 ring_size_px: 56.0,
                 center_font_px: 12.0,
                 badge_size_px: 18.0,
@@ -439,12 +438,52 @@ impl AccountConfig {
     }
 
     pub fn effective_kettu_key(&self) -> Option<&str> {
-        self.instance_key
+        if let Some(key) = self
+            .instance_key
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .or_else(|| self.provider.default_kettu_key())
+        {
+            return Some(key);
+        }
+        // 已手动填写独立 API Key 且未显式绑定 Kettu 实例键时，禁止借用服务商默认 Kettu 实例
+        if self
+            .api_key
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            return None;
+        }
+        self.provider.default_kettu_key()
     }
+
+    /// 连接凭据指纹：用于识别异步刷新在途期间账号连接配置是否已变更，防止旧回包覆盖新配置
+    pub fn connection_fingerprint(&self) -> AccountConnectionFingerprint {
+        let norm = |opt: &Option<String>| {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string)
+        };
+        AccountConnectionFingerprint {
+            provider: self.provider,
+            instance_key: norm(&self.instance_key),
+            api_key: norm(&self.api_key),
+            custom_endpoint: norm(&self.custom_endpoint),
+            proxy_mode: self.proxy_mode,
+            proxy_url: norm(&self.proxy_url),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountConnectionFingerprint {
+    pub provider: ProviderKind,
+    pub instance_key: Option<String>,
+    pub api_key: Option<String>,
+    pub custom_endpoint: Option<String>,
+    pub proxy_mode: Option<ProxyMode>,
+    pub proxy_url: Option<String>,
 }
 
 fn default_true() -> bool {

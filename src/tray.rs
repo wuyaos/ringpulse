@@ -14,7 +14,7 @@ const BASE_TRAY_RGBA: &[u8] = include_bytes!("../assets/ringpulse_48.rgba");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
-    ToggleFlyout,
+    ToggleMainPanel,
     OpenContextMenu { x: i32, y: i32 },
     RefreshSingleAccount(String),
     ToggleAgyPoolView,
@@ -76,7 +76,7 @@ pub fn init_system_tray(sender: async_channel::Sender<TrayAction>) {
         {
             match button {
                 MouseButton::Left => {
-                    let _ = sender.try_send(TrayAction::ToggleFlyout);
+                    let _ = sender.try_send(TrayAction::ToggleMainPanel);
                 }
                 MouseButton::Middle => {
                     let _ = sender.try_send(TrayAction::ForceRefresh);

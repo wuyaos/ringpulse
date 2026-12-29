@@ -4,6 +4,7 @@
 //!   凭据与刷新周期字段按字防抖落盘并于回车/失焦自动重刷，后台 60s 轮询绝不打断光标与输入法。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::motion::spring;
@@ -21,7 +22,8 @@ use crate::ui::widgets::provider_logo::render_app_brand_icon;
 
 use super::settings_about::render_about_section;
 use super::settings_accounts::{
-    account_scroll_child_index, render_accounts_section, sort_accounts_enabled_first,
+    account_scroll_child_index, render_account_editor_modal, render_accounts_section,
+    sort_accounts_enabled_first,
 };
 use super::settings_appearance::render_appearance_section;
 use super::settings_panels::render_network_section;
@@ -69,13 +71,14 @@ pub(super) fn is_valid_http_endpoint_url(url: &str) -> bool {
 
 pub struct SettingsView {
     pub store: Entity<AppStore>,
+    pub(super) panel_focus_handle: FocusHandle,
+    pub(super) modal_focus_handle: FocusHandle,
     pub(super) section: SettingsSection,
     pub(super) content_scroll: ScrollHandle,
     pub(super) pending_scroll_account_id: Option<String>,
     pub(super) account_filter: Option<ProviderKind>,
     pub(super) selected_account_idx: Option<usize>,
     pub(super) selected_account_id: Option<String>,
-    pub(super) last_expanded_idx: Option<usize>,
     pub(super) show_advanced_creds: bool,
     pub(super) pending_delete_account_id: Option<String>,
     delete_confirm_task: Option<Task<()>>,
@@ -109,7 +112,12 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
-    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<AppStore>,
+        panel_focus_handle: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // 仅通知重绘配额摘要，绝不重新调用 load_account_inputs 打断正在编辑的输入框焦点与光标
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         let (sub_secs, cn_secs, global_secs, initial_opacity, initial_update_proxy) = {
@@ -278,13 +286,14 @@ impl SettingsView {
 
         Self {
             store,
+            panel_focus_handle,
+            modal_focus_handle: cx.focus_handle(),
             section: SettingsSection::Accounts,
             content_scroll: ScrollHandle::new(),
             pending_scroll_account_id: None,
             account_filter: None,
             selected_account_idx: None,
             selected_account_id: None,
-            last_expanded_idx: None,
             show_advanced_creds: false,
             pending_delete_account_id: None,
             delete_confirm_task: None,
@@ -424,6 +433,7 @@ impl SettingsView {
                 self.account_filter = None;
             }
             self.load_account_inputs(idx, window, cx);
+            self.focus_modal_initial_input(window, cx);
             self.pending_scroll_account_id = Some(account_id.to_string());
         }
         cx.notify();
@@ -451,18 +461,15 @@ impl SettingsView {
         self.delete_confirm_task = None;
     }
 
-    /// 分层 Esc 处理：先取消待确认删除，再折叠展开的账号抽屉，最后才允许外部关闭整个设置窗
-    pub fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+    /// 分层 Esc 处理：先取消待确认删除，再关闭账号编辑弹窗并回收焦点，最后才允许外部关闭整个设置窗
+    pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.pending_delete_account_id.is_some() {
             self.clear_delete_confirm();
             cx.notify();
             return true;
         }
-        if self.selected_account_idx.is_some() {
-            self.flush_selected_account_inputs(false, cx);
-            self.selected_account_idx = None;
-            self.selected_account_id = None;
-            cx.notify();
+        if self.selected_account_idx.is_some() || self.selected_account_id.is_some() {
+            self.close_account_editor(window, cx);
             return true;
         }
         false
@@ -540,7 +547,7 @@ impl SettingsView {
         }
     }
 
-    fn resolve_selected_account_index(&self, cx: &App) -> Option<usize> {
+    pub(super) fn resolve_selected_account_index(&self, cx: &App) -> Option<usize> {
         let accounts = &self.store.read(cx).config.accounts;
         if let Some(id) = self.selected_account_id.as_deref()
             && let Some(pos) = accounts.iter().position(|acc| acc.id == id)
@@ -551,19 +558,33 @@ impl SettingsView {
             .filter(|&idx| idx < accounts.len())
     }
 
-    pub(super) fn toggle_account_expand(
+    fn focus_modal_initial_input(&self, window: &mut Window, cx: &mut App) {
+        let alias_focus = self.alias_input.read(cx).focus_handle(cx);
+        window.focus(&alias_focus, cx);
+    }
+
+    pub(super) fn restore_panel_focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.panel_focus_handle, cx);
+    }
+
+    pub(super) fn open_account_editor(
         &mut self,
         idx: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.flush_selected_account_inputs(false, cx);
-        if self.selected_account_idx == Some(idx) {
-            self.selected_account_idx = None;
-            self.selected_account_id = None;
-        } else {
-            self.load_account_inputs(idx, window, cx);
-        }
+        self.clear_delete_confirm();
+        self.load_account_inputs(idx, window, cx);
+        self.focus_modal_initial_input(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_account_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_selected_account_inputs(false, cx);
+        self.selected_account_idx = None;
+        self.selected_account_id = None;
+        self.restore_panel_focus(window, cx);
         cx.notify();
     }
 
@@ -581,7 +602,6 @@ impl SettingsView {
         };
         self.selected_account_idx = Some(idx);
         self.selected_account_id = Some(account.id.clone());
-        self.last_expanded_idx = Some(idx);
         self.show_advanced_creds = false;
         self.connection_inputs_dirty = false;
         self.loading_inputs_guard = true;
@@ -606,6 +626,59 @@ impl SettingsView {
         }
 
         self.loading_inputs_guard = false;
+    }
+
+    /// 切换账号服务商：同服务商直接忽略；跨服务商时清空旧凭据（API Key / 实例键 / 自定义端点）及对应输入框，绝不将旧密钥发给新服务商
+    pub(super) fn switch_account_provider(
+        &mut self,
+        account_id: &str,
+        kind: ProviderKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        self.store.update(cx, |s, cx| {
+            let Some(item) = s
+                .config
+                .accounts
+                .iter_mut()
+                .find(|acc| acc.id == account_id)
+            else {
+                return;
+            };
+            if item.provider == kind {
+                return;
+            }
+            item.provider = kind;
+            item.api_key = None;
+            item.instance_key = None;
+            item.custom_endpoint = None;
+            s.single_refresh_errors.remove(account_id);
+            s.transient_retry_account_ids.remove(account_id);
+            Arc::make_mut(&mut s.quotas).retain(|q| q.account_id != account_id);
+            s.sync_quotas_metadata_from_config(None, cx);
+            changed = true;
+        });
+        if !changed {
+            return;
+        }
+        self.loading_inputs_guard = true;
+        self.connection_inputs_dirty = false;
+        for input in [
+            &self.api_key_input,
+            &self.instance_key_input,
+            &self.endpoint_input,
+        ] {
+            input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+        }
+        self.loading_inputs_guard = false;
+        if self.account_filter.is_some_and(|filter| filter != kind) {
+            self.account_filter = None;
+        }
+        self.show_toast("已切换服务商并清空旧凭据，请补充新凭据后刷新", cx);
+        cx.notify();
     }
 
     /// 显示类字段打字 0ms 原地同步微签栏与主面板（零网络请求、永不丢字）
@@ -873,14 +946,26 @@ impl SettingsView {
         self.flush_update_proxy_input(cx);
     }
 
-    pub(crate) fn select_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+    pub(crate) fn select_section(
+        &mut self,
+        section: SettingsSection,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if self.section != section {
+            let had_modal =
+                self.selected_account_idx.is_some() || self.selected_account_id.is_some();
             self.flush_pending_text_inputs(cx);
             self.clear_delete_confirm();
+            self.selected_account_idx = None;
+            self.selected_account_id = None;
             self.section = section;
             self.content_scroll.set_offset(point(px(0.0), px(0.0)));
             self.toast = None;
             self.toast_clear_task = None;
+            if had_modal && let Some(win) = window {
+                self.restore_panel_focus(win, cx);
+            }
             cx.notify();
         }
     }
@@ -917,7 +1002,6 @@ impl SettingsView {
         };
         let back_label = match return_target {
             Some((PanelMode::Main, _)) => "返回主面板",
-            Some((PanelMode::TrayFlyout, _)) => "返回浮层",
             _ => "完成",
         };
         let nav_items = [
@@ -1004,8 +1088,8 @@ impl SettingsView {
                                         .flex()
                                         .items_center()
                                         .gap(px(8.0))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.select_section(section, cx);
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_section(section, Some(window), cx);
                                         }))
                                         .child(Icon::new(icon).xsmall().text_color(icon_color))
                                         .child(
@@ -1053,8 +1137,8 @@ impl SettingsView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.select_section(SettingsSection::About, cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_section(SettingsSection::About, Some(window), cx);
                             }))
                             .child(
                                 div()
@@ -1301,6 +1385,12 @@ impl Render for SettingsView {
                     ),
             );
 
+        let account_modal = if self.section == SettingsSection::Accounts {
+            render_account_editor_modal(self, cx)
+        } else {
+            None
+        };
+
         div()
             .id("settings-view-root")
             .relative()
@@ -1322,5 +1412,6 @@ impl Render for SettingsView {
                     .child(header)
                     .child(scroll_content),
             )
+            .when_some(account_modal, |root, modal| root.child(modal))
     }
 }

@@ -21,7 +21,6 @@ use crate::ui::widgets::quota_bar::{render_empty_quota_notice, render_pool_quota
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardLayoutMode {
     PanelList,
-    TrayFlyout,
     EdgePopover,
 }
 
@@ -144,28 +143,26 @@ pub fn render_quota_card_with_actions(
 
     let ring_id_prefix = match layout_mode {
         CardLayoutMode::EdgePopover => "popover-ring",
-        CardLayoutMode::TrayFlyout => "flyout-ring",
         CardLayoutMode::PanelList => "floating-ring",
     };
     let bar_id_prefix = match layout_mode {
         CardLayoutMode::EdgePopover => "popover-quota-bar",
-        CardLayoutMode::TrayFlyout => "flyout-quota-bar",
         CardLayoutMode::PanelList => "floating-quota-bar",
     };
     let multi_pool = quota.pools.len() >= 2;
     let ring_diameter = if is_compact_card {
         if multi_pool {
-            40.0
+            44.0
         } else {
             theme::POPOVER_RING_SIZE_PX
         }
     } else if multi_pool {
-        44.0
+        48.0
     } else {
         theme::CARD_RING_SIZE_PX
     };
-    let ring_col_width = if is_compact_card { 46.0 } else { 52.0 };
-    let ring_font_px = if ring_diameter <= 42.0 { 10.5 } else { 11.5 };
+    let ring_col_width = if is_compact_card { 48.0 } else { 54.0 };
+    let ring_font_px = if is_compact_card { 10.5 } else { 11.5 };
 
     // 全端统一按额度池逐行渲染「左侧圆环 ↔ 右侧该池进度条」严格水平居中对齐
     let mut pool_rows: Vec<AnyElement> = Vec::new();
@@ -237,7 +234,6 @@ pub fn render_quota_card_with_actions(
                 .id((
                     match layout_mode {
                         CardLayoutMode::EdgePopover => "popover-ring-box",
-                        CardLayoutMode::TrayFlyout => "flyout-ring-box",
                         CardLayoutMode::PanelList => "floating-ring-box",
                     },
                     idx * 8 + pool_idx,
@@ -297,7 +293,6 @@ pub fn render_quota_card_with_actions(
     let tier_chip = quota.tier_badge.as_deref().map(render_tier_chip);
     let refresh_prefix = match layout_mode {
         CardLayoutMode::EdgePopover => "popover-single-refresh",
-        CardLayoutMode::TrayFlyout => "flyout-single-refresh",
         CardLayoutMode::PanelList => "card-single-refresh",
     };
     let refresh_btn: Option<AnyElement> = on_refresh.map(|handler| {
@@ -324,7 +319,6 @@ pub fn render_quota_card_with_actions(
 
     let card_group_tag = match layout_mode {
         CardLayoutMode::EdgePopover => "popover",
-        CardLayoutMode::TrayFlyout => "flyout",
         CardLayoutMode::PanelList => "panel",
     };
     let card_group_name: Option<SharedString> =
@@ -410,7 +404,6 @@ pub fn render_quota_card_with_actions(
         .id((
             match layout_mode {
                 CardLayoutMode::EdgePopover => "popover-meta",
-                CardLayoutMode::TrayFlyout => "flyout-meta",
                 CardLayoutMode::PanelList => "floating-meta",
             },
             idx,
@@ -460,7 +453,6 @@ pub fn render_quota_card_with_actions(
         .id((
             match layout_mode {
                 CardLayoutMode::EdgePopover => "edge-popover-card",
-                CardLayoutMode::TrayFlyout => "flyout-card",
                 CardLayoutMode::PanelList => "floating-card",
             },
             idx,
@@ -473,13 +465,8 @@ pub fn render_quota_card_with_actions(
         .when(!is_popover, |el| {
             el.w_full().flex_shrink_0().overflow_hidden()
         })
-        .px(px(if layout_mode == CardLayoutMode::TrayFlyout {
-            11.0
-        } else {
-            12.0
-        }))
+        .px(px(12.0))
         .py(px(match layout_mode {
-            CardLayoutMode::TrayFlyout => 9.5,
             CardLayoutMode::EdgePopover => 11.0,
             CardLayoutMode::PanelList => 12.0,
         }))
@@ -522,6 +509,19 @@ pub fn render_quota_card_with_actions(
                 .h(px(1.0))
                 .bg(theme::specular_top_highlight(backdrop_opacity_pct)),
         )
+        // 耗尽态左侧 2.5px 柔和警示色条（搭配轻透红洗底，清晰但不暗沉）
+        .when(is_exhausted && !is_popover, |card| {
+            card.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(8.0))
+                    .bottom(px(8.0))
+                    .w(px(2.5))
+                    .rounded_r_full()
+                    .bg(theme::status_exhausted_dot().opacity(0.85)),
+            )
+        })
         // 刷新态顶部 1.5px 亮冰蓝渐变加载条
         .when(is_refreshing, |el| {
             el.child(

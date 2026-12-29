@@ -5,7 +5,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{IconName, Sizable};
+use gpui_kit::component::{Disableable, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -592,17 +592,22 @@ fn build_update_status_row(
                 }
                 _ => format!("{stage} v{version} · {}", format_mb(*downloaded_bytes)),
             };
+            let is_cancelling = *stage == "正在取消…";
             (
                 progress_desc,
                 theme::accent_blue_text(),
                 Button::new("about-cancel-download")
                     .ghost()
                     .xsmall()
+                    .disabled(is_cancelling)
                     .icon(IconName::Close)
-                    .label("取消")
+                    .label(if is_cancelling {
+                        "取消中…"
+                    } else {
+                        "取消"
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.store.update(cx, |s, cx| s.cancel_update_download(cx));
-                        this.show_toast("已取消下载并清理临时文件", cx);
                     }))
                     .into_any_element(),
             )

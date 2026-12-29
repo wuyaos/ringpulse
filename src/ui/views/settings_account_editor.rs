@@ -127,6 +127,16 @@ pub(super) fn render_account_detail_body(
                 ),
         );
 
+    let single_err = view
+        .store
+        .read(cx)
+        .single_refresh_errors
+        .get(&account_id)
+        .cloned();
+    let live_err = single_err
+        .as_deref()
+        .or_else(|| quota.and_then(|q| q.error.as_deref()));
+
     let live_status_el: Option<AnyElement> = if is_refreshing {
         Some(
             div()
@@ -135,7 +145,7 @@ pub(super) fn render_account_detail_body(
                 .child("刷新中…")
                 .into_any_element(),
         )
-    } else if let Some(err) = quota.and_then(|q| q.error.as_deref()) {
+    } else if let Some(err) = live_err {
         let err_full = err.to_string();
         Some(
             div()
@@ -168,14 +178,12 @@ pub(super) fn render_account_detail_body(
 
     div()
         .w_full()
-        .px(px(12.0))
-        .pb(px(12.0))
-        .pt(px(8.0))
-        .border_t_1()
-        .border_color(theme::border_stroke())
+        .px(px(14.0))
+        .pb(px(14.0))
+        .pt(px(10.0))
         .flex()
         .flex_col()
-        .gap(px(9.0))
+        .gap(px(10.0))
         // 1. 服务商类型选择行
         .child(
             div().flex().flex_wrap().gap(px(4.0)).children(
@@ -189,21 +197,8 @@ pub(super) fn render_account_detail_body(
                             idx * 32 + kind_idx,
                             kind.filter_label(),
                             active_provider == kind,
-                            cx.listener(move |this, _, _, cx| {
-                                let id = target_id.clone();
-                                this.store.update(cx, |s, cx| {
-                                    s.mutate_config_and_refresh(cx, |cfg| {
-                                        if let Some(item) =
-                                            cfg.accounts.iter_mut().find(|acc| acc.id == id)
-                                        {
-                                            item.provider = kind;
-                                        }
-                                    });
-                                });
-                                if this.account_filter.is_some_and(|filter| filter != kind) {
-                                    this.account_filter = None;
-                                    cx.notify();
-                                }
+                            cx.listener(move |this, _, window, cx| {
+                                this.switch_account_provider(&target_id, kind, window, cx);
                             }),
                         )
                     }),
@@ -535,6 +530,17 @@ pub(super) fn render_account_detail_body(
                                     .label("立即测试并刷新")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.test_and_refresh_selected_account(window, cx);
+                                    })),
+                            ),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new(("settings-close-modal-btn", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("完成")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_account_editor(window, cx);
                                     })),
                             ),
                         ),

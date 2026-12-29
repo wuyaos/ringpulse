@@ -813,18 +813,28 @@ fn check_window_toast(
                 format!("{subject} 剩余 {next_rem_label}，请注意控制消耗节奏"),
             ));
         }
-    } else if !suppress_reset
-        && prev_rem <= 30.0
+    } else if prev_rem <= 30.0
         && next_rem >= 90.0
         && is_confirmed_quota_reset(prev_win, next_win, ctx.now_secs)
     {
-        let cycle_marker = prev_win.reset_at.or(next_win.reset_at);
-        let key = format!("reset:{account_id}:{scope}:{cycle_marker:?}");
-        if notified_keys.insert(key) {
-            toasts.push((
-                format!("{heading} 额度已满血重置"),
-                format!("{subject} 当前已恢复至 {next_rem_label}"),
-            ));
+        // 确认进入新周期后释放上一周期低余量去重键，避免 reset_at == None 的服务商从第二周期起漏报
+        let warn_prefix = format!("warn25:{account_id}:{scope}:");
+        let crit_prefix = format!("critical:{account_id}:{scope}:");
+        let exh_prefix = format!("exhausted:{account_id}:{scope}:");
+        notified_keys.retain(|key| {
+            !key.starts_with(&warn_prefix)
+                && !key.starts_with(&crit_prefix)
+                && !key.starts_with(&exh_prefix)
+        });
+        if !suppress_reset {
+            let cycle_marker = prev_win.reset_at.or(next_win.reset_at);
+            let key = format!("reset:{account_id}:{scope}:{cycle_marker:?}");
+            if notified_keys.insert(key) {
+                toasts.push((
+                    format!("{heading} 额度已满血重置"),
+                    format!("{subject} 当前已恢复至 {next_rem_label}"),
+                ));
+            }
         }
     }
 }

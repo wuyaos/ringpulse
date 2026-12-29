@@ -75,7 +75,7 @@ use crate::data::cache::{discover_kettu_accounts, read_kettu_agent_summary};
 use crate::data::model::{
     AccountConfig, AppConfig, CURRENT_CONFIG_VERSION, CategoryPolicy, DEFAULT_AUTOHIDE_DELAY_MS,
     DEFAULT_BACKDROP_OPACITY_PCT, EdgeCountdownMode, EffectivePolicy, MULTI_INSTANCE_PALETTE,
-    MotionMode, PanelMaterial, ProviderCategory, ProviderKind, ProxyMode, ViewMode, WindowMode,
+    MotionMode, PanelMaterial, ProviderCategory, ProviderKind, ProxyMode, ViewMode,
     clean_display_name,
 };
 
@@ -172,11 +172,6 @@ pub(crate) fn migrate_legacy_config(config: &mut AppConfig, is_legacy_panel_mode
         if config.appearance.dock_y == Some(0) {
             config.appearance.dock_y = None;
         }
-        changed = true;
-    }
-
-    if config.appearance.window_mode == WindowMode::TrayFlyout {
-        config.appearance.window_mode = WindowMode::FloatingPanel;
         changed = true;
     }
 

@@ -5,7 +5,7 @@ mod platform;
 mod tray;
 mod ui;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -33,6 +33,16 @@ use crate::ui::theme::apply_winui_dark_theme;
 use crate::ui::views::edge_tooltip::spawn_edge_tooltip_window;
 
 static APP_QUITTING: AtomicBool = AtomicBool::new(false);
+static REFRESH_REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_refresh_request_seq() -> u64 {
+    loop {
+        let seq = REFRESH_REQUEST_SEQ.fetch_add(1, Ordering::SeqCst);
+        if seq != 0 {
+            return seq;
+        }
+    }
+}
 
 pub fn is_app_quitting() -> bool {
     APP_QUITTING.load(Ordering::SeqCst)
@@ -44,6 +54,7 @@ pub fn set_app_quitting(quitting: bool) {
 
 #[derive(Clone)]
 pub struct RefreshCommand {
+    pub request_seq: u64,
     pub force_direct: bool,
     pub config_only: bool,
     pub target_account_id: Option<String>,
@@ -53,9 +64,15 @@ pub struct RefreshCommand {
 #[derive(Debug, Clone)]
 pub enum QuotaUpdatePayload {
     BootWarmup(Vec<AccountQuota>),
-    Full(Vec<AccountQuota>),
+    Full {
+        quotas: Vec<AccountQuota>,
+        request_seq: u64,
+        fingerprints: std::collections::HashMap<String, data::model::AccountConnectionFingerprint>,
+    },
     Single {
         account_id: String,
+        request_seq: u64,
+        fingerprint: Option<data::model::AccountConnectionFingerprint>,
         quota: Option<Box<AccountQuota>>,
         error: Option<String>,
     },
@@ -224,7 +241,13 @@ fn spawn_background_worker(
             let mut next_poll_at = tokio::time::Instant::now() + Duration::from_secs(poll_secs);
 
             loop {
-                let (mut force_direct, mut need_full_fetch, target_account_id, woke_from_sleep) = tokio::select! {
+                let (
+                    mut force_direct,
+                    mut need_full_fetch,
+                    mut full_request_seq,
+                    target_account,
+                    woke_from_sleep,
+                ) = tokio::select! {
                     cmd = cmd_rx.recv() => match cmd {
                         Ok(command) => {
                             let next_poll_secs = command.config.appearance.auto_poll_secs.max(15);
@@ -235,10 +258,12 @@ fn spawn_background_worker(
                                     tokio::time::Instant::now() + Duration::from_secs(poll_secs);
                             }
                             latest_config = command.config;
+                            let is_full = !command.config_only && command.target_account_id.is_none();
                             (
                                 command.force_direct,
-                                !command.config_only && command.target_account_id.is_none(),
-                                command.target_account_id,
+                                is_full,
+                                if is_full { command.request_seq } else { 0 },
+                                command.target_account_id.map(|id| (id, command.request_seq)),
                                 false,
                             )
                         }
@@ -247,22 +272,32 @@ fn spawn_background_worker(
                     _ = tokio::time::sleep_until(next_poll_at) => {
                         let wall_delta = Utc::now().timestamp() - sleep_start_wall;
                         let slept_beyond = wall_delta >= poll_secs as i64 + 15;
-                        (false, true, None, slept_beyond)
+                        (false, true, next_refresh_request_seq(), None, slept_beyond)
                     }
                 };
 
                 let spawn_single = |account_id: String,
+                                    request_seq: u64,
                                     cfg: AppConfig,
                                     tx: async_channel::Sender<QuotaUpdatePayload>| {
+                    let fingerprint = cfg
+                        .accounts
+                        .iter()
+                        .find(|acc| acc.id == account_id)
+                        .map(|acc| acc.connection_fingerprint());
                     tokio::spawn(async move {
                         let payload = match fetch_single_account(&cfg, &account_id).await {
                             Ok(quota) => QuotaUpdatePayload::Single {
                                 account_id,
+                                request_seq,
+                                fingerprint,
                                 quota: Some(Box::new(quota)),
                                 error: None,
                             },
                             Err(err) => QuotaUpdatePayload::Single {
                                 account_id,
+                                request_seq,
+                                fingerprint,
                                 quota: None,
                                 error: Some(err),
                             },
@@ -272,8 +307,8 @@ fn spawn_background_worker(
                 };
 
                 // 单账号定向刷新仅并发拉取该单个账号，绝不连带请求其余账号，也不重置后台自动轮询计时
-                if let Some(account_id) = target_account_id {
-                    spawn_single(account_id, latest_config.clone(), quota_tx.clone());
+                if let Some((account_id, req_seq)) = target_account {
+                    spawn_single(account_id, req_seq, latest_config.clone(), quota_tx.clone());
                     continue;
                 }
 
@@ -288,10 +323,16 @@ fn spawn_background_worker(
                     }
                     latest_config = next_cmd.config;
                     if let Some(account_id) = next_cmd.target_account_id {
-                        spawn_single(account_id, latest_config.clone(), quota_tx.clone());
+                        spawn_single(
+                            account_id,
+                            next_cmd.request_seq,
+                            latest_config.clone(),
+                            quota_tx.clone(),
+                        );
                     } else if !next_cmd.config_only {
                         need_full_fetch = true;
                         force_direct |= next_cmd.force_direct;
+                        full_request_seq = full_request_seq.max(next_cmd.request_seq);
                     }
                 }
 
@@ -304,8 +345,19 @@ fn spawn_background_worker(
                     tokio::time::sleep(Duration::from_millis(2_500)).await;
                 }
 
+                let fingerprints: std::collections::HashMap<_, _> = latest_config
+                    .accounts
+                    .iter()
+                    .map(|acc| (acc.id.clone(), acc.connection_fingerprint()))
+                    .collect();
                 let results = fetch_all_accounts(&latest_config, force_direct).await;
-                let _ = quota_tx.send(QuotaUpdatePayload::Full(results)).await;
+                let _ = quota_tx
+                    .send(QuotaUpdatePayload::Full {
+                        quotas: results,
+                        request_seq: full_request_seq,
+                        fingerprints,
+                    })
+                    .await;
                 sleep_start_wall = Utc::now().timestamp();
                 next_poll_at = tokio::time::Instant::now() + Duration::from_secs(poll_secs);
             }

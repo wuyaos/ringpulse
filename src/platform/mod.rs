@@ -11,13 +11,11 @@ pub const EDGE_DOCK_SCREEN_GAP_PX: f32 = 4.0;
 pub const EDGE_RETRACTED_THICKNESS_PX: f32 = 8.0;
 pub const EDGE_RETRACTED_LENGTH_PX: f32 = 92.0;
 const EDGE_DOCK_BOTTOM_OFFSET_PX: f32 = 64.0;
-const TRAY_FLYOUT_MARGIN_PX: f32 = 12.0;
 const PANEL_BESIDE_EDGE_GAP_PX: f32 = 12.0;
 const EDGE_TOOLTIP_GAP_PX: f32 = 12.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlatformEvent {
-    FlyoutDeactivated,
     PanelMainDeactivated,
     GlobalHotkeyPressed,
     WakeExistingInstance,
@@ -491,24 +489,6 @@ pub fn compute_edge_tooltip_rect(
         width_px,
         height_px,
     ))
-}
-
-/// 托盘快捷浮层矩形：优先跟随当前光标所在显示器（兼容远控虚拟屏）右下角，回退主屏
-pub fn compute_tray_flyout_rect(
-    hwnd: isize,
-    width_px: f32,
-    height_px: f32,
-) -> Option<PhysicalRect> {
-    let (work, scale) = active_cursor_work_and_scale(hwnd)?;
-    let margin = (TRAY_FLYOUT_MARGIN_PX * scale).round() as i32;
-    let width = ((width_px * scale).round() as i32).min((work.width - margin * 2).max(300));
-    let height = ((height_px * scale).round() as i32).min((work.height as f32 * 0.78) as i32);
-    Some(PhysicalRect {
-        x: (work.right() - width - margin).max(work.x),
-        y: (work.bottom() - height - margin).max(work.y),
-        width,
-        height,
-    })
 }
 
 /// 常规居中悬浮窗口矩形（用于独立主面板与 680×520 设置页，优先跟随当前光标所在显示器）

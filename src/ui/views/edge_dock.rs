@@ -16,13 +16,15 @@ use crate::ui::color_ladder::{
     resolve_countdown_color, resolve_ring_color, resolve_slot_ambient_strip_color,
 };
 use crate::ui::edge_window::EdgeDockWindow;
-use crate::ui::format::{format_compact_dual_line, format_edge_alias, format_ultra_short_unit};
+use crate::ui::format::{
+    format_compact_dual_line, format_edge_alias, format_ultra_short_unit, format_window_cycle_tag,
+};
 use crate::ui::theme;
 use crate::ui::widgets::concentric_ring::{
     RingPoolScope, RingRenderOptions, render_concentric_ring,
 };
 
-const STACKED_EXTRA_HEIGHT_PX: f32 = 10.0;
+const STACKED_EXTRA_HEIGHT_PX: f32 = 13.0;
 const ROOT_BORDER_PX: f32 = 1.0;
 const VERTICAL_SLOT_GAP_PX: f32 = 4.0;
 const VERTICAL_PAD_Y_PX: f32 = 6.0;
@@ -46,12 +48,7 @@ fn horizontal_metrics(
     countdown_mode: EdgeCountdownMode,
 ) -> HorizontalDockMetrics {
     let stacked_extra_h = if countdown_mode == EdgeCountdownMode::DualStacked {
-        6.0
-    } else {
-        0.0
-    };
-    let single_trim = if countdown_mode == EdgeCountdownMode::SingleFocus {
-        4.0
+        8.0
     } else {
         0.0
     };
@@ -62,8 +59,8 @@ fn horizontal_metrics(
             ring_box_px: 44.0,
             center_font_px: 9.5,
             badge_size_px: 13.0,
-            text_col_width_px: 48.0 - single_trim,
-            slot_width_px: 104.0 - single_trim,
+            text_col_width_px: 62.0,
+            slot_width_px: 120.0,
         },
         EdgeDockSize::Standard => HorizontalDockMetrics {
             bar_height_px: 58.0 + stacked_extra_h,
@@ -71,8 +68,8 @@ fn horizontal_metrics(
             ring_box_px: 50.0,
             center_font_px: 10.5,
             badge_size_px: 15.0,
-            text_col_width_px: 54.0 - single_trim,
-            slot_width_px: 116.0 - single_trim,
+            text_col_width_px: 68.0,
+            slot_width_px: 132.0,
         },
         EdgeDockSize::Large => HorizontalDockMetrics {
             bar_height_px: 66.0 + stacked_extra_h,
@@ -80,8 +77,8 @@ fn horizontal_metrics(
             ring_box_px: 56.0,
             center_font_px: 11.5,
             badge_size_px: 17.0,
-            text_col_width_px: 60.0 - single_trim,
-            slot_width_px: 128.0 - single_trim,
+            text_col_width_px: 76.0,
+            slot_width_px: 148.0,
         },
     }
 }
@@ -95,7 +92,7 @@ pub fn filter_edge_dock_accounts(
     }
     let mut visible: Vec<&AccountQuota> = quotas
         .iter()
-        .filter(|quota| quota.has_active_usage())
+        .filter(|quota| !quota.is_collapsible_idle())
         .collect();
     if visible.is_empty()
         && let Some(first) = quotas.first()
@@ -403,13 +400,18 @@ pub fn render_edge_dock(
         let base_alias = format_edge_alias(quota, same_provider_count);
         let alias_for_ctx = base_alias.clone();
         let alias_text = if quota.provider == ProviderKind::Antigravity && !quota.pools.is_empty() {
-            let max_base_chars = if dock_size == EdgeDockSize::Compact {
-                4
+            let suffix = quota.resolved_edge_pool_suffix(agy_pool_view);
+            if suffix.is_empty() {
+                base_alias
             } else {
-                5
-            };
-            let trimmed: String = base_alias.chars().take(max_base_chars).collect();
-            format!("{trimmed}{}", agy_pool_view.short_suffix())
+                let max_base_chars = if dock_size == EdgeDockSize::Compact {
+                    4
+                } else {
+                    5
+                };
+                let trimmed: String = base_alias.chars().take(max_base_chars).collect();
+                format!("{trimmed}{suffix}")
+            }
         } else {
             base_alias
         };
@@ -661,7 +663,7 @@ pub fn render_edge_dock(
         );
     }
 
-    let needs_scroll = is_edge_dock_scrollable(visible_quotas.len(), dock_side);
+    let needs_scroll = edge_win.is_items_scrollable(visible_quotas.len(), dock_side, cx);
     let allow_scroll = needs_scroll && !is_tooltip_pinned;
     let scroll_container = div()
         .id("edge-items-scroll")
@@ -738,6 +740,62 @@ pub fn render_edge_dock(
         .child(scroll_container)
 }
 
+/// 单行「同环色微标签 + 等宽倒计时」渲染（如 `[5h] 4h 57m` / `[7d] 23h 48m`），标签颜色严格映射外/内环且等宽纵对齐
+fn render_tagged_countdown_line(
+    win: &crate::data::model::QuotaWindow,
+    is_secondary: bool,
+    value_font: f32,
+    max_w: f32,
+    centered: bool,
+    now_secs: i64,
+) -> Div {
+    let ring_color = resolve_ring_color(win, is_secondary);
+    let tag_text = format_window_cycle_tag(win);
+    let tag_font = (value_font - 1.2).max(7.2);
+    let tag_w = (tag_font * 2.15).ceil().max(15.5);
+    let line_h = value_font + 1.5;
+
+    div()
+        .max_w(px(max_w))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .flex()
+        .items_center()
+        .when(centered, |row| row.justify_center())
+        .when(!centered, |row| row.justify_start())
+        .gap(px(3.0))
+        .when(is_secondary, |row| row.opacity(0.86))
+        .child(
+            div()
+                .w(px(tag_w))
+                .flex_shrink_0()
+                .py(px(0.5))
+                .rounded(px(3.0))
+                .bg(ring_color.opacity(if is_secondary { 0.14 } else { 0.20 }))
+                .border_1()
+                .border_color(ring_color.opacity(if is_secondary { 0.26 } else { 0.36 }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(theme::FONT_MONO)
+                .line_height(px(tag_font + 1.0))
+                .text_size(px(tag_font))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ring_color)
+                .child(tag_text),
+        )
+        .child(
+            div()
+                .font_family(theme::FONT_MONO)
+                .font_features(theme::tabular_nums())
+                .line_height(px(line_h))
+                .text_size(px(value_font))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(resolve_countdown_color(win, now_secs))
+                .child(format_compact_dual_line(win, now_secs)),
+        )
+}
+
 /// 微签栏零截断倒计时区块（`agy` 严格按当前选定模型池展示，不混排双池）
 #[allow(clippy::too_many_arguments)]
 fn render_edge_countdown_block(
@@ -756,57 +814,60 @@ fn render_edge_countdown_block(
         EdgeCountdownMode::DualStacked => {
             if let (Some(short_w), Some(long_w)) = (short_opt, long_opt) {
                 let stacked_font = (font_px - 0.5).max(8.0);
-                let line_h = stacked_font + 1.5;
-                let render_line = |win: &crate::data::model::QuotaWindow, is_secondary: bool| {
-                    let dot_color = resolve_ring_color(win, is_secondary);
-                    div()
-                        .max_w(px(max_w))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .flex()
-                        .items_center()
-                        .when(centered, |row| row.justify_center())
-                        .when(!centered, |row| row.justify_start())
-                        .gap(px(2.5))
-                        .when(is_secondary, |row| row.opacity(0.76))
-                        .child(
-                            div()
-                                .w(px(3.0))
-                                .h(px(3.0))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(dot_color),
-                        )
-                        .child(
-                            div()
-                                .font_family(theme::FONT_MONO)
-                                .font_features(theme::tabular_nums())
-                                .line_height(px(line_h))
-                                .text_size(px(stacked_font))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(resolve_countdown_color(win, now_secs))
-                                .child(format_compact_dual_line(win, now_secs)),
-                        )
-                };
                 return div()
                     .w_full()
                     .flex()
                     .flex_col()
                     .when(centered, |col| col.items_center())
                     .when(!centered, |col| col.items_start())
-                    .gap(px(0.5))
-                    .child(render_line(short_w, false))
-                    .child(render_line(long_w, true))
+                    .gap(px(1.5))
+                    .child(render_tagged_countdown_line(
+                        short_w,
+                        false,
+                        stacked_font,
+                        max_w,
+                        centered,
+                        now_secs,
+                    ))
+                    .child(render_tagged_countdown_line(
+                        long_w,
+                        true,
+                        stacked_font,
+                        max_w,
+                        centered,
+                        now_secs,
+                    ))
                     .into_any_element();
             }
         }
         EdgeCountdownMode::DualInline => {
             if let (Some(short_w), Some(long_w)) = (short_opt, long_opt) {
+                let left_tag = format_window_cycle_tag(short_w);
+                let right_tag = format_window_cycle_tag(long_w);
                 let left_text = format_ultra_short_unit(short_w, now_secs);
                 let right_text = format_ultra_short_unit(long_w, now_secs);
+                let left_tag_color = resolve_ring_color(short_w, false);
+                let right_tag_color = resolve_ring_color(long_w, true);
                 let left_color = resolve_countdown_color(short_w, now_secs);
                 let right_color = resolve_countdown_color(long_w, now_secs);
-                let inline_font = (font_px - 0.4).max(8.0);
+                let inline_font = (font_px - 0.6).max(8.0);
+                let prefix_font = (inline_font - 0.8).max(7.2);
+
+                let render_inline_pair =
+                    |tag: String, tag_color: Hsla, val: String, val_color: Hsla| {
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(prefix_font))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tag_color)
+                                    .child(tag),
+                            )
+                            .child(div().text_color(val_color).child(val))
+                    };
 
                 return div()
                     .max_w(px(max_w))
@@ -822,9 +883,19 @@ fn render_edge_countdown_block(
                     .line_height(px(inline_font + 1.5))
                     .text_size(px(inline_font))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(div().text_color(left_color).child(left_text))
+                    .child(render_inline_pair(
+                        left_tag,
+                        left_tag_color,
+                        left_text,
+                        left_color,
+                    ))
                     .child(div().text_color(theme::text_muted()).child("·"))
-                    .child(div().text_color(right_color).child(right_text))
+                    .child(render_inline_pair(
+                        right_tag,
+                        right_tag_color,
+                        right_text,
+                        right_color,
+                    ))
                     .into_any_element();
             }
         }
@@ -834,12 +905,19 @@ fn render_edge_countdown_block(
     let focus_win = quota
         .resolve_display_focus_window_for_edge(center_pct_mode, agy_pool_view, now_secs)
         .map(|(_, win)| win);
-    let text = focus_win
-        .map(|win| format_compact_dual_line(win, now_secs))
-        .unwrap_or_else(|| "--".to_string());
-    let color = focus_win
-        .map(|win| resolve_countdown_color(win, now_secs))
-        .unwrap_or_else(theme::text_muted);
+    if let Some(win) = focus_win {
+        let is_secondary = long_opt.is_some_and(|long_w| long_w == win)
+            && short_opt.is_none_or(|short_w| short_w != win);
+        return render_tagged_countdown_line(
+            win,
+            is_secondary,
+            (font_px - 0.5).max(8.0),
+            max_w,
+            centered,
+            now_secs,
+        )
+        .into_any_element();
+    }
 
     div()
         .max_w(px(max_w))
@@ -850,8 +928,8 @@ fn render_edge_countdown_block(
         .line_height(px(font_px + 1.5))
         .text_size(px(font_px))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(color)
-        .child(text)
+        .text_color(theme::text_muted())
+        .child("--")
         .into_any_element()
 }
 

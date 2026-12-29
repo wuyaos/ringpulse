@@ -486,11 +486,12 @@ async fn fetch_account_quota_with_snapshot(
 
     if !force_direct {
         // 1. 同时读取未过期的 L1 Kettu、L2 本地 CLI 与内存直连缓存，按 synced_at 择更新鲜的一份
-        //    （防止刚完成的手动/L3 直连快照被长 TTL 内的旧 L1/L2 缓存倒退覆盖，进而误触满血重置通知）
+        //    （若本地缓存已跨过重置点但上游尚未写入新快照，跳过本地短路，允许穿透 L3 拉取新周期真实用量；直连不可用时再回退保底）
         let l1_ttl = resolve_l1_kettu_ttl_secs(account, policy);
-        let fresh_l1 = read_l1(l1_ttl);
+        let fresh_l1 = read_l1(l1_ttl).filter(|q| !q.has_reset_elapsed_window());
         let fresh_l2 =
-            read_l2_local_agent_cache(account, accent_hex.clone(), policy.cache_ttl_secs.max(15));
+            read_l2_local_agent_cache(account, accent_hex.clone(), policy.cache_ttl_secs.max(15))
+                .filter(|q| !q.has_reset_elapsed_window());
         let local_fresh = pick_fresher_cache(fresh_l1, fresh_l2);
         let fresh_direct = read_direct_cache(account, accent_hex.clone(), policy, now_secs, true)
             .map(hydrate_direct_identity);

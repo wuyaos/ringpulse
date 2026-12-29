@@ -287,7 +287,7 @@ pub fn estimate_popover_card_height_px(quota: &AccountQuota) -> f32 {
             } else {
                 (bars as f32) * 21.0 + (bars.saturating_sub(1) as f32) * 4.5
             };
-            let ring_h = if multi_pool { 52.0 } else { 44.0 };
+            let ring_h = if multi_pool { 56.0 } else { 44.0 };
             bars_h.max(ring_h)
         })
         .sum();

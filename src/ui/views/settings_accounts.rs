@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use gpui_kit::base::motion::{MotionReveal, transition};
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, IconName, Sizable};
@@ -14,7 +14,7 @@ use gpui_kit::*;
 use crate::data::cache::discover_kettu_accounts;
 use crate::data::config::resolve_account_accent;
 use crate::data::model::{
-    AccountConfig, AccountQuota, MotionMode, PanelMaterial, ProviderKind, resolve_account_identity,
+    AccountConfig, AccountQuota, PanelMaterial, ProviderKind, resolve_account_identity,
 };
 use crate::ui::format::format_synced_freshness;
 use crate::ui::theme;
@@ -25,6 +25,7 @@ use super::settings_view::SettingsView;
 use super::{render_option_chip as render_chip, render_title_subtitle};
 
 const GRIP_VERTICAL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="19" r="1"/></svg>"#;
+const EDIT_PENCIL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>"#;
 
 #[derive(Clone)]
 struct DraggedAccount {
@@ -143,7 +144,7 @@ pub(super) fn account_scroll_child_index(
 
 pub(super) fn render_accounts_section(
     view: &SettingsView,
-    window: &mut Window,
+    _window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Vec<AnyElement> {
     let (config, quotas, refreshing_ids, now_secs) = {
@@ -157,7 +158,6 @@ pub(super) fn render_accounts_section(
     };
     let material = config.appearance.material;
     let opacity_pct = config.appearance.backdrop_opacity_pct;
-    let motion_mode = config.appearance.motion_mode;
     let filter = view.account_filter;
 
     let mut providers: Vec<ProviderKind> = Vec::new();
@@ -252,13 +252,11 @@ pub(super) fn render_accounts_section(
     );
     items.push(toolbar);
 
-    for (pos, &idx) in enabled_indices.iter().enumerate() {
+    for &idx in &enabled_indices {
         let account = &config.accounts[idx];
         let accent_hex = resolve_account_accent(&config, account);
-        let can_move_up = pos > 0;
-        let can_move_down = pos + 1 < enabled_indices.len();
         items.push(
-            render_account_expander(
+            render_account_row_card(
                 view,
                 idx,
                 account,
@@ -266,12 +264,8 @@ pub(super) fn render_accounts_section(
                 &refreshing_ids,
                 now_secs,
                 accent_hex,
-                can_move_up,
-                can_move_down,
                 material,
                 opacity_pct,
-                motion_mode,
-                window,
                 cx,
             )
             .into_any_element(),
@@ -304,13 +298,11 @@ pub(super) fn render_accounts_section(
                 )
                 .into_any_element(),
         );
-        for (pos, &idx) in disabled_indices.iter().enumerate() {
+        for &idx in &disabled_indices {
             let account = &config.accounts[idx];
             let accent_hex = resolve_account_accent(&config, account);
-            let can_move_up = pos > 0;
-            let can_move_down = pos + 1 < disabled_indices.len();
             items.push(
-                render_account_expander(
+                render_account_row_card(
                     view,
                     idx,
                     account,
@@ -318,12 +310,8 @@ pub(super) fn render_accounts_section(
                     &refreshing_ids,
                     now_secs,
                     accent_hex,
-                    can_move_up,
-                    can_move_down,
                     material,
                     opacity_pct,
-                    motion_mode,
-                    window,
                     cx,
                 )
                 .into_any_element(),
@@ -394,11 +382,9 @@ fn sync_selected_index_after_reorder(this: &mut SettingsView, cx: &mut Context<S
             .position(|acc| acc.id == sel_id);
         if let Some(pos) = new_pos {
             this.selected_account_idx = Some(pos);
-            this.last_expanded_idx = Some(pos);
         } else {
             this.selected_account_idx = None;
             this.selected_account_id = None;
-            this.last_expanded_idx = None;
         }
     }
 }
@@ -539,7 +525,12 @@ fn reorder_account_by_drag(
     }
 }
 
-fn delete_account(this: &mut SettingsView, del_idx: usize, cx: &mut Context<SettingsView>) {
+fn delete_account(
+    this: &mut SettingsView,
+    del_idx: usize,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) {
     this.clear_delete_confirm();
     this.flush_selected_account_inputs(false, cx);
     let removed = this.store.read(cx).config.accounts.get(del_idx).cloned();
@@ -562,14 +553,10 @@ fn delete_account(this: &mut SettingsView, del_idx: usize, cx: &mut Context<Sett
         Some(sel) if sel == del_idx => {
             this.selected_account_idx = None;
             this.selected_account_id = None;
-            this.last_expanded_idx = None;
+            this.restore_panel_focus(window, cx);
         }
         Some(sel) if sel > del_idx => {
             this.selected_account_idx = Some(sel - 1);
-            this.last_expanded_idx = Some(sel - 1);
-        }
-        None => {
-            this.last_expanded_idx = None;
         }
         _ => {}
     }
@@ -749,7 +736,7 @@ fn render_health_capsule(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_account_expander(
+fn render_account_row_card(
     view: &SettingsView,
     idx: usize,
     account: &AccountConfig,
@@ -757,34 +744,14 @@ fn render_account_expander(
     refreshing_ids: &HashSet<String>,
     now_secs: i64,
     accent_hex: String,
-    can_move_up: bool,
-    can_move_down: bool,
     material: PanelMaterial,
     opacity_pct: u8,
-    motion_mode: MotionMode,
-    window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> impl IntoElement {
-    let is_expanded = view.selected_account_idx == Some(idx);
+    let is_editing = view.resolve_selected_account_index(cx) == Some(idx);
     let is_refreshing = refreshing_ids.contains(&account.id);
     let account_quota = quotas.iter().find(|item| item.account_id == account.id);
     let health_capsule = render_health_capsule(idx, account, account_quota, is_refreshing);
-    let account_anim_key = theme::stable_id_hash(&account.id);
-    let reveal_progress = if motion_mode == MotionMode::Off {
-        if is_expanded { 1.0_f32 } else { 0.0_f32 }
-    } else {
-        transition(
-            (
-                ElementId::from(("settings-account-reveal", account_anim_key)),
-                "height",
-            ),
-            if is_expanded { 1.0_f32 } else { 0.0_f32 },
-            theme::reveal_transition(motion_mode),
-            window,
-            cx,
-        )
-    };
-    let show_body = (is_expanded || reveal_progress > 0.01) && view.last_expanded_idx == Some(idx);
     let confirming_delete = view.pending_delete_account_id.as_deref() == Some(account.id.as_str());
     let account_id_for_delete = account.id.clone();
     let account_id_for_toggle = account.id.clone();
@@ -803,13 +770,10 @@ fn render_account_expander(
         provider: account.provider,
         accent_hex: accent_hex.clone(),
     };
-    let (border_color, expand_icon) = if is_expanded {
-        (theme::accent_blue_border(), IconName::ChevronUp)
+    let border_color = if is_editing {
+        theme::accent_blue_border()
     } else {
-        (
-            theme::card_border_for_material(material, opacity_pct, false),
-            IconName::ChevronDown,
-        )
+        theme::card_border_for_material(material, opacity_pct, false)
     };
 
     div()
@@ -925,7 +889,7 @@ fn render_account_expander(
                                     })
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.toggle_account_expand(idx, window, cx);
+                                    this.open_account_editor(idx, window, cx);
                                 }))
                                 .child(
                                     div()
@@ -947,17 +911,13 @@ fn render_account_expander(
                         .flex_shrink_0()
                         .when_some(health_capsule, |row, pill| row.child(pill))
                         .child(
-                            Button::new(("settings-account-expand", idx))
+                            Button::new(("settings-account-edit", idx))
                                 .ghost()
                                 .xsmall()
-                                .icon(expand_icon)
-                                .tooltip(if is_expanded {
-                                    "收起编辑"
-                                } else {
-                                    "展开编辑"
-                                })
+                                .icon(Icon::default().data(EDIT_PENCIL_SVG).xsmall())
+                                .tooltip("弹窗编辑订阅")
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.toggle_account_expand(idx, window, cx);
+                                    this.open_account_editor(idx, window, cx);
                                 })),
                         )
                         .child(div().ml(px(4.0)).child(if confirming_delete {
@@ -966,8 +926,8 @@ fn render_account_expander(
                                 .xsmall()
                                 .label("确认删除")
                                 .tooltip("再次点击将删除此账号（3 秒内有效）")
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    delete_account(this, idx, cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    delete_account(this, idx, window, cx);
                                 }))
                         } else {
                             Button::new(("settings-account-delete", idx))
@@ -981,22 +941,162 @@ fn render_account_expander(
                         })),
                 ),
         )
-        .when(show_body, |card| {
-            let body = render_account_detail_body(
-                view,
-                idx,
-                account,
-                account_quota,
-                is_refreshing,
-                now_secs,
-                can_move_up,
-                can_move_down,
-                cx,
-            );
-            card.child(MotionReveal::new(
-                ("settings-reveal-box", account_anim_key),
-                reveal_progress,
-                body,
-            ))
+}
+
+/// 设置窗内居中账号编辑模态弹窗（点击遮罩/关闭按钮/Esc 自动保存并关闭，不挤动背后列表）
+pub(super) fn render_account_editor_modal(
+    view: &SettingsView,
+    cx: &mut Context<SettingsView>,
+) -> Option<AnyElement> {
+    let idx = view.resolve_selected_account_index(cx)?;
+    let (config, quotas, refreshing_ids, now_secs) = {
+        let s = view.store.read(cx);
+        (
+            s.config.clone(),
+            s.quotas.clone(),
+            s.refreshing_account_ids.clone(),
+            s.clock_now_secs,
+        )
+    };
+    let account = config.accounts.get(idx)?;
+    let filter = view.account_filter;
+    let group_indices: Vec<usize> = config
+        .accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, acc)| {
+            acc.enabled == account.enabled && filter.is_none_or(|kind| acc.provider == kind)
         })
+        .map(|(i, _)| i)
+        .collect();
+    let group_pos = group_indices.iter().position(|&i| i == idx);
+    let can_move_up = group_pos.is_some_and(|p| p > 0);
+    let can_move_down = group_pos.is_some_and(|p| p + 1 < group_indices.len());
+
+    let account_quota = quotas.iter().find(|item| item.account_id == account.id);
+    let is_refreshing = refreshing_ids.contains(&account.id);
+    let accent_hex = resolve_account_accent(&config, account);
+    let dot_color = theme::parse_hex_color(&accent_hex);
+    let (brand_title, badge_tag, _, _) = resolve_account_identity(account);
+    let title = match badge_tag {
+        Some(tag) => format!("{brand_title} [{tag}]"),
+        None => brand_title,
+    };
+
+    let body = render_account_detail_body(
+        view,
+        idx,
+        account,
+        account_quota,
+        is_refreshing,
+        now_secs,
+        can_move_up,
+        can_move_down,
+        cx,
+    );
+
+    Some(
+        div()
+            .id("settings-account-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x0000008c))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(16.0))
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_account_editor(window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(px(556.0))
+                    .max_h(px(472.0))
+                    .rounded(px(theme::WINDOW_CORNER_RADIUS_PX))
+                    .bg(rgb(0x1e2128))
+                    .border_1()
+                    .border_color(theme::border_stroke_hover())
+                    .shadow(theme::card_hover_shadows())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .h(px(42.0))
+                            .flex_shrink_0()
+                            .px(px(14.0))
+                            .bg(rgb(0x232730))
+                            .border_b_1()
+                            .border_color(theme::border_stroke())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(dot_color),
+                                    )
+                                    .child(render_provider_logo(account.provider, 18.0, true))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child(format!("编辑 · {title}")),
+                                    ),
+                            )
+                            .child(
+                                Button::new("settings-modal-close-x")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .tooltip("关闭编辑 (Esc)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_account_editor(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-account-modal-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(body),
+                    )
+                    .focus_trap("settings-account-modal-dialog", &view.modal_focus_handle),
+            )
+            .into_any_element(),
+    )
 }
